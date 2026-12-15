@@ -14,7 +14,9 @@
     {
       "binding": "DB",
       "database_name": "aliasfarm",
-      "database_id": "da531f1e-db4d-4a92-b632-e7c75687ca4e"
+      "database_id": "da531f1e-db4d-4a92-b632-e7c75687ca4e",
+      "migrations_dir": "migrations",
+      "migrations_pattern": "migrations/!*.down.sql"
     }
   ],
   "r2_buckets": [

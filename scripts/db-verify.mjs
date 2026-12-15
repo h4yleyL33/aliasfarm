@@ -1,0 +1,258 @@
+#!/usr/bin/env node
+/**
+ * Verifikasi Fase 1 terhadap D1 lokal (sqlite file milik wrangler/miniflare).
+ *
+ * Yang dilakukan, berurutan:
+ *   A. daftar tabel + jumlah (harus 26 tabel aplikasi)
+ *   B. PRAGMA table_info untuk setiap tabel
+ *   C. PRAGMA index_list untuk setiap tabel
+ *   D. seed 002 dijalankan ulang -> jumlah baris harus sama
+ *   E. setiap CHECK A6 diuji dengan INSERT yang harus GAGAL
+ *   F. ux_accounts_persona + recovery_alias = alias
+ *   G. EXPLAIN QUERY PLAN query kandidat PRD §20
+ *
+ * Exit 0 hanya bila semua assertion lulus. Baris milik wrangler (d1_migrations)
+ * dilaporkan terpisah, tidak dihitung sebagai tabel aplikasi.
+ */
+import { DatabaseSync } from 'node:sqlite';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const D1_DIR = join(ROOT, '.wrangler', 'state', 'v3', 'd1', 'miniflare-D1DatabaseObject');
+const EXPECTED_TABLES = 26;
+
+const failures = [];
+const line = (text = '') => console.log(text);
+const fail = (label, detail) => {
+  failures.push(`${label}: ${detail}`);
+  return `LULUS? TIDAK -> ${detail}`;
+};
+
+function findDatabase() {
+  if (!existsSync(D1_DIR)) throw new Error(`tidak ada state D1 lokal di ${D1_DIR}. Jalankan: npm run db:reset:local`);
+  const files = readdirSync(D1_DIR).filter((name) => name.endsWith('.sqlite') && name !== 'metadata.sqlite');
+  for (const name of files) {
+    const db = new DatabaseSync(join(D1_DIR, name));
+    const hit = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='providers'").all();
+    if (hit.length > 0) return { db, name };
+    db.close();
+  }
+  throw new Error('file sqlite D1 tidak memuat tabel providers. Jalankan: npm run db:reset:local');
+}
+
+const { db, name: dbFile } = findDatabase();
+line(`database: ${dbFile}`);
+
+// ---------- A. daftar tabel ----------
+
+line('');
+line('===== A. DAFTAR TABEL =====');
+const allTables = db
+  .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+  .all()
+  .map((row) => row.name);
+const appTables = allTables.filter((name) => name !== 'd1_migrations');
+appTables.forEach((table, index) => line(`${String(index + 1).padStart(2, '0')} ${table}`));
+line(`tabel_aplikasi=${appTables.length}  (wrangler: ${allTables.length - appTables.length} -> d1_migrations)  total_di_file=${allTables.length}`);
+line(`target=${EXPECTED_TABLES} -> ${appTables.length === EXPECTED_TABLES ? 'COCOK' : fail('jumlah tabel', `${appTables.length} != ${EXPECTED_TABLES}`)}`);
+
+// ---------- B/C. PRAGMA per tabel ----------
+
+line('');
+line('===== B. PRAGMA TABLE_INFO =====');
+for (const table of appTables) {
+  line(`-- ${table}`);
+  for (const col of db.prepare(`PRAGMA table_info(${table})`).all()) {
+    const dflt = col.dflt_value === null ? 'NULL' : String(col.dflt_value);
+    line(
+      `   ${String(col.cid).padStart(2, ' ')} ${col.name} | ${col.type || '-'} | notnull=${col.notnull} | default=${dflt} | pk=${col.pk}`,
+    );
+  }
+}
+
+line('');
+line('===== C. PRAGMA INDEX_LIST =====');
+for (const table of appTables) {
+  const indexes = db.prepare(`PRAGMA index_list(${table})`).all();
+  if (indexes.length === 0) {
+    line(`-- ${table}: (tanpa index)`);
+    continue;
+  }
+  line(`-- ${table}`);
+  for (const idx of indexes) {
+    const cols = db
+      .prepare(`PRAGMA index_info(${idx.name})`)
+      .all()
+      .map((c) => c.name ?? '(rowid)')
+      .join(',');
+    line(
+      `   ${idx.name} | unique=${idx.unique} | origin=${idx.origin} | partial=${idx.partial} | kolom=${cols} | sql=${idx.origin === 'c' ? 'CREATE' : '-'}`,
+    );
+  }
+}
+
+// ---------- D. seed idempoten ----------
+
+line('');
+line('===== D. SEED 002 DIJALANKAN ULANG =====');
+const seedSql = readFileSync(join(ROOT, 'migrations', '002_seed.sql'), 'utf8');
+const seedTables = ['providers', 'settings', 'migrations'];
+const countOf = (table) => db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
+const before = Object.fromEntries(seedTables.map((t) => [t, countOf(t)]));
+db.exec(seedSql);
+const after = Object.fromEntries(seedTables.map((t) => [t, countOf(t)]));
+for (const table of seedTables) {
+  const same = before[table] === after[table];
+  line(`${table.padEnd(10)} sebelum=${before[table]} sesudah=${after[table]} -> ${same ? 'SAMA' : fail(`seed ${table}`, `berubah ${before[table]} -> ${after[table]}`)}`);
+}
+
+// ---------- E. CHECK constraints (harus GAGAL) ----------
+
+line('');
+line('===== E. CHECK CONSTRAINT (setiap INSERT harus GAGAL) =====');
+
+function mustFail(label, sql, params = []) {
+  try {
+    db.prepare(sql).run(...params);
+    line(`[GAGAL-TES] ${label} -> INSERT BERHASIL (seharusnya ditolak)`);
+    fail(label, 'INSERT berhasil, constraint tidak menolak');
+  } catch (error) {
+    line(`[OK] ${label} -> ditolak: ${error.message}`);
+  }
+}
+
+function mustSucceed(label, sql, params = []) {
+  try {
+    const result = db.prepare(sql).run(...params);
+    line(`[OK] ${label} -> diterima (changes=${result.changes})`);
+    return result.lastInsertRowid;
+  } catch (error) {
+    line(`[GAGAL-TES] ${label} -> ditolak: ${error.message}`);
+    fail(label, error.message);
+    return null;
+  }
+}
+
+// prasyarat untuk tes akun (tanpa FK, tapi tetap realistis)
+db.exec("INSERT OR IGNORE INTO domains (domain) VALUES ('probe.f01')");
+db.exec("INSERT OR IGNORE INTO personas (label, full_name) VALUES ('f01-probe', 'Probe Persona')");
+const personaId = db.prepare("SELECT id FROM personas WHERE label='f01-probe'").get().id;
+db.exec("INSERT OR IGNORE INTO aliases (alias, domain, provider_slug) VALUES ('zz1@probe.f01','probe.f01','kiro')");
+db.exec("INSERT OR IGNORE INTO aliases (alias, domain, provider_slug) VALUES ('zz2@probe.f01','probe.f01','kiro')");
+
+mustFail(
+  "accounts.state = 'bogus'",
+  "INSERT INTO accounts (alias, provider_slug, email, state) VALUES ('zz-bad-state','kiro','a@b','bogus')",
+);
+mustFail(
+  "accounts.health = 'bogus'",
+  "INSERT INTO accounts (alias, provider_slug, email, health) VALUES ('zz-bad-health','kiro','a@b','bogus')",
+);
+mustFail(
+  'accounts.warmup_day = 8 (M8: 1..7)',
+  "INSERT INTO accounts (alias, provider_slug, email, warmup_day) VALUES ('zz-bad-warmup','kiro','a@b',8)",
+);
+mustFail(
+  "providers.trial_kind = 'forever'",
+  "INSERT INTO providers (slug, name, trial_kind) VALUES ('zz-bad-trial','ZZ','forever')",
+);
+mustFail(
+  "providers.status = 'maybe'",
+  "INSERT INTO providers (slug, name, status) VALUES ('zz-bad-status','ZZ','maybe')",
+);
+mustFail(
+  'providers.score = 101',
+  "INSERT INTO providers (slug, name, score) VALUES ('zz-bad-score','ZZ',101)",
+);
+mustFail(
+  'providers.score = -1',
+  "INSERT INTO providers (slug, name, score) VALUES ('zz-bad-score2','ZZ',-1)",
+);
+mustFail(
+  "domains.role = 'backup'",
+  "INSERT INTO domains (domain, role) VALUES ('zz-bad-role','backup')",
+);
+mustFail(
+  'aliases.recovery_alias = alias',
+  "INSERT INTO aliases (alias, domain, recovery_alias) VALUES ('zz-loop@probe.f01','probe.f01','zz-loop@probe.f01')",
+);
+mustFail(
+  'requests.attempt = 4',
+  "INSERT INTO requests (attempt) VALUES (4)",
+);
+mustFail(
+  'requests.attempt = 0',
+  "INSERT INTO requests (attempt) VALUES (0)",
+);
+
+// ---------- F. unique parsial + recovery ----------
+
+line('');
+line('===== F. UNIQUE PARSIAL / RECOVERY =====');
+
+const acc1 = mustSucceed(
+  'akun #1 kiro + persona f01',
+  "INSERT INTO accounts (alias, provider_slug, persona_id, email) VALUES ('zz1@probe.f01','kiro',?,'zz1@probe.f01')",
+  [personaId],
+);
+mustFail(
+  'akun #2 kiro + persona f01 (ux_accounts_persona)',
+  "INSERT INTO accounts (alias, provider_slug, persona_id, email) VALUES ('zz2@probe.f01','kiro',?,'zz2@probe.f01')",
+  [personaId],
+);
+mustSucceed(
+  'akun #3 kiro + persona NULL (partial index tidak menghalangi)',
+  "INSERT INTO accounts (alias, provider_slug, persona_id, email) VALUES ('zz3@probe.f01','kiro',NULL,'zz3@probe.f01')",
+);
+mustSucceed(
+  'akun #4 kiro + persona NULL lagi (tetap boleh)',
+  "INSERT INTO accounts (alias, provider_slug, persona_id, email) VALUES ('zz4@probe.f01','kiro',NULL,'zz4@probe.f01')",
+);
+mustSucceed(
+  'akun #5 codebuddy + persona f01 (provider beda, persona sama = boleh)',
+  "INSERT INTO accounts (alias, provider_slug, persona_id, email) VALUES ('zz5@probe.f01','codebuddy',?,'zz5@probe.f01')",
+  [personaId],
+);
+line(`akun_pertama_id=${acc1 ?? '-'}`);
+
+// bersihkan baris uji supaya DB kembali ke kondisi seed
+db.exec("DELETE FROM accounts WHERE alias LIKE 'zz%@probe.f01'");
+db.exec("DELETE FROM aliases WHERE alias LIKE 'zz%@probe.f01'");
+db.exec("DELETE FROM personas WHERE label='f01-probe'");
+db.exec("DELETE FROM domains WHERE domain='probe.f01'");
+line('baris uji dibersihkan');
+
+// ---------- G. EXPLAIN QUERY PLAN §20 ----------
+
+line('');
+line('===== G. EXPLAIN QUERY PLAN — query kandidat PRD §20 =====');
+const candidateSql = `SELECT a.*, p.score FROM accounts a JOIN providers p ON p.slug=a.provider_slug
+WHERE a.provider_slug='kiro' AND a.state IN ('warm','active') AND a.health='ok'
+  AND a.used_today < a.daily_quota
+  AND (a.cooldown_until IS NULL OR a.cooldown_until < datetime('now'))
+  AND a.inflight < a.max_concurrency
+  AND COALESCE(a.access_token,a.refresh_token) IS NOT NULL
+ORDER BY p.score DESC, a.used_today ASC, COALESCE(a.last_used,'') ASC LIMIT 5`;
+const plan = db.prepare(`EXPLAIN QUERY PLAN ${candidateSql}`).all();
+for (const row of plan) line(`${row.id} | ${row.parent} | ${row.notused} | ${row.detail}`);
+
+const scanAccounts = plan.filter((row) => /SCAN (a|accounts)\b/.test(row.detail) || /^SCAN a$/.test(row.detail));
+line(`plan_baris=${plan.length} scan_accounts=${scanAccounts.length} -> ${scanAccounts.length === 0 ? 'TIDAK ADA SCAN accounts' : fail('EXPLAIN', scanAccounts.map((r) => r.detail).join('; '))}`);
+const searched = plan.filter((row) => /SEARCH (a|accounts)\b/.test(row.detail));
+line(`search_accounts=${searched.length} -> ${searched.length > 0 ? searched.map((r) => r.detail).join(' | ') : fail('EXPLAIN', 'accounts tidak dicari via index')}`);
+
+// ---------- ringkasan ----------
+
+line('');
+line('===== RINGKASAN =====');
+if (failures.length === 0) {
+  line('SEMUA ASSERTION LULUS');
+  db.close();
+  process.exit(0);
+}
+line(`${failures.length} GAGAL:`);
+for (const message of failures) line(`- ${message}`);
+db.close();
+process.exit(1);

@@ -77,3 +77,9 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
 4. `package.json` punya field `allowScripts` (`esbuild`, `workerd`) karena npm di mesin ini
    memblokir postinstall paket tersebut secara default. Tanpa itu `wrangler dev` tidak bisa
    jalan. Field ini bukan dependency tambahan.
+5. Blok D1 di `wrangler.jsonc` memakai `migrations_pattern` = `migrations/!*.down.sql`
+   supaya `001_init.down.sql` (dipakai drill Fase 14 dan `scripts/db-reset.mjs`) tidak
+   pernah dijalankan sebagai migrasi naik. Tanpa field itu wrangler menjalankan semua
+   `migrations/*.sql` berurutan, termasuk file down.
+6. `accounts.session_pin` ada di luar daftar kolom PRD §7 — dipakai untuk sticky
+   `x-session-id` (PLAN §5.9), sudah disetujui operator.

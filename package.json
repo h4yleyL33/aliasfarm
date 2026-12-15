@@ -14,7 +14,9 @@
     "check": "npm run typecheck && node scripts/smoke.mjs",
     "db:create": "wrangler d1 create aliasfarm",
     "db:migrate:local": "wrangler d1 migrations apply aliasfarm --local",
-    "db:migrate:remote": "wrangler d1 migrations apply aliasfarm --remote"
+    "db:migrate:remote": "wrangler d1 migrations apply aliasfarm --remote",
+    "db:reset:local": "node scripts/db-reset.mjs",
+    "db:verify": "node scripts/db-verify.mjs"
   },
   "dependencies": {
     "hono": "^4.6.0"
