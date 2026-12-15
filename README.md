@@ -11,7 +11,9 @@ Sumber kebenaran tunggal: PRD `aliasfarm v2.0`. Peta eksekusi: `PLAN.md` di dire
 
 ## Status
 
-Fase 0 selesai (lihat `docs/acceptance/F00.md`). Belum ada tabel, belum ada router.
+Fase 0, 1, dan 2 selesai (lihat `docs/acceptance/F00.md`, `F01.md`, `F02.md`).
+Skema 26 tabel + seed ada; vault kriptografi (password, TOTP, backup code) hidup
+dan dibuktikan lewat `/api/accounts`. Gateway `/v1` masih stub:
 `router_enabled = 0`, `purge_enabled = 0`, `maintenance = 0` sejak awal.
 
 ## Perintah
@@ -34,13 +36,22 @@ src/
   index.ts          # Hono app + export { fetch, email, scheduled }
   env.ts            # typing Bindings & Secrets
   http/router.ts    # urutan auth: /api/health publik -> /api/* API_KEY -> /v1/* client key
-  http/admin.ts     # /api/*  (Fase 0: 404 envelope)
+  http/admin.ts     # /api/*  (Fase 2: accounts + reveal + verify-totp)
   http/gateway.ts   # /v1/*   (Fase 0: 503 ROUTER_OFF / MAINTENANCE)
+  modules/accounts.ts  # tulis/baca akun + segel rahasia + toPublicAccount
   lib/errors.ts     # envelope {error, code, message, detail?}, code = enum tertutup
   lib/guard.ts      # batas body 1 MB -> 413 PAYLOAD_TOO_LARGE
   lib/secure.ts     # constant-time compare + bearer parsing
-  lib/flags.ts      # reader kill switch (Fase 1: pindah ke tabel settings)
-scripts/smoke.mjs   # acceptance harness, fixture dibuat sendiri
+  lib/validate.ts   # parsing bodyBytes + validator field -> VALIDATION detail.field
+  lib/flags.ts      # helper boolean kill switch (dibaca dari tabel settings)
+  lib/settings.ts   # baca/tulis settings, termasuk key_version
+  lib/crypto.ts     # AES-GCM 256, base32/base64, password, backup code, TOTP RFC 6238
+  lib/vault.ts      # kunci turunan per key_version + sealSecret/unsealSecret
+scripts/
+  smoke.mjs         # acceptance harness, fixture dibuat sendiri
+  db-reset.mjs      # hapus .wrangler/state lalu apply migrasi
+  db-verify.mjs     # harness assertion skema
+  lib/              # d1.mjs, env.mjs, rfc6238.mjs (pembanding TOTP independen)
 legacy/             # kode Node lama (browser automation) - read-only, di luar tsconfig
 mailfarm/           # Worker lama yang masih live - tidak disentuh sampai Fase 13
 ```
@@ -83,3 +94,12 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
    `migrations/*.sql` berurutan, termasuk file down.
 6. `accounts.session_pin` ada di luar daftar kolom PRD §7 — dipakai untuk sticky
    `x-session-id` (PLAN §5.9), sudah disetujui operator.
+7. `POST /api/accounts` selalu menerbitkan password 24 karakter, secret TOTP 20 byte,
+   dan 10 backup code sekaligus; klien tidak boleh mengirim `password` atau
+   `totp_secret` sendiri (ditolak `VALIDATION`, `detail.field = "secrets"`). PRD tidak
+   menentukan siapa yang membangkitkan rahasia; dipilih Worker supaya tidak ada jalur
+   masuk rahasia lemah dari operator.
+8. Nama kunci vault mengikat `settings.key_version`:
+   `SHA-256("aliasfarm:vault:v<key_version>:" + VAULT_KEY)`. Ciphertext lama tetap
+   terbuka selama versinya tidak berubah, jadi rotasi `VAULT_KEY` (Fase 21) wajib
+   menyegel ulang seluruh baris, bukan hanya menukar nilai secret.

@@ -46,7 +46,20 @@ kedua belum terdaftar, jadi Fase 4 akan dijalankan dalam mode degradasi lebih du
 (`aliases.degraded = 1`, `recovery_depth = 1`). Fase 4 tidak ditutup sebelum run
 kedua (recovery beda domain) hijau.
 
-## 7. Yang sudah terverifikasi (bukan TODO)
+## 7. Parameter TOTP & kebijakan password per provider (M5, Fase 2 → 5)
+
+Vault memakai default RFC 6238: HMAC-SHA1, periode 30 detik, 6 digit, jendela ±1.
+`providers.totp_required` hanya boolean — belum ada kolom untuk `digits`, `period`,
+atau `algorithm`. Kalau ada provider yang memakai 8 digit / SHA-256 / periode lain,
+kolom itu harus ditambah lewat migrasi baru, bukan ditebak di kode.
+
+Hal serupa untuk password: generator memakai 24 karakter dari charset tanpa huruf
+ambigu (`I`, `O`, `l`, `o`, `0`, `1`) dan selalu menyertakan simbol `!@#$%^&*-_=+`.
+Kebijakan password tiap provider belum diverifikasi; kalau ada yang menolak simbol
+atau membatasi panjang, aturan itu masuk ke `providers.notes` + parameter generator
+per provider. Tidak ada nilai yang dikarang sekarang.
+
+## 8. Yang sudah terverifikasi (bukan TODO)
 
 - Checksum MinGit 2.56.1.2 (SHA-256) cocok dengan halaman release git-for-windows:
   `e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28`.
