@@ -1,0 +1,23 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "mailfarm",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-08",
+	"observability": {
+		"enabled": true
+	},
+	"upload_source_maps": true,
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "mailfarm",
+			"database_id": "ca0fe621-cf8d-491f-b1fa-0b9b3d9424bc",
+			"remote": true
+		}
+	],
+	"vars": {
+		"MAIL_DOMAIN": "hayleee.site",
+		"FORWARD_TO": "afanakhilputra@gmail.com"
+	},
+	"preview_urls": false
+}

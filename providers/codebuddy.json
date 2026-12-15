@@ -1,0 +1,50 @@
+{
+  "id": "codebuddy",
+  "name": "CodeBuddy (codebuddy.ai / Tencent)",
+  "homepage": "https://codebuddy.ai",
+  "signupUrl": "https://codebuddy.ai/signup",
+  "loginUrl": "https://codebuddy.ai/login",
+  "mode": "trial",
+  "calibrated": false,
+  "notes": "New user 250 credit (14 hari) + 7 hari Pro trial -> trial. Kalau credit habis / trial lewat, akun dibuang otomatis.",
+  "staticVars": {},
+  "flow": [
+    { "action": "goto", "url": "https://codebuddy.ai/signup" },
+    { "action": "fillEmail", "optional": true },
+    { "action": "clickRole", "role": "button", "name": "Sign up with email", "optional": true },
+    { "action": "fillEmail", "optional": true },
+    { "action": "clickRole", "role": "button", "name": "Send code", "optional": true },
+    { "action": "waitEmail", "timeoutMs": 240000 },
+    { "action": "fillCode" },
+    { "action": "clickRole", "role": "button", "name": "Continue", "optional": true },
+    { "action": "fillPassword", "optional": true },
+    { "action": "clickRole", "role": "button", "name": "Create account", "optional": true },
+    { "action": "clickRole", "role": "button", "name": "Sign up", "optional": true },
+    { "action": "handoff", "message": "Kalau ada captcha / pilih plan, selesaikan. Pastikan sudah masuk dashboard sebelum lanjut.", "timeoutMs": 900000, "optional": true },
+    { "action": "waitUrl", "pattern": "(dashboard|console|account|workspace|ide)", "timeoutMs": 120000, "optional": true },
+    { "action": "capture", "storageState": true, "cookieNames": ["session", "codebuddy_session", "auth"] },
+    { "action": "screenshot", "label": "after-signup" }
+  ],
+  "reloginFlow": [
+    { "action": "goto", "url": "https://codebuddy.ai/login" },
+    { "action": "fillEmail" },
+    { "action": "clickRole", "role": "button", "name": "Send code", "optional": true },
+    { "action": "waitEmail", "timeoutMs": 240000 },
+    { "action": "fillCode" },
+    { "action": "clickRole", "role": "button", "name": "Continue", "optional": true },
+    { "action": "fillPassword", "optional": true },
+    { "action": "clickRole", "role": "button", "name": "Sign in", "optional": true },
+    { "action": "waitUrl", "pattern": "(dashboard|console|account)", "timeoutMs": 60000, "optional": true },
+    { "action": "capture", "storageState": true, "cookieNames": ["session", "codebuddy_session", "auth"] }
+  ],
+  "refresh": { "type": "cookie" },
+  "probe": {
+    "url": "https://codebuddy.ai/account",
+    "loginHint": "/login",
+    "okStatus": [200],
+    "cookieNames": ["session", "codebuddy_session", "auth"],
+    "quotaRegex": "(?:credit[s]?|kredit)[^0-9]{0,10}([0-9]{1,6})"
+  },
+  "trial": { "days": 14, "credits": 250 },
+  "purge": { "onQuotaZero": true, "onExpiry": true }
+}

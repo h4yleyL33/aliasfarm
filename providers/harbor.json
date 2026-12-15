@@ -1,0 +1,44 @@
+{
+  "id": "harbor",
+  "name": "Harbor (gethrbr.com)",
+  "homepage": "https://gethrbr.com",
+  "signupUrl": "https://gethrbr.com/signup",
+  "loginUrl": "https://gethrbr.com/login",
+  "mode": "durable",
+  "calibrated": false,
+  "notes": "Free plan: 2 orang, tanpa kartu, no end date -> akun disimpan & di-refresh. Login pakai magic link email, jadi alur cocok dengan alias mailfarm.",
+  "staticVars": {},
+  "flow": [
+    { "action": "goto", "url": "{{signupUrl}}" },
+    { "action": "fillEmail", "optional": true },
+    { "action": "clickRole", "role": "button", "name": "Continue", "optional": true },
+    { "action": "clickText", "text": "Continue with email", "optional": true },
+    { "action": "fillEmail", "optional": true },
+    { "action": "clickRole", "role": "button", "name": "Continue", "optional": true },
+    { "action": "waitEmail", "preferLink": true, "timeoutMs": 240000 },
+    { "action": "gotoEmailLink" },
+    { "action": "waitUrl", "pattern": "(dashboard|workspace|app|onboarding)", "timeoutMs": 90000, "optional": true },
+    { "action": "handoff", "message": "Harbor kadang menampilkan onboarding/workspace. Kalau perlu isi nama workspace, selesaikan lalu lanjut.", "optional": true },
+    { "action": "capture", "storageState": true, "cookieNames": ["__session", "session", "authjs.session-token"] },
+    { "action": "screenshot", "label": "after-signup" }
+  ],
+  "reloginFlow": [
+    { "action": "goto", "url": "{{loginUrl}}" },
+    { "action": "fillEmail" },
+    { "action": "clickRole", "role": "button", "name": "Continue", "optional": true },
+    { "action": "clickText", "text": "Continue with email", "optional": true },
+    { "action": "waitEmail", "preferLink": true, "timeoutMs": 240000 },
+    { "action": "gotoEmailLink" },
+    { "action": "waitUrl", "pattern": "(dashboard|workspace|app)", "timeoutMs": 60000, "optional": true },
+    { "action": "capture", "storageState": true, "cookieNames": ["__session", "session", "authjs.session-token"] }
+  ],
+  "refresh": { "type": "cookie" },
+  "probe": {
+    "url": "https://gethrbr.com/app",
+    "loginHint": "/login",
+    "okStatus": [200],
+    "cookieNames": ["__session", "session", "authjs.session-token"]
+  },
+  "trial": null,
+  "purge": { "onQuotaZero": false, "onExpiry": false }
+}

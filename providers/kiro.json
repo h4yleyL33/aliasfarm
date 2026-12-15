@@ -1,0 +1,51 @@
+{
+  "id": "kiro",
+  "name": "Kiro (kiro.dev / AWS Builder ID)",
+  "homepage": "https://kiro.dev",
+  "signupUrl": "https://kiro.dev/signin",
+  "loginUrl": "https://kiro.dev/signin",
+  "mode": "trial",
+  "calibrated": false,
+  "notes": "Kiro pakai AWS Builder ID (email + OTP) atau GitHub/Google. Jalur farm = Builder ID pakai alias mailfarm. Free tier 50 credit + bonus 500 credit 14 hari, jadi akun masuk kategori trial: habis -> purge.",
+  "staticVars": { "displayName": "Farm User" },
+  "flow": [
+    { "action": "goto", "url": "https://kiro.dev/signin" },
+    { "action": "clickText", "text": "Builder ID", "optional": true },
+    { "action": "clickText", "text": "Continue with AWS Builder ID", "optional": true },
+    { "action": "clickText", "text": "Create a new AWS Builder ID", "optional": true },
+    { "action": "fillEmail" },
+    { "action": "clickRole", "role": "button", "name": "Next", "optional": true },
+    { "action": "fill", "value": "{{displayName}}", "selector": "input[name='name'], input[autocomplete='name'], input[id*='name' i]", "optional": true },
+    { "action": "clickRole", "role": "button", "name": "Next", "optional": true },
+    { "action": "waitEmail", "timeoutMs": 240000 },
+    { "action": "fillCode" },
+    { "action": "clickRole", "role": "button", "name": "Verify", "optional": true },
+    { "action": "fillPassword" },
+    { "action": "clickRole", "role": "button", "name": "Next", "optional": true },
+    { "action": "handoff", "message": "Builder ID kadang minta verifikasi tambahan/persetujuan. Selesaikan, lalu lanjut.", "timeoutMs": 900000, "optional": true },
+    { "action": "waitUrl", "pattern": "(kiro.dev|app.kiro.dev|builder)", "timeoutMs": 120000, "optional": true },
+    { "action": "capture", "storageState": true, "cookieNames": ["session", "aws-sso", "kiro_session"] },
+    { "action": "screenshot", "label": "after-signup" }
+  ],
+  "reloginFlow": [
+    { "action": "goto", "url": "https://kiro.dev/signin" },
+    { "action": "clickText", "text": "Builder ID", "optional": true },
+    { "action": "fill", "selector": "input[type='email'], input[name='email']", "value": "{{email}}" },
+    { "action": "clickRole", "role": "button", "name": "Next", "optional": true },
+    { "action": "waitEmail", "timeoutMs": 240000 },
+    { "action": "fillCode" },
+    { "action": "clickRole", "role": "button", "name": "Verify", "optional": true },
+    { "action": "fillPassword" },
+    { "action": "clickRole", "role": "button", "name": "Sign in", "optional": true },
+    { "action": "capture", "storageState": true, "cookieNames": ["session", "aws-sso", "kiro_session"] }
+  ],
+  "refresh": { "type": "cookie" },
+  "probe": {
+    "url": "https://kiro.dev/signin",
+    "loginHint": "/signin",
+    "okStatus": [200],
+    "cookieNames": ["session", "aws-sso", "kiro_session"]
+  },
+  "trial": { "days": 14, "credits": 500 },
+  "purge": { "onQuotaZero": true, "onExpiry": true }
+}

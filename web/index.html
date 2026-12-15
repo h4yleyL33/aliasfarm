@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>farm — control panel</title>
+    <style>
+      :root {
+        --bg: #0b0d10;
+        --panel: #14181d;
+        --panel-2: #1a2028;
+        --line: #232b34;
+        --text: #e6edf3;
+        --muted: #8b98a5;
+        --green: #3fb950;
+        --yellow: #d29922;
+        --red: #f85149;
+        --blue: #58a6ff;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 14px 20px;
+        border-bottom: 1px solid var(--line);
+        background: var(--panel);
+        position: sticky;
+        top: 0;
+        z-index: 5;
+      }
+      h1 { font-size: 14px; margin: 0; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+      .grow { flex: 1; }
+      button, select, input {
+        background: var(--panel-2);
+        color: var(--text);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 6px 10px;
+        font: inherit;
+      }
+      button { cursor: pointer; }
+      button:hover { border-color: #38424d; }
+      button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+      button.danger { border-color: #5c2b2b; color: #ffb4ad; }
+      main { padding: 20px; max-width: 1400px; margin: 0 auto; }
+      .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 20px; }
+      .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+      .card .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; }
+      .card .value { font-size: 22px; margin-top: 4px; }
+      .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 20px; overflow: hidden; }
+      .panel h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 0; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+      table { width: 100%; border-collapse: collapse; }
+      th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+      th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
+      tr:last-child td { border-bottom: none; }
+      tbody tr:hover { background: #171d24; }
+      .tag { padding: 1px 7px; border-radius: 999px; font-size: 11px; border: 1px solid; }
+      .s-active, .s-trial { color: var(--green); border-color: #1d4d2b; background: #0f2417; }
+      .s-pending { color: var(--yellow); border-color: #4d3b13; background: #241d0d; }
+      .s-needs_reauth, .s-failed { color: var(--red); border-color: #4d1f1c; background: #240f0e; }
+      .s-purged { color: var(--muted); border-color: var(--line); background: #161a1f; }
+      .row-actions { display: flex; gap: 6px; }
+      .row-actions button { padding: 3px 8px; font-size: 12px; }
+      .muted { color: var(--muted); }
+      #log { padding: 12px 14px; max-height: 220px; overflow: auto; white-space: pre-wrap; color: var(--muted); font-size: 12px; }
+      .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+      dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; max-width: 720px; width: 92%; }
+      dialog pre { background: #0e1216; padding: 12px; border-radius: 8px; overflow: auto; max-height: 60vh; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>farm</h1>
+      <span class="muted" id="clock"></span>
+      <span class="grow"></span>
+      <button id="btn-keep">refresh semua</button>
+      <button id="btn-purge">purge trial habis</button>
+      <button class="primary" id="btn-refresh">muat ulang</button>
+    </header>
+
+    <main>
+      <section class="cards" id="cards"></section>
+
+      <section class="panel">
+        <h2>daftar akun baru</h2>
+        <div class="toolbar">
+          <select id="provider-select"></select>
+          <input id="count-input" type="number" min="1" max="20" value="1" style="width: 80px" />
+          <button class="primary" id="btn-signup">jalankan signup</button>
+          <span class="muted">browser akan terbuka (non-headless) supaya captcha bisa diselesaikan manual</span>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>akun</h2>
+        <div class="toolbar">
+          <select id="filter-provider"><option value="">semua provider</option></select>
+          <select id="filter-status">
+            <option value="">semua status</option>
+            <option>active</option>
+            <option>trial</option>
+            <option>pending</option>
+            <option>needs_reauth</option>
+            <option>failed</option>
+            <option>purged</option>
+          </select>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>email</th>
+              <th>provider</th>
+              <th>status</th>
+              <th>plan</th>
+              <th>credit</th>
+              <th>trial end</th>
+              <th>probe</th>
+              <th>aksi</th>
+            </tr>
+          </thead>
+          <tbody id="accounts"></tbody>
+        </table>
+      </section>
+
+      <section class="panel">
+        <h2>log</h2>
+        <div id="log" class="muted">siap.</div>
+      </section>
+    </main>
+
+    <dialog id="secret-dialog">
+      <h3 style="margin-top: 0">kredensial</h3>
+      <pre id="secret-body"></pre>
+      <div style="text-align: right"><button onclick="document.getElementById('secret-dialog').close()">tutup</button></div>
+    </dialog>
+
+    <script>
+      const params = new URLSearchParams(location.search);
+      if (params.get('token')) localStorage.setItem('farmToken', params.get('token'));
+      const token = localStorage.getItem('farmToken') || '';
+      const api = async (path, options = {}) => {
+        const res = await fetch(path, {
+          ...options,
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${token}`,
+            ...(options.headers || {}),
+          },
+        });
+        if (!res.ok) throw new Error(`${path} -> ${res.status}`);
+        return res.json().catch(() => ({}));
+      };
+      const log = (message) => {
+        const el = document.getElementById('log');
+        el.textContent = `[${new Date().toLocaleTimeString()}] ${message}\n` + el.textContent;
+        el.scrollTop = 0;
+      };
+      const fmt = (ts) => (ts ? new Date(ts).toISOString().replace('T', ' ').slice(0, 16) : '—');
+      const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+      let state = { accounts: [], summary: {}, providers: [] };
+
+      function renderCards() {
+        const counts = {};
+        for (const [provider, statuses] of Object.entries(state.summary)) {
+          for (const [status, n] of Object.entries(statuses)) {
+            counts[status] = (counts[status] || 0) + n;
+          }
+        }
+        const cards = [
+          ['total', state.accounts.length],
+          ['aktif', (counts.active || 0) + (counts.trial || 0)],
+          ['trial', counts.trial || 0],
+          ['perlu relogin', counts.needs_reauth || 0],
+          ['dibuang', counts.purged || 0],
+        ];
+        document.getElementById('cards').innerHTML = cards
+          .map(([label, value]) => `<div class="card"><div class="label">${label}</div><div class="value">${value}</div></div>`)
+          .join('');
+      }
+
+      function renderProviders() {
+        const select = document.getElementById('provider-select');
+        const filter = document.getElementById('filter-provider');
+        select.innerHTML = state.providers
+          .map((p) => `<option value="${p.id}">${esc(p.name)} · ${p.mode}${p.calibrated ? '' : ' *'}</option>`)
+          .join('');
+        filter.innerHTML =
+          '<option value="">semua provider</option>' +
+          state.providers.map((p) => `<option value="${p.id}">${p.id}</option>`).join('');
+      }
+
+      function renderAccounts() {
+        const provider = document.getElementById('filter-provider').value;
+        const status = document.getElementById('filter-status').value;
+        const rows = state.accounts.filter(
+          (a) => (!provider || a.provider === provider) && (!status || a.status === status),
+        );
+        document.getElementById('accounts').innerHTML = rows
+          .map(
+            (a) => `<tr>
+              <td>${esc(a.email)}</td>
+              <td>${esc(a.provider)}</td>
+              <td><span class="tag s-${esc(a.status)}">${esc(a.status)}</span></td>
+              <td>${esc(a.plan ?? '—')}</td>
+              <td>${a.credits ?? '—'}</td>
+              <td>${fmt(a.trial_ends_at)}</td>
+              <td class="muted">${fmt(a.last_probe_at)}</td>
+              <td><div class="row-actions">
+                <button data-act="probe" data-id="${a.id}">probe</button>
+                <button data-act="relogin" data-id="${a.id}">relogin</button>
+                <button data-act="secret" data-id="${a.id}">kredensial</button>
+                <button class="danger" data-act="purge" data-id="${a.id}">buang</button>
+              </div></td>
+            </tr>`,
+          )
+          .join('');
+      }
+
+      async function load() {
+        state = await api('/api/state');
+        renderCards();
+        renderProviders();
+        renderAccounts();
+        document.getElementById('clock').textContent = new Date().toLocaleString();
+      }
+
+      document.getElementById('accounts').addEventListener('click', async (event) => {
+        const button = event.target.closest('button');
+        if (!button) return;
+        const { act, id } = button.dataset;
+        try {
+          if (act === 'probe') {
+            const { probe } = await api(`/api/accounts/${id}/probe`, { method: 'POST' });
+            log(`probe ${id.slice(0, 8)}: ok=${probe.ok} status=${probe.status ?? probe.reason} credit=${probe.quota ?? '-'}`);
+          } else if (act === 'relogin') {
+            log(`relogin ${id.slice(0, 8)} dijalankan (browser terbuka, selesaikan manual kalau perlu)`);
+            await api(`/api/accounts/${id}/relogin`, { method: 'POST' });
+          } else if (act === 'purge') {
+            await api(`/api/accounts/${id}/purge`, { method: 'POST' });
+            log(`akun ${id.slice(0, 8)} dibuang`);
+          } else if (act === 'secret') {
+            const { account } = await api(`/api/accounts/${id}/secret`);
+            const clean = { ...account };
+            delete clean.session_path;
+            document.getElementById('secret-body').textContent = JSON.stringify(clean, null, 2);
+            document.getElementById('secret-dialog').showModal();
+          }
+          await load();
+        } catch (error) {
+          log(`gagal: ${error.message}`);
+        }
+      });
+
+      document.getElementById('btn-refresh').onclick = () => load().catch((e) => log(e.message));
+      document.getElementById('filter-provider').onchange = renderAccounts;
+      document.getElementById('filter-status').onchange = renderAccounts;
+
+      document.getElementById('btn-signup').onclick = async () => {
+        const provider = document.getElementById('provider-select').value;
+        const count = Number(document.getElementById('count-input').value || 1);
+        log(`signup ${provider} x${count} dimulai — cek browser yang terbuka`);
+        await api('/api/signup', { method: 'POST', body: JSON.stringify({ provider, count }) });
+        log('signup selesai, muat ulang untuk lihat hasil');
+        await load();
+      };
+
+      document.getElementById('btn-keep').onclick = async () => {
+        log('refresh semua akun dimulai');
+        await api('/api/keep', { method: 'POST' });
+        log('refresh selesai');
+        await load();
+      };
+
+      document.getElementById('btn-purge').onclick = async () => {
+        const { purged } = await api('/api/purge-expired', { method: 'POST' });
+        log(`purge: ${purged.length} akun`);
+        await load();
+      };
+
+      load().catch((error) => {
+        document.getElementById('log').textContent =
+          `gagal memuat: ${error.message}\nPastikan FARM_API_TOKEN di .env sama dengan token di URL.`;
+      });
+      setInterval(() => load().catch(() => {}), 30_000);
+    </script>
+  </body>
+</html>

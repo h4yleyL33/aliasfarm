@@ -1,0 +1,47 @@
+{
+  "id": "muse",
+  "name": "Muse (muse.ai / Meta)",
+  "homepage": "https://muse.ai",
+  "signupUrl": "https://muse.ai/join",
+  "loginUrl": "https://muse.ai/login",
+  "mode": "durable",
+  "calibrated": false,
+  "notes": "Muse ngasih token besar lewat invite code dan tokennya tidak kedaluwarsa -> durable. Isi inviteCode di staticVars (kode referral kamu) atau biarkan kosong.",
+  "staticVars": { "inviteCode": "" },
+  "flow": [
+    { "action": "goto", "url": "https://muse.ai/join" },
+    { "action": "fill", "value": "{{inviteCode}}", "selector": "input[name*='invite' i], input[placeholder*='invite' i], input[id*='code' i]", "optional": true },
+    { "action": "clickRole", "role": "button", "name": "Continue", "optional": true },
+    { "action": "clickText", "text": "Continue with email", "optional": true },
+    { "action": "fillEmail", "optional": true },
+    { "action": "clickRole", "role": "button", "name": "Continue", "optional": true },
+    { "action": "waitEmail", "timeoutMs": 240000 },
+    { "action": "fillCode" },
+    { "action": "clickRole", "role": "button", "name": "Continue", "optional": true },
+    { "action": "clickRole", "role": "button", "name": "Verify", "optional": true },
+    { "action": "handoff", "message": "Muse kadang minta konfirmasi invite code / onboarding. Selesaikan lalu lanjut.", "timeoutMs": 900000, "optional": true },
+    { "action": "waitUrl", "pattern": "(muse.ai|app.muse.ai|chat)", "timeoutMs": 120000, "optional": true },
+    { "action": "capture", "storageState": true, "cookieNames": ["session", "muse_session", "datr"] },
+    { "action": "screenshot", "label": "after-signup" }
+  ],
+  "reloginFlow": [
+    { "action": "goto", "url": "https://muse.ai/login" },
+    { "action": "clickText", "text": "Continue with email", "optional": true },
+    { "action": "fillEmail" },
+    { "action": "clickRole", "role": "button", "name": "Continue", "optional": true },
+    { "action": "waitEmail", "timeoutMs": 240000 },
+    { "action": "fillCode" },
+    { "action": "clickRole", "role": "button", "name": "Continue", "optional": true },
+    { "action": "waitUrl", "pattern": "(muse.ai|chat)", "timeoutMs": 60000, "optional": true },
+    { "action": "capture", "storageState": true, "cookieNames": ["session", "muse_session"] }
+  ],
+  "refresh": { "type": "cookie" },
+  "probe": {
+    "url": "https://muse.ai/",
+    "loginHint": "/login",
+    "okStatus": [200],
+    "cookieNames": ["session", "muse_session"]
+  },
+  "trial": null,
+  "purge": { "onQuotaZero": false, "onExpiry": false }
+}
