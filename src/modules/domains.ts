@@ -1,0 +1,255 @@
+/**
+ * M3 (bagian data) — domains.
+ *
+ * Domain adalah kunci rantai pemulihan alias (PRD M3): satu domain `primary`
+ * plus satu `standby` supaya alias bisa dibuat ulang di domain lain ketika
+ * domain utama bermasalah. Fase 3 mengisi tabel ini; rantai pemulihan penuh
+ * baru diuji di Fase 4.
+ *
+ * `mx_ok` hanya boleh menjadi 1 lewat `POST /api/domains/:domain/check`, yang
+ * memanggil DNS sungguhan (`lib/dns.ts`). Modul ini tidak pernah mengarang
+ * hasil pemeriksaan.
+ */
+import { AppError } from '../lib/errors.js';
+import { lookupMx, mxUsable, type MxLookup } from '../lib/dns.js';
+
+export const DOMAIN_ROLES = ['primary', 'standby'] as const;
+
+export interface DomainRow {
+  domain: string;
+  role: string;
+  mx_ok: number;
+  health: string;
+  last_ok: string | null;
+  added_at: string;
+  retired_at: string | null;
+}
+
+export interface PublicDomain {
+  domain: string;
+  role: string;
+  mx_ok: boolean;
+  health: string;
+  last_ok: string | null;
+  added_at: string;
+  retired_at: string | null;
+  /** Dari `MAIL_DOMAINS`; `false` berarti Worker tidak akan menerima emailnya. */
+  served: boolean;
+}
+
+const COLUMNS = 'domain, role, mx_ok, health, last_ok, added_at, retired_at';
+
+export function toPublicDomain(row: DomainRow, served: boolean): PublicDomain {
+  return {
+    domain: row.domain,
+    role: row.role,
+    mx_ok: row.mx_ok === 1,
+    health: row.health,
+    last_ok: row.last_ok,
+    added_at: row.added_at,
+    retired_at: row.retired_at,
+    served,
+  };
+}
+
+export async function listDomains(db: D1Database): Promise<DomainRow[]> {
+  const { results } = await db
+    .prepare(`SELECT ${COLUMNS} FROM domains ORDER BY role ASC, domain ASC`)
+    .all<DomainRow>();
+  return results ?? [];
+}
+
+export async function getDomain(db: D1Database, domain: string): Promise<DomainRow | null> {
+  const row = await db
+    .prepare(`SELECT ${COLUMNS} FROM domains WHERE domain = ?`)
+    .bind(domain)
+    .first<DomainRow>();
+  return row ?? null;
+}
+
+/**
+ * Satu domain hanya boleh satu `primary` dan satu `standby` sekaligus
+ * (PRD M3). Domain lama harus di-`PATCH retired_at` dulu.
+ */
+async function assertRoleFree(db: D1Database, role: string, exceptDomain: string): Promise<void> {
+  const row = await db
+    .prepare('SELECT domain FROM domains WHERE role = ? AND retired_at IS NULL AND domain <> ?')
+    .bind(role, exceptDomain)
+    .first<{ domain: string }>();
+  if (row) {
+    throw new AppError('CONFLICT', { field: 'role', reason: 'role_sudah_dipakai', domain: row.domain });
+  }
+}
+
+export async function createDomain(
+  db: D1Database,
+  input: { domain: string; role: string },
+): Promise<DomainRow> {
+  await assertRoleFree(db, input.role, '');
+  try {
+    await db
+      .prepare('INSERT INTO domains (domain, role) VALUES (?, ?)')
+      .bind(input.domain, input.role)
+      .run();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes('UNIQUE constraint failed: domains.domain')) {
+      throw new AppError('CONFLICT', { field: 'domain' });
+    }
+    throw error;
+  }
+  const row = await getDomain(db, input.domain);
+  if (!row) throw new AppError('INTERNAL', 'domain');
+  return row;
+}
+
+export async function updateDomain(
+  db: D1Database,
+  domain: string,
+  patch: { role?: string; retired_at?: string | null },
+): Promise<DomainRow | null> {
+  if (patch.role !== undefined) await assertRoleFree(db, patch.role, domain);
+  const assignments: string[] = [];
+  const values: (string | null)[] = [];
+  if (patch.role !== undefined) {
+    assignments.push('role = ?');
+    values.push(patch.role);
+  }
+  if (patch.retired_at !== undefined) {
+    assignments.push('retired_at = ?');
+    values.push(patch.retired_at);
+  }
+  if (assignments.length > 0) {
+    await db
+      .prepare(`UPDATE domains SET ${assignments.join(', ')} WHERE domain = ?`)
+      .bind(...values, domain)
+      .run();
+  }
+  return getDomain(db, domain);
+}
+
+/** Hasil pemeriksaan tersimpan. */
+export interface DomainCheckResult {
+  domain: string;
+  mx_ok: boolean;
+  health: string;
+  last_ok: string | null;
+  dns_status: number;
+  records: string[];
+  source: string;
+  served: boolean;
+}
+
+/** Hasil pemeriksaan tanpa menyimpan apa pun. */
+export interface DomainPreview {
+  domain: string;
+  mx_ok: boolean;
+  health: string;
+  dns_status: number;
+  records: string[];
+  source: string;
+  served: boolean;
+}
+
+/** Lookup MX tanpa menyentuh D1 — dipakai sebelum domain didaftarkan. */
+export async function previewDomain(domain: string, served: boolean): Promise<DomainPreview> {
+  const lookup = await lookupMx(domain);
+  const ok = mxUsable(lookup);
+  return {
+    domain,
+    mx_ok: ok,
+    health: ok ? 'ok' : 'dead',
+    dns_status: lookup.dns_status,
+    records: lookup.records,
+    source: lookup.source,
+    served,
+  };
+}
+
+/**
+ * Jalankan lookup MX lalu simpan hasilnya.
+ * - NOERROR + minimal satu record -> mx_ok=1, health=ok, last_ok=sekarang
+ * - selain itu                     -> mx_ok=0, health=dead, last_ok dibiarkan
+ * Waktu memakai `datetime('now')` SQLite supaya format kolom konsisten.
+ */
+export async function checkDomain(
+  db: D1Database,
+  domain: string,
+  served: boolean,
+): Promise<DomainCheckResult> {
+  const existing = await getDomain(db, domain);
+  if (!existing) throw new AppError('NOT_FOUND', { field: 'domain' });
+
+  const lookup: MxLookup = await lookupMx(domain);
+  const ok = mxUsable(lookup);
+  await db
+    .prepare(
+      `UPDATE domains
+          SET mx_ok = ?,
+              health = ?,
+              last_ok = CASE WHEN ? = 1 THEN datetime('now') ELSE last_ok END
+        WHERE domain = ?`,
+    )
+    .bind(ok ? 1 : 0, ok ? 'ok' : 'dead', ok ? 1 : 0, domain)
+    .run();
+
+  const row = (await getDomain(db, domain)) ?? existing;
+  return {
+    domain: row.domain,
+    mx_ok: row.mx_ok === 1,
+    health: row.health,
+    last_ok: row.last_ok,
+    dns_status: lookup.dns_status,
+    records: lookup.records,
+    source: lookup.source,
+    served,
+  };
+}
+
+/** Dipakai modul alias: domain harus terdaftar, hidup, dan punya MX. */
+export async function assertDomainUsable(db: D1Database, domain: string): Promise<void> {
+  const row = await getDomain(db, domain);
+  if (!row || row.retired_at !== null) throw new AppError('VALIDATION', { field: 'domain' });
+  if (row.mx_ok !== 1) throw new AppError('VALIDATION', { field: 'domain', reason: 'mx_belum_ok' });
+}
+
+/** Berapa alias yang masih aktif di domain ini (penghalang hapus). */
+export async function domainUsage(db: D1Database, domain: string): Promise<number> {
+  const row = await db
+    .prepare('SELECT COUNT(*) AS n FROM aliases WHERE domain = ?')
+    .bind(domain)
+    .first<{ n: number }>();
+  return row?.n ?? 0;
+}
+
+export async function deleteDomain(db: D1Database, domain: string): Promise<void> {
+  const used = await domainUsage(db, domain);
+  if (used > 0) {
+    throw new AppError('CONFLICT', { field: 'domain', reason: 'domain_masih_punya_alias', aliases: used });
+  }
+  await db.prepare('DELETE FROM domains WHERE domain = ?').bind(domain).run();
+}
+
+/** Ringkasan untuk dashboard Fase 4: primary/standby aktif, mx, degradasi. */
+export async function domainSummary(db: D1Database): Promise<{
+  primary: string | null;
+  standby: string | null;
+  primary_mx_ok: boolean;
+  standby_mx_ok: boolean;
+  degraded: boolean;
+}> {
+  const rows = await listDomains(db);
+  const active = rows.filter((row) => row.retired_at === null);
+  const primary = active.find((row) => row.role === 'primary') ?? null;
+  const standby = active.find((row) => row.role === 'standby') ?? null;
+  const primaryOk = primary?.mx_ok === 1;
+  const standbyOk = standby?.mx_ok === 1;
+  return {
+    primary: primary?.domain ?? null,
+    standby: standby?.domain ?? null,
+    primary_mx_ok: primaryOk,
+    standby_mx_ok: standbyOk,
+    // Mode domain tunggal = rantai pemulihan tidak bisa pindah domain.
+    degraded: !(primaryOk && standbyOk),
+  };
+}

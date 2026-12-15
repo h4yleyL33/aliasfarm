@@ -59,7 +59,13 @@ Kebijakan password tiap provider belum diverifikasi; kalau ada yang menolak simb
 atau membatasi panjang, aturan itu masuk ke `providers.notes` + parameter generator
 per provider. Tidak ada nilai yang dikarang sekarang.
 
-## 8. Yang sudah terverifikasi (bukan TODO)
+## 8. Satu `primary` + satu `standby` (M3, Fase 3 → 4)
+
+Aturan "satu primary dan satu standby aktif" ditegakkan di `modules/domains.ts`.
+Domain yang sudah tidak dipakai harus di-`PATCH retired_at` dulu. Belum ada kolom
+`role_history`; kalau Fase 4 butuh jejak rotasi domain, itu migrasi baru.
+
+## 9. Yang sudah terverifikasi (bukan TODO)
 
 - Checksum MinGit 2.56.1.2 (SHA-256) cocok dengan halaman release git-for-windows:
   `e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28`.
@@ -68,3 +74,6 @@ per provider. Tidak ada nilai yang dikarang sekarang.
 - R2 `aliasfarm-backup` dan `aliasfarm-archive`: **belum dibuat** (nama bucket sudah
   dipakai di `wrangler.jsonc`, pembuatan nyata dilakukan di Fase 14 saat backup dipakai).
   `wrangler dev --local` mensimulasikan keduanya, jadi Fase 0 tidak terpengaruh.
+- DNS-over-HTTPS dipakai untuk MX: `https://cloudflare-dns.com/dns-query?name=…&type=MX`
+  (header `accept: application/dns-json`) dengan fallback `https://dns.google/resolve`.
+  Diuji Fase 3: `gmail.com` → 5 record MX; domain NXDOMAIN → `Status:3`.

@@ -3,28 +3,160 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { Env } from '../env.js';
 import { assertBearer } from '../lib/secure.js';
 import { AppError } from '../lib/errors.js';
-import { readJsonObject, requireString, optionalInt } from '../lib/validate.js';
+import {
+  optionalBool,
+  optionalEnum,
+  optionalInt,
+  optionalIntOrNull,
+  optionalString,
+  readJsonObject,
+  requireEnum,
+  requireIntParam,
+  requireString,
+  type Json,
+} from '../lib/validate.js';
+import { isValidDomain, normalizeDomain, parseMailDomains } from '../lib/mail.js';
 import {
   ACCOUNT_HEALTH,
   ACCOUNT_STATES,
   createAccount,
+  getAccount,
   listAccounts,
   revealAccountSecrets,
+  setAccountPersona,
   toPublicAccount,
   verifyAccountTotp,
 } from '../modules/accounts.js';
+import {
+  createPersona,
+  deletePersona,
+  getPersona,
+  listPersonas,
+  personaUsage,
+  updatePersona,
+  type PersonaPatch,
+} from '../modules/personas.js';
+import {
+  PROVIDER_STATUSES,
+  TRIAL_KINDS,
+  createProvider,
+  deleteProvider,
+  getProvider,
+  listProviders,
+  providerUsage,
+  toPublicProvider,
+  updateProvider,
+  type ProviderPatch,
+} from '../modules/providers.js';
+import {
+  DOMAIN_ROLES,
+  checkDomain,
+  createDomain,
+  deleteDomain,
+  domainSummary,
+  getDomain,
+  listDomains,
+  previewDomain,
+  toPublicDomain,
+  updateDomain,
+} from '../modules/domains.js';
 
 export type AppEnv = { Bindings: Env; Variables: { bodyBytes: Uint8Array } };
 
 /**
  * Admin API. Semua rute di sini wajib `API_KEY`.
  * Rute yang belum diimplementasikan jatuh ke fallback 404 NOT_FOUND.
+ * Semua kegagalan input menjadi VALIDATION dengan `detail.field`.
  */
 export const admin = new Hono<AppEnv>();
 
 admin.use('*', async (c, next) => {
   assertBearer(c.req.header('authorization'), c.env.API_KEY);
   await next();
+});
+
+const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+const URL_RE = /^https?:\/\/[^\s]+$/i;
+const DATETIME_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function ensureUrl(field: string, value: string | null | undefined): void {
+  if (value === null || value === undefined) return;
+  if (!URL_RE.test(value)) throw new AppError('VALIDATION', { field });
+}
+
+function ensureDatetime(field: string, value: string | null | undefined): void {
+  if (value === null || value === undefined) return;
+  if (value.length === 0 || !DATETIME_RE.test(value)) {
+    throw new AppError('VALIDATION', { field });
+  }
+}
+
+// ---------- M1: personas ----------
+
+function readPersonaPatch(body: Json, forCreate: boolean): PersonaPatch {
+  const patch: PersonaPatch = {};
+  if (forCreate) {
+    patch.label = requireString(body, 'label', { min: 1, max: 80 });
+    patch.full_name = requireString(body, 'full_name', { min: 1, max: 160 });
+  } else {
+    if ('label' in body) patch.label = requireString(body, 'label', { min: 1, max: 80 });
+    if ('full_name' in body) patch.full_name = requireString(body, 'full_name', { min: 1, max: 160 });
+  }
+  if ('dob' in body) {
+    const dob = optionalString(body, 'dob', { max: 10 });
+    if (dob !== null && dob !== undefined && !DATE_RE.test(dob)) {
+      throw new AppError('VALIDATION', { field: 'dob' });
+    }
+    patch.dob = dob ?? null;
+  }
+  if ('timezone' in body) patch.timezone = optionalString(body, 'timezone', { max: 60 }) ?? null;
+  if ('locale' in body) patch.locale = optionalString(body, 'locale', { max: 40 }) ?? null;
+  if ('ua' in body) patch.ua = optionalString(body, 'ua', { max: 400 }) ?? null;
+  if ('notes' in body) patch.notes = optionalString(body, 'notes', { max: 1000 }) ?? null;
+  return patch;
+}
+
+admin.get('/personas', async (c) => {
+  const personas = await listPersonas(c.env.DB);
+  return c.json({ personas, count: personas.length });
+});
+
+admin.post('/personas', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const patch = readPersonaPatch(body, true);
+  const persona = await createPersona(c.env.DB, {
+    ...patch,
+    label: patch.label as string,
+    full_name: patch.full_name as string,
+  });
+  return c.json({ persona }, 201 as ContentfulStatusCode);
+});
+
+admin.get('/personas/:id', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const persona = await getPersona(c.env.DB, id);
+  if (!persona) throw new AppError('NOT_FOUND');
+  const usage = await personaUsage(c.env.DB, id);
+  return c.json({ persona, usage });
+});
+
+admin.patch('/personas/:id', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const existing = await getPersona(c.env.DB, id);
+  if (!existing) throw new AppError('NOT_FOUND');
+  const patch = readPersonaPatch(readJsonObject(c.get('bodyBytes')), false);
+  const persona = await updatePersona(c.env.DB, id, patch);
+  if (!persona) throw new AppError('NOT_FOUND');
+  return c.json({ persona });
+});
+
+admin.delete('/personas/:id', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const existing = await getPersona(c.env.DB, id);
+  if (!existing) throw new AppError('NOT_FOUND');
+  await deletePersona(c.env.DB, id);
+  return c.json({ deleted: true, id });
 });
 
 // ---------- M5/M8: accounts ----------
@@ -35,24 +167,25 @@ admin.get('/accounts', async (c) => {
   return c.json({ accounts, count: accounts.length });
 });
 
+admin.get('/accounts/:id', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const row = await getAccount(c.env.DB, id);
+  if (!row) throw new AppError('NOT_FOUND');
+  return c.json({ account: toPublicAccount(row) });
+});
+
 admin.post('/accounts', async (c) => {
   const body = readJsonObject(c.get('bodyBytes'));
   const alias = requireString(body, 'alias', { min: 3, max: 254 });
   if (!/^[^@\s]+@[^@\s]+$/.test(alias)) throw new AppError('VALIDATION', { field: 'alias' });
-  const providerSlug = requireString(body, 'provider_slug', { min: 1, max: 40 });
-  if (!/^[a-z0-9][a-z0-9_-]*$/i.test(providerSlug)) {
+  const providerSlug = requireString(body, 'provider_slug', { min: 1, max: 40 }).toLowerCase();
+  if (!SLUG_RE.test(providerSlug)) {
     throw new AppError('VALIDATION', { field: 'provider_slug' });
   }
   const email = requireString(body, 'email', { min: 3, max: 254 });
 
-  const state = body.state === undefined ? 'created' : requireString(body, 'state', { max: 20 });
-  if (!(ACCOUNT_STATES as readonly string[]).includes(state)) {
-    throw new AppError('VALIDATION', { field: 'state' });
-  }
-  const health = body.health === undefined ? 'unknown' : requireString(body, 'health', { max: 20 });
-  if (!(ACCOUNT_HEALTH as readonly string[]).includes(health)) {
-    throw new AppError('VALIDATION', { field: 'health' });
-  }
+  const state = optionalEnum(body, 'state', ACCOUNT_STATES) ?? 'created';
+  const health = optionalEnum(body, 'health', ACCOUNT_HEALTH) ?? 'unknown';
 
   // password & TOTP selalu dibuat Worker; klien tidak boleh mengirim rahasia.
   if ('password' in body || 'totp_secret' in body) {
@@ -76,6 +209,21 @@ admin.post('/accounts', async (c) => {
   return c.json({ account, secrets }, 201 as ContentfulStatusCode);
 });
 
+/** Fase 3: satu-satunya field yang boleh diubah di sini adalah `persona_id`. */
+admin.patch('/accounts/:id', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const body = readJsonObject(c.get('bodyBytes'));
+  if (!('persona_id' in body)) throw new AppError('VALIDATION', { field: 'persona_id' });
+  const raw = body.persona_id;
+  let personaId: number | null;
+  if (raw === null) personaId = null;
+  else if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1) personaId = raw;
+  else throw new AppError('VALIDATION', { field: 'persona_id' });
+  const account = await setAccountPersona(c.env.DB, id, personaId);
+  if (!account) throw new AppError('NOT_FOUND');
+  return c.json({ account });
+});
+
 admin.post('/accounts/:id/reveal', async (c) => {
   const id = requireIntParam(c.req.param('id'));
   const field = (c.req.query('field') ?? 'password').toLowerCase();
@@ -97,12 +245,166 @@ admin.post('/accounts/:id/verify-totp', async (c) => {
   return c.json({ id, at: now, valid });
 });
 
-function requireIntParam(raw: string | undefined): number {
-  if (!raw || !/^\d+$/.test(raw)) throw new AppError('VALIDATION', { field: 'id' });
-  const id = Number(raw);
-  if (!Number.isSafeInteger(id) || id < 1) throw new AppError('VALIDATION', { field: 'id' });
-  return id;
+// ---------- M12: providers ----------
+
+function readProviderPatch(body: Json, forCreate: boolean): ProviderPatch {
+  const patch: ProviderPatch = {};
+  if (forCreate) patch.name = requireString(body, 'name', { min: 1, max: 80 });
+  else if ('name' in body) patch.name = requireString(body, 'name', { min: 1, max: 80 });
+
+  if ('signup_url' in body) {
+    const value = optionalString(body, 'signup_url', { max: 500 }) ?? null;
+    ensureUrl('signup_url', value);
+    patch.signup_url = value;
+  }
+  if ('refresh_url' in body) {
+    const value = optionalString(body, 'refresh_url', { max: 500 }) ?? null;
+    ensureUrl('refresh_url', value);
+    patch.refresh_url = value;
+  }
+  if ('health_url' in body) {
+    const value = optionalString(body, 'health_url', { max: 500 }) ?? null;
+    ensureUrl('health_url', value);
+    patch.health_url = value;
+  }
+  if ('trial_kind' in body) patch.trial_kind = requireEnum(body, 'trial_kind', TRIAL_KINDS);
+  if ('status' in body) patch.status = requireEnum(body, 'status', PROVIDER_STATUSES);
+
+  const card = optionalBool(body, 'card_required');
+  if (card !== undefined) patch.card_required = card;
+  const phone = optionalBool(body, 'phone_required');
+  if (phone !== undefined) patch.phone_required = phone;
+  const totp = optionalBool(body, 'totp_required');
+  if (totp !== undefined) patch.totp_required = totp;
+
+  const credits = optionalIntOrNull(body, 'credits', { min: 0, max: 1_000_000_000 });
+  if (credits !== undefined) patch.credits = credits;
+  const windowDays = optionalIntOrNull(body, 'window_days', { min: 1, max: 3650 });
+  if (windowDays !== undefined) patch.window_days = windowDays;
+  const dailyCap = optionalIntOrNull(body, 'daily_cap', { min: 0, max: 1_000_000 });
+  if (dailyCap !== undefined) patch.daily_cap = dailyCap;
+
+  const score = optionalInt(body, 'score', { min: 0, max: 100 });
+  if (score !== undefined) patch.score = score;
+  const confidence = optionalInt(body, 'confidence', { min: 0, max: 100 });
+  if (confidence !== undefined) patch.confidence = confidence;
+
+  if ('reviewed_at' in body) {
+    const value = optionalString(body, 'reviewed_at', { max: 40 }) ?? null;
+    ensureDatetime('reviewed_at', value);
+    patch.reviewed_at = value;
+  }
+  if ('notes' in body) patch.notes = optionalString(body, 'notes', { max: 2000 }) ?? null;
+  return patch;
 }
+
+admin.get('/providers', async (c) => {
+  const rows = await listProviders(c.env.DB);
+  const providers = rows.map(toPublicProvider);
+  return c.json({ providers, count: providers.length });
+});
+
+admin.get('/providers/:slug', async (c) => {
+  const slug = c.req.param('slug');
+  const row = await getProvider(c.env.DB, slug);
+  if (!row) throw new AppError('NOT_FOUND');
+  const usage = await providerUsage(c.env.DB, slug);
+  return c.json({ provider: toPublicProvider(row), usage });
+});
+
+admin.post('/providers', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const slug = requireString(body, 'slug', { min: 1, max: 40 }).toLowerCase();
+  if (!SLUG_RE.test(slug)) throw new AppError('VALIDATION', { field: 'slug' });
+  const patch = readProviderPatch(body, true);
+  const provider = await createProvider(c.env.DB, {
+    ...patch,
+    slug,
+    name: patch.name as string,
+  });
+  return c.json({ provider }, 201 as ContentfulStatusCode);
+});
+
+admin.patch('/providers/:slug', async (c) => {
+  const slug = c.req.param('slug');
+  const existing = await getProvider(c.env.DB, slug);
+  if (!existing) throw new AppError('NOT_FOUND');
+  const patch = readProviderPatch(readJsonObject(c.get('bodyBytes')), false);
+  const provider = await updateProvider(c.env.DB, slug, patch);
+  if (!provider) throw new AppError('NOT_FOUND');
+  return c.json({ provider });
+});
+
+admin.delete('/providers/:slug', async (c) => {
+  const slug = c.req.param('slug');
+  const existing = await getProvider(c.env.DB, slug);
+  if (!existing) throw new AppError('NOT_FOUND');
+  await deleteProvider(c.env.DB, slug);
+  return c.json({ deleted: true, slug });
+});
+
+// ---------- M3: domains ----------
+
+admin.get('/domains', async (c) => {
+  const served = parseMailDomains(c.env.MAIL_DOMAINS);
+  const rows = await listDomains(c.env.DB);
+  const domains = rows.map((row) => toPublicDomain(row, served.includes(row.domain)));
+  const summary = await domainSummary(c.env.DB);
+  return c.json({ domains, count: domains.length, summary });
+});
+
+admin.post('/domains', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const domain = normalizeDomain(requireString(body, 'domain', { min: 4, max: 253 }));
+  if (!isValidDomain(domain)) throw new AppError('VALIDATION', { field: 'domain' });
+  const role = optionalEnum(body, 'role', DOMAIN_ROLES) ?? 'primary';
+  const row = await createDomain(c.env.DB, { domain, role });
+  const served = parseMailDomains(c.env.MAIL_DOMAINS).includes(domain);
+  return c.json({ domain: toPublicDomain(row, served) }, 201 as ContentfulStatusCode);
+});
+
+admin.patch('/domains/:domain', async (c) => {
+  const domain = normalizeDomain(c.req.param('domain'));
+  const existing = await getDomain(c.env.DB, domain);
+  if (!existing) throw new AppError('NOT_FOUND');
+  const body = readJsonObject(c.get('bodyBytes'));
+  const patch: { role?: string; retired_at?: string | null } = {};
+  const role = optionalEnum(body, 'role', DOMAIN_ROLES);
+  if (role !== undefined) patch.role = role;
+  if ('retired_at' in body) {
+    const value = optionalString(body, 'retired_at', { max: 40 }) ?? null;
+    ensureDatetime('retired_at', value);
+    patch.retired_at = value;
+  }
+  const row = await updateDomain(c.env.DB, domain, patch);
+  if (!row) throw new AppError('NOT_FOUND');
+  const served = parseMailDomains(c.env.MAIL_DOMAINS).includes(domain);
+  return c.json({ domain: toPublicDomain(row, served) });
+});
+
+admin.post('/domains/check', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const domain = normalizeDomain(requireString(body, 'domain', { min: 4, max: 253 }));
+  if (!isValidDomain(domain)) throw new AppError('VALIDATION', { field: 'domain' });
+  const served = parseMailDomains(c.env.MAIL_DOMAINS).includes(domain);
+  const result = await previewDomain(domain, served);
+  return c.json(result);
+});
+
+admin.post('/domains/:domain/check', async (c) => {
+  const domain = normalizeDomain(c.req.param('domain'));
+  const served = parseMailDomains(c.env.MAIL_DOMAINS).includes(domain);
+  const result = await checkDomain(c.env.DB, domain, served);
+  return c.json(result);
+});
+
+admin.delete('/domains/:domain', async (c) => {
+  const domain = normalizeDomain(c.req.param('domain'));
+  const existing = await getDomain(c.env.DB, domain);
+  if (!existing) throw new AppError('NOT_FOUND');
+  await deleteDomain(c.env.DB, domain);
+  return c.json({ deleted: true, domain });
+});
 
 admin.all('*', () => {
   throw new AppError('NOT_FOUND');

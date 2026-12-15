@@ -57,15 +57,24 @@ function writeBigFixture() {
   return readFileSync(BIG_FILE);
 }
 
-/** Baris fixture Fase 2 dihapus supaya run berulang tidak kena UNIQUE alias. */
+/** Baris fixture dihapus supaya run berulang tidak kena UNIQUE alias/label. */
 function purgeFixtures(label) {
   try {
     const { db } = openLocalDatabase(ROOT);
     try {
-      const removed = db
-        .prepare('DELETE FROM accounts WHERE alias LIKE ?')
-        .run(`${F2_PREFIX}%@${F2_DOMAIN}`);
-      log.push(`[smoke] ${label}: hapus ${removed.changes} baris fixture\n`);
+      const steps = [
+        ['DELETE FROM accounts WHERE alias LIKE ?', `${F2_PREFIX}%@${F2_DOMAIN}`],
+        ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f03-%'],
+        ['DELETE FROM aliases WHERE provider_slug LIKE ?', 'f03-%'],
+        ['DELETE FROM model_map WHERE provider_slug LIKE ?', 'f03-%'],
+        ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f03-%'],
+        ['DELETE FROM personas WHERE label LIKE ?', 'f03-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f03-%'],
+        ['DELETE FROM domains WHERE domain LIKE ?', 'f03-%'],
+      ];
+      let total = 0;
+      for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
+      log.push(`[smoke] ${label}: hapus ${total} baris fixture\n`);
     } finally {
       db.close();
     }
@@ -162,6 +171,25 @@ async function postJson(path, payload, options = {}) {
   return { status: res.status, raw, body: parseJson(raw) };
 }
 
+async function patchJson(path, payload, options = {}) {
+  const res = await fetch(`${BASE}${path}`, {
+    method: 'PATCH',
+    headers: options.noKey ? { 'content-type': 'application/json' } : authHeaders({ 'content-type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  const raw = await res.text();
+  return { status: res.status, raw, body: parseJson(raw) };
+}
+
+async function deleteJson(path, options = {}) {
+  const res = await fetch(`${BASE}${path}`, {
+    method: 'DELETE',
+    headers: options.noKey ? {} : authHeaders(),
+  });
+  const raw = await res.text();
+  return { status: res.status, raw, body: parseJson(raw) };
+}
+
 const SECRET_KEYS = [
   'password',
   'password_ct',
@@ -187,6 +215,11 @@ const state = {
   accountB: null,
   secretsA: null,
   secretsB: null,
+  personaA: null,
+  personaB: null,
+  providerFixture: null,
+  accountA1: null,
+  accountA2: null,
 };
 
 try {
@@ -400,6 +433,371 @@ try {
     expect(res.body?.detail?.field === 'alias', `detail.field bukan alias: ${res.raw.slice(0, 200)}`);
     return res.raw.trim();
   });
+  // ================= Fase 3 — personas / providers / domains =================
+
+  await check('F3 GET /api/personas -> 200, tidak ada sisa fixture', async () => {
+    const res = await getJson('/api/personas');
+    expect(res.status === 200, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    const rows = res.body?.personas;
+    expect(Array.isArray(rows), `personas bukan array: ${res.raw.slice(0, 200)}`);
+    expect(res.body?.count === rows.length, `count tidak cocok: ${res.raw.slice(0, 200)}`);
+    expect(rows.filter((row) => row.label.startsWith('f03-')).length === 0, 'fixture f03 tertinggal');
+    return `count=${rows.length}`;
+  });
+
+  await check('F3 POST /api/personas -> 201', async () => {
+    const res = await postJson('/api/personas', {
+      label: 'f03-persona-a',
+      full_name: 'F03 Persona A',
+      dob: '1990-01-02',
+      timezone: 'Asia/Jakarta',
+      locale: 'id-ID',
+      ua: 'aliasfarm-smoke/1.0',
+    });
+    expect(res.status === 201, `status ${res.status}, body ${res.raw.slice(0, 300)}`);
+    const persona = res.body?.persona;
+    expect(Number.isInteger(persona?.id), `persona.id hilang: ${res.raw.slice(0, 200)}`);
+    expect(persona.timezone === 'Asia/Jakarta' && persona.dob === '1990-01-02', 'field tidak tersimpan');
+    state.personaA = persona;
+    return `id=${persona.id} label=${persona.label}`;
+  });
+
+  await check('F3 POST /api/personas tanpa full_name -> 400 VALIDATION field=full_name', async () => {
+    const res = await postJson('/api/personas', { label: 'f03-persona-x' });
+    expect(res.status === 400, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.code === 'VALIDATION', `code bukan VALIDATION: ${res.raw.slice(0, 200)}`);
+    expect(res.body?.detail?.field === 'full_name', `detail.field bukan full_name: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 POST /api/personas label duplikat -> 409 CONFLICT field=label', async () => {
+    const res = await postJson('/api/personas', {
+      label: 'f03-persona-a',
+      full_name: 'Duplikat',
+    });
+    expect(res.status === 409, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.code === 'CONFLICT', `code bukan CONFLICT: ${res.raw.slice(0, 200)}`);
+    expect(res.body?.detail?.field === 'label', `detail.field bukan label: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 GET /api/personas/:id -> 200 + usage', async () => {
+    const res = await getJson(`/api/personas/${state.personaA.id}`);
+    expect(res.status === 200, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.persona?.id === state.personaA.id, 'persona.id tidak cocok');
+    expect(res.body?.usage?.total === 0, `usage.total bukan 0: ${res.raw.slice(0, 200)}`);
+    return `usage.total=${res.body.usage.total}`;
+  });
+
+  await check('F3 PATCH /api/personas/:id -> 200 ubah full_name', async () => {
+    const res = await patchJson(`/api/personas/${state.personaA.id}`, { full_name: 'F03 Persona A (ubah)' });
+    expect(res.status === 200, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.persona?.full_name === 'F03 Persona A (ubah)', 'full_name tidak berubah');
+    expect(res.body?.persona?.timezone === 'Asia/Jakarta', 'field lain ikut berubah');
+    return res.raw.trim();
+  });
+
+  await check('F3 PATCH /api/personas/:id dob tidak valid -> 400 VALIDATION field=dob', async () => {
+    const res = await patchJson(`/api/personas/${state.personaA.id}`, { dob: '31-12-1990' });
+    expect(res.status === 400, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.detail?.field === 'dob', `detail.field bukan dob: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 GET /api/personas/999999 -> 404 NOT_FOUND', async () => {
+    const res = await getJson('/api/personas/999999');
+    expect(res.status === 404, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.code === 'NOT_FOUND', `code bukan NOT_FOUND: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 POST /api/providers -> 201, flag disimpan sebagai boolean', async () => {
+    const res = await postJson('/api/providers', {
+      slug: 'f03-fixture',
+      name: 'F03 Fixture',
+      trial_kind: 'durable',
+      card_required: true,
+      signup_url: null,
+    });
+    expect(res.status === 201, `status ${res.status}, body ${res.raw.slice(0, 300)}`);
+    const p = res.body?.provider;
+    expect(p?.slug === 'f03-fixture', `slug salah: ${res.raw.slice(0, 200)}`);
+    expect(p.card_required === true, 'card_required bukan boolean true');
+    expect(p.phone_required === false && p.totp_required === false, 'flag default bukan false');
+    expect(p.status === 'probe' && p.trial_kind === 'durable', 'default status/trial_kind salah');
+    expect(p.signup_url === null, 'signup_url null tidak dipertahankan');
+    state.providerFixture = p;
+    return `slug=${p.slug} card_required=${p.card_required} status=${p.status}`;
+  });
+
+  await check('F3 POST /api/providers slug duplikat -> 409 CONFLICT field=slug', async () => {
+    const res = await postJson('/api/providers', { slug: 'f03-fixture', name: 'Duplikat' });
+    expect(res.status === 409, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.detail?.field === 'slug', `detail.field bukan slug: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 PATCH /api/providers/:slug -> 200 skor, status, credits null', async () => {
+    const res = await patchJson('/api/providers/f03-fixture', {
+      score: 95,
+      status: 'active',
+      credits: null,
+      phone_required: false,
+      notes: 'diuji Fase 3',
+    });
+    expect(res.status === 200, `status ${res.status}, body ${res.raw.slice(0, 300)}`);
+    const p = res.body?.provider;
+    expect(p?.score === 95 && p?.status === 'active', `tidak berubah: ${res.raw.slice(0, 200)}`);
+    expect(p.credits === null, 'credits bukan null');
+    expect(p.card_required === true && p.notes === 'diuji Fase 3', 'field lain hilang');
+    return `score=${p.score} status=${p.status} credits=${p.credits}`;
+  });
+
+  await check('F3 PATCH /api/providers score=101 -> 400 VALIDATION field=score', async () => {
+    const res = await patchJson('/api/providers/f03-fixture', { score: 101 });
+    expect(res.status === 400, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.detail?.field === 'score', `detail.field bukan score: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 PATCH /api/providers trial_kind ngawur -> 400 VALIDATION field=trial_kind', async () => {
+    const res = await patchJson('/api/providers/f03-fixture', { trial_kind: 'bogus' });
+    expect(res.status === 400, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.detail?.field === 'trial_kind', `detail.field bukan trial_kind: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 GET /api/providers/f03-hilang -> 404 NOT_FOUND', async () => {
+    const res = await getJson('/api/providers/f03-hilang');
+    expect(res.status === 404, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 GET /api/providers -> 200 memuat seed + fixture', async () => {
+    const res = await getJson('/api/providers');
+    expect(res.status === 200, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    const slugs = (res.body?.providers ?? []).map((p) => p.slug);
+    expect(slugs.includes('f03-fixture'), 'fixture tidak muncul');
+    expect(slugs.includes('kiro'), 'seed kiro hilang');
+    expect(res.body?.count === slugs.length, 'count tidak cocok');
+    return `count=${slugs.length} slugs=${slugs.join(',')}`;
+  });
+
+  await check('F3 POST /api/accounts dengan persona -> 201', async () => {
+    const res = await postJson('/api/accounts', {
+      alias: 'f03-a1@example.test',
+      provider_slug: 'f03-fixture',
+      email: 'f03-a1@example.test',
+      persona_id: state.personaA.id,
+    });
+    expect(res.status === 201, `status ${res.status}, body ${res.raw.slice(0, 300)}`);
+    expect(res.body?.account?.persona_id === state.personaA.id, 'persona_id tidak tersimpan');
+    state.accountA1 = res.body.account;
+    return `account_id=${res.body.account.id} persona_id=${res.body.account.persona_id}`;
+  });
+
+  await check('F3 A5: persona sama + provider sama -> 409 CONFLICT field=persona_id', async () => {
+    const res = await postJson('/api/accounts', {
+      alias: 'f03-a2@example.test',
+      provider_slug: 'f03-fixture',
+      email: 'f03-a2@example.test',
+      persona_id: state.personaA.id,
+    });
+    expect(res.status === 409, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.detail?.field === 'persona_id', `detail.field bukan persona_id: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 POST /api/accounts persona tidak ada -> 400 VALIDATION field=persona_id', async () => {
+    const res = await postJson('/api/accounts', {
+      alias: 'f03-a3@example.test',
+      provider_slug: 'f03-fixture',
+      email: 'f03-a3@example.test',
+      persona_id: 999999,
+    });
+    expect(res.status === 400, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.detail?.field === 'persona_id', `detail.field bukan persona_id: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 POST /api/accounts provider tidak ada -> 400 VALIDATION field=provider_slug', async () => {
+    const res = await postJson('/api/accounts', {
+      alias: 'f03-a3@example.test',
+      provider_slug: 'f03-nope',
+      email: 'f03-a3@example.test',
+    });
+    expect(res.status === 400, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.detail?.field === 'provider_slug', `detail.field bukan provider_slug: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 POST /api/accounts persona=null -> 201', async () => {
+    const res = await postJson('/api/accounts', {
+      alias: 'f03-a2@example.test',
+      provider_slug: 'f03-fixture',
+      email: 'f03-a2@example.test',
+    });
+    expect(res.status === 201, `status ${res.status}, body ${res.raw.slice(0, 300)}`);
+    expect(res.body?.account?.persona_id === null, 'persona_id bukan null');
+    state.accountA2 = res.body.account;
+    return `account_id=${res.body.account.id}`;
+  });
+
+  await check('F3 PATCH /api/accounts/:id persona bentrok -> 409 CONFLICT', async () => {
+    const res = await patchJson(`/api/accounts/${state.accountA2.id}`, { persona_id: state.personaA.id });
+    expect(res.status === 409, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.detail?.field === 'persona_id', `detail.field bukan persona_id: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 DELETE /api/personas/:id saat dipakai -> 409 CONFLICT', async () => {
+    const res = await deleteJson(`/api/personas/${state.personaA.id}`);
+    expect(res.status === 409, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.code === 'CONFLICT', `code bukan CONFLICT: ${res.raw.slice(0, 200)}`);
+    expect(res.body?.detail?.reason === 'persona_dipakai_akun', `reason salah: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 PATCH /api/accounts/:id persona=null -> 200', async () => {
+    const res = await patchJson(`/api/accounts/${state.accountA1.id}`, { persona_id: null });
+    expect(res.status === 200, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.account?.persona_id === null, 'persona_id tidak dilepas');
+    return res.raw.trim();
+  });
+
+  await check('F3 DELETE /api/personas/:id setelah dilepas -> 200', async () => {
+    const res = await deleteJson(`/api/personas/${state.personaA.id}`);
+    expect(res.status === 200, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.deleted === true && res.body?.id === state.personaA.id, `body aneh: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 GET /api/personas/:id setelah dihapus -> 404', async () => {
+    const res = await getJson(`/api/personas/${state.personaA.id}`);
+    expect(res.status === 404, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 DELETE /api/providers/:slug saat dipakai akun -> 409 CONFLICT', async () => {
+    const res = await deleteJson('/api/providers/f03-fixture');
+    expect(res.status === 409, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.detail?.reason === 'provider_masih_dipakai', `reason salah: ${res.raw.slice(0, 200)}`);
+    expect(Array.isArray(res.body?.detail?.blockers) && res.body.detail.blockers.includes('accounts'), `blockers salah: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 POST lalu DELETE /api/providers tanpa referensi -> 201 / 200', async () => {
+    const created = await postJson('/api/providers', { slug: 'f03-empty', name: 'F03 Kosong' });
+    expect(created.status === 201, `create status ${created.status}: ${created.raw.slice(0, 200)}`);
+    const removed = await deleteJson('/api/providers/f03-empty');
+    expect(removed.status === 200, `delete status ${removed.status}: ${removed.raw.slice(0, 200)}`);
+    const after = await getJson('/api/providers/f03-empty');
+    expect(after.status === 404, `masih ada setelah hapus: ${after.status}`);
+    return 'create=201 delete=200 get=404';
+  });
+
+  await check('F3 GET /api/providers tanpa key -> 401 UNAUTHORIZED', async () => {
+    const res = await getJson('/api/providers', { noKey: true });
+    expect(res.status === 401, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.code === 'UNAUTHORIZED', `code bukan UNAUTHORIZED: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 POST /api/domains -> 201 normalisasi, served=false, mx_ok=false', async () => {
+    const res = await postJson('/api/domains', { domain: 'F03-Primary.Example.' });
+    expect(res.status === 201, `status ${res.status}, body ${res.raw.slice(0, 300)}`);
+    const d = res.body?.domain;
+    expect(d?.domain === 'f03-primary.example', `domain tidak dinormalisasi: ${res.raw.slice(0, 200)}`);
+    expect(d.role === 'primary', 'role default bukan primary');
+    expect(d.mx_ok === false, 'mx_ok harus false sebelum check');
+    expect(d.served === false, 'served harus false (tidak ada di MAIL_DOMAINS)');
+    return `domain=${d.domain} role=${d.role} mx_ok=${d.mx_ok} served=${d.served}`;
+  });
+
+  await check('F3 POST /api/domains primary kedua -> 409 CONFLICT field=role', async () => {
+    const res = await postJson('/api/domains', { domain: 'f03-primary2.example', role: 'primary' });
+    expect(res.status === 409, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.detail?.field === 'role', `detail.field bukan role: ${res.raw.slice(0, 200)}`);
+    expect(res.body?.detail?.domain === 'f03-primary.example', `detail.domain salah: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F3 POST /api/domains standby -> 201', async () => {
+    const res = await postJson('/api/domains', { domain: 'f03-standby.example', role: 'standby' });
+    expect(res.status === 201, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.domain?.role === 'standby', 'role bukan standby');
+    return res.raw.trim();
+  });
+
+  await check('F3 GET /api/domains -> summary primary/standby, degraded=true', async () => {
+    const res = await getJson('/api/domains');
+    expect(res.status === 200, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    const s = res.body?.summary;
+    expect(s?.primary === 'f03-primary.example', `primary salah: ${res.raw.slice(0, 200)}`);
+    expect(s?.standby === 'f03-standby.example', `standby salah: ${res.raw.slice(0, 200)}`);
+    expect(s?.degraded === true, 'degraded harus true saat mx belum ok');
+    const mine = (res.body?.domains ?? []).filter((d) => d.domain.startsWith('f03-'));
+    expect(mine.length === 2, `fixture domain bukan 2: ${mine.length}`);
+    return `primary=${s.primary} standby=${s.standby} degraded=${s.degraded}`;
+  });
+
+  await check('F3 POST /api/domains/check NXDOMAIN -> 200 mx_ok=false (atau 502 bila jaringan mati)', async () => {
+    const res = await postJson('/api/domains/check', { domain: 'f03-nxdomain.example' });
+    if (res.status === 502 && res.body?.code === 'ALL_FAILED') {
+      return `SKIP: DNS-over-HTTPS tidak terjangkau (${res.body.code})`;
+    }
+    expect(res.status === 200, `status ${res.status}, body ${res.raw.slice(0, 300)}`);
+    expect(res.body?.mx_ok === false, `mx_ok bukan false: ${res.raw.slice(0, 300)}`);
+    expect(res.body?.dns_status === 3, `dns_status bukan 3: ${res.raw.slice(0, 300)}`);
+    expect(res.body?.records?.length === 0, 'records harus kosong');
+    return `dns_status=${res.body.dns_status} mx_ok=${res.body.mx_ok} source=${res.body.source}`;
+  });
+
+  await check('F3 POST /api/domains/:domain/check -> mx_ok=0, health=dead tersimpan', async () => {
+    const res = await postJson('/api/domains/f03-primary.example/check', {});
+    if (res.status === 502 && res.body?.code === 'ALL_FAILED') {
+      return `SKIP: DNS-over-HTTPS tidak terjangkau (${res.body.code})`;
+    }
+    expect(res.status === 200, `status ${res.status}, body ${res.raw.slice(0, 300)}`);
+    expect(res.body?.mx_ok === false && res.body?.health === 'dead', `hasil salah: ${res.raw.slice(0, 300)}`);
+    const list = await getJson('/api/domains');
+    const row = (list.body?.domains ?? []).find((d) => d.domain === 'f03-primary.example');
+    expect(row?.mx_ok === false && row?.health === 'dead', `tidak tersimpan: ${JSON.stringify(row)}`);
+    return `mx_ok=${res.body.mx_ok} health=${res.body.health} persisted=true`;
+  });
+
+  await check('F3 PATCH /api/domains/:domain retired_at -> 200, role primary bebas', async () => {
+    const res = await patchJson('/api/domains/f03-primary.example', {
+      retired_at: '2026-01-01 00:00:00',
+    });
+    expect(res.status === 200, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.domain?.retired_at === '2026-01-01 00:00:00', `retired_at salah: ${res.raw.slice(0, 200)}`);
+    const created = await postJson('/api/domains', { domain: 'f03-primary2.example', role: 'primary' });
+    expect(created.status === 201, `primary baru ditolak: ${created.raw.slice(0, 200)}`);
+    return `retired_at=${res.body.domain.retired_at} primary_baru=201`;
+  });
+
+  await check('F3 DELETE /api/domains/:domain -> 200', async () => {
+    const res = await deleteJson('/api/domains/f03-standby.example');
+    expect(res.status === 200, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    const after = await getJson('/api/domains');
+    const still = (after.body?.domains ?? []).some((d) => d.domain === 'f03-standby.example');
+    expect(still === false, 'domain masih ada setelah dihapus');
+    return res.raw.trim();
+  });
+
+  await check('F3 POST /api/domains/check domain nyata -> MX terbaca', async () => {
+    const res = await postJson('/api/domains/check', { domain: 'gmail.com' });
+    if (res.status === 502 && res.body?.code === 'ALL_FAILED') {
+      return `SKIP: DNS-over-HTTPS tidak terjangkau (${res.body.code})`;
+    }
+    expect(res.status === 200, `status ${res.status}, body ${res.raw.slice(0, 300)}`);
+    expect(res.body?.mx_ok === true, `mx_ok bukan true: ${res.raw.slice(0, 300)}`);
+    expect(Array.isArray(res.body?.records) && res.body.records.length > 0, 'records kosong');
+    const joined = res.body.records.join(' | ');
+    expect(/gmail-smtp-in\.l\.google\.com/i.test(joined), `record tak terduga: ${joined}`);
+    return `mx_ok=true records=${res.body.records.length} source=${res.body.source}`;
+  });
 } catch (error) {
   results.push({ name: 'harness', ok: false, detail: error?.message ?? String(error) });
 } finally {
@@ -458,7 +856,7 @@ try {
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 
-console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2) =====');
+console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3) =====');
 for (const [index, result] of results.entries()) {
   console.log(`${result.ok ? 'PASS' : 'FAIL'} [${index + 1}] ${result.name}`);
   console.log(`     -> ${String(result.detail).split('\n')[0]}`);

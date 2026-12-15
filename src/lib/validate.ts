@@ -84,3 +84,52 @@ export function optionalInt(
   if (!(field in body) || body[field] === null) return undefined;
   return requireInt(body, field, options);
 }
+
+/**
+ * Seperti `optionalInt`, tapi `null` eksplisit dipertahankan supaya PATCH bisa
+ * mengosongkan kolom nullable (`credits`, `window_days`, `daily_cap`).
+ */
+export function optionalIntOrNull(
+  body: Json,
+  field: string,
+  options: { min?: number; max?: number } = {},
+): number | null | undefined {
+  if (!(field in body)) return undefined;
+  if (body[field] === null) return null;
+  return requireInt(body, field, options);
+}
+
+export function optionalBool(body: Json, field: string): boolean | undefined {
+  if (!(field in body)) return undefined;
+  const value = body[field];
+  if (typeof value !== 'boolean') invalid(field);
+  return value;
+}
+
+/** Nilai wajib yang harus salah satu dari daftar tertutup. */
+export function requireEnum<T extends string>(
+  body: Json,
+  field: string,
+  values: readonly T[],
+): T {
+  const value = requireString(body, field, { min: 1, max: 40 });
+  if (!(values as readonly string[]).includes(value)) invalid(field);
+  return value as T;
+}
+
+export function optionalEnum<T extends string>(
+  body: Json,
+  field: string,
+  values: readonly T[],
+): T | undefined {
+  if (!(field in body) || body[field] === null) return undefined;
+  return requireEnum(body, field, values);
+}
+
+/** Segmen path berupa bilangan bulat positif. */
+export function requireIntParam(raw: string | undefined, field = 'id'): number {
+  if (!raw || !/^\d+$/.test(raw)) invalid(field);
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id < 1) invalid(field);
+  return id;
+}

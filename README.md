@@ -11,9 +11,10 @@ Sumber kebenaran tunggal: PRD `aliasfarm v2.0`. Peta eksekusi: `PLAN.md` di dire
 
 ## Status
 
-Fase 0, 1, dan 2 selesai (lihat `docs/acceptance/F00.md`, `F01.md`, `F02.md`).
-Skema 26 tabel + seed ada; vault kriptografi (password, TOTP, backup code) hidup
-dan dibuktikan lewat `/api/accounts`. Gateway `/v1` masih stub:
+Fase 0, 1, 2, dan 3 selesai (lihat `docs/acceptance/F00.md`–`F03.md`).
+Skema 26 tabel + seed ada; vault kriptografi hidup; admin API untuk
+`personas`, `providers`, `domains` (termasuk cek MX via DNS-over-HTTPS) sudah
+berjalan. Gateway `/v1` masih stub:
 `router_enabled = 0`, `purge_enabled = 0`, `maintenance = 0` sejak awal.
 
 ## Perintah
@@ -36,9 +37,12 @@ src/
   index.ts          # Hono app + export { fetch, email, scheduled }
   env.ts            # typing Bindings & Secrets
   http/router.ts    # urutan auth: /api/health publik -> /api/* API_KEY -> /v1/* client key
-  http/admin.ts     # /api/*  (Fase 2: accounts + reveal + verify-totp)
+  http/admin.ts     # /api/*  (Fase 2/3: accounts, personas, providers, domains)
   http/gateway.ts   # /v1/*   (Fase 0: 503 ROUTER_OFF / MAINTENANCE)
   modules/accounts.ts  # tulis/baca akun + segel rahasia + toPublicAccount
+  modules/personas.ts  # CRUD persona + usage + proteksi hapus
+  modules/providers.ts # CRUD provider + usage + proteksi hapus
+  modules/domains.ts   # CRUD domain + cek MX + ringkasan degradasi
   lib/errors.ts     # envelope {error, code, message, detail?}, code = enum tertutup
   lib/guard.ts      # batas body 1 MB -> 413 PAYLOAD_TOO_LARGE
   lib/secure.ts     # constant-time compare + bearer parsing
@@ -47,6 +51,8 @@ src/
   lib/settings.ts   # baca/tulis settings, termasuk key_version
   lib/crypto.ts     # AES-GCM 256, base32/base64, password, backup code, TOTP RFC 6238
   lib/vault.ts      # kunci turunan per key_version + sealSecret/unsealSecret
+  lib/dns.ts        # lookup MX via Cloudflare DoH -> Google DoH
+  lib/mail.ts       # parsing MAIL_DOMAINS + normalisasi/validasi domain
 scripts/
   smoke.mjs         # acceptance harness, fixture dibuat sendiri
   db-reset.mjs      # hapus .wrangler/state lalu apply migrasi
@@ -103,3 +109,10 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
    `SHA-256("aliasfarm:vault:v<key_version>:" + VAULT_KEY)`. Ciphertext lama tetap
    terbuka selama versinya tidak berubah, jadi rotasi `VAULT_KEY` (Fase 21) wajib
    menyegel ulang seluruh baris, bukan hanya menukar nilai secret.
+9. `domains.mx_ok` hanya bisa menjadi 1 lewat `POST /api/domains/:domain/check`
+   (DNS-over-HTTPS: Cloudflare lalu Google sebagai fallback). `POST /api/domains`
+   selalu mulai dari `mx_ok = 0`. Satu domain `primary` dan satu `standby` aktif
+   sekaligus; role yang masih dipakai harus di-`retired_at` dulu. Field `served`
+   pada respons = domain ada di `MAIL_DOMAINS`.
+10. `PATCH /api/accounts/:id` di Fase 3 hanya menerima `persona_id` (angka ≥1 atau
+   `null`). Field akun lain menyusul di fase pemeliharaan.

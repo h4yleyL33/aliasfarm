@@ -13,6 +13,8 @@ import { AppError } from '../lib/errors.js';
 import { sealSecret, unsealSecret } from '../lib/vault.js';
 import type { Env } from '../env.js';
 import { generateBackupCodes, generatePassword, generateTotpSecret, totpVerify } from '../lib/crypto.js';
+import { assertPersonaExists } from './personas.js';
+import { assertProviderExists } from './providers.js';
 
 export const ACCOUNT_STATES = [
   'created',
@@ -160,6 +162,8 @@ export async function createAccount(
   input: CreateAccountInput,
 ): Promise<{ account: PublicAccount; secrets: AccountSecrets }> {
   const personaId = input.persona_id ?? null;
+  await assertProviderExists(env.DB, input.provider_slug);
+  if (personaId !== null) await assertPersonaExists(env.DB, personaId);
   await assertPersonaFree(env.DB, input.provider_slug, personaId);
 
   const secrets: AccountSecrets = {};
@@ -233,6 +237,7 @@ export async function setAccountPersona(
 ): Promise<PublicAccount | null> {
   const current = await getAccount(db, id);
   if (!current) return null;
+  if (personaId !== null) await assertPersonaExists(db, personaId);
   await assertPersonaFree(db, current.provider_slug, personaId, id);
   await db.prepare('UPDATE accounts SET persona_id = ? WHERE id = ?').bind(personaId, id).run();
   const row = await getAccount(db, id);
