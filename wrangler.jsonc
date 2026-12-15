@@ -1,0 +1,34 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "aliasfarm",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-08",
+  "observability": {
+    "enabled": true
+  },
+  "upload_source_maps": true,
+  "vars": {
+    "MAIL_DOMAINS": "[\"example.com\",\"example.net\"]"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "aliasfarm",
+      "database_id": "da531f1e-db4d-4a92-b632-e7c75687ca4e"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "BACKUP",
+      "bucket_name": "aliasfarm-backup"
+    },
+    {
+      "binding": "ARCHIVE",
+      "bucket_name": "aliasfarm-archive"
+    }
+  ],
+  "triggers": {
+    "crons": ["*/15 * * * *", "0 * * * *", "0 3 * * *", "0 */6 * * *"]
+  },
+  "preview_urls": false
+}

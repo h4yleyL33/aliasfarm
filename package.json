@@ -1,28 +1,31 @@
 {
-  "name": "farm",
+  "name": "aliasfarm",
   "private": true,
   "version": "0.1.0",
   "type": "module",
   "engines": {
-    "node": ">=22.5"
+    "node": ">=20"
   },
   "scripts": {
-    "doctor": "node src/cli.js doctor",
-    "alias:new": "node src/cli.js alias:new",
-    "alias:bulk": "node src/cli.js alias:bulk",
-    "signup": "node src/cli.js signup",
-    "list": "node src/cli.js list",
-    "show": "node src/cli.js show",
-    "keep": "node src/cli.js keep",
-    "purge": "node src/cli.js purge",
-    "relogin": "node src/cli.js relogin",
-    "probe": "node src/cli.js probe",
-    "export": "node src/cli.js export",
-    "api": "node src/cli.js api",
-    "resume": "node src/cli.js resume",
-    "calibrate": "node src/cli.js calibrate"
+    "dev": "wrangler dev --local",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "smoke": "node scripts/smoke.mjs",
+    "check": "npm run typecheck && node scripts/smoke.mjs",
+    "db:create": "wrangler d1 create aliasfarm",
+    "db:migrate:local": "wrangler d1 migrations apply aliasfarm --local",
+    "db:migrate:remote": "wrangler d1 migrations apply aliasfarm --remote"
+  },
+  "dependencies": {
+    "hono": "^4.6.0"
   },
   "devDependencies": {
-    "playwright": "^1.49.0"
+    "@cloudflare/workers-types": "^4.20251201.0",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.173.1"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261208.1": true
   }
 }

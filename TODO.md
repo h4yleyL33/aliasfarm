@@ -1,0 +1,57 @@
+# TODO — data yang tidak dikarang
+
+Aturan PRD §33: dilarang mengarang URL, header, atau model id. Semua yang belum
+terverifikasi ada di sini sampai ada bukti.
+
+## 1. Provider (M12, Fase 8) — `signup_url`, `refresh_url`, `health_url` = `NULL`
+
+| Provider | Yang belum diketahui | Bukti yang dibutuhkan |
+|---|---|---|
+| `kiro` | URL API chat/completions, skema auth (bearer? header khusus?), daftar model upstream | request nyata dari akun aktif, atau dokumentasi resmi |
+| `codebuddy` | sama | sama |
+| `muse` | sama; juga belum jelas apakah ada HTTP API atau IDE-only | sama |
+| `harbor` | sama | sama |
+| `yeta` | sama | sama |
+
+Konsekuensi: seed Fase 1 menulis `NULL` untuk ketiga kolom itu dan
+`adapters.enabled = 0`. Adapter tidak boleh `enabled` sebelum `POST /api/adapters/:slug/test`
+mengembalikan 200 (PRD §19).
+
+## 2. Model id upstream (M12 `model_map`)
+
+Belum ada satu pun model id yang bisa dipertanggungjawabkan. `model_map` dibiarkan
+kosong di seed; `/v1/models` karena itu kosong sampai operator mengisi baris nyata.
+
+## 3. Format OTP per provider (M4, Fase 5)
+
+Parser generik `\b(\d{4,8})\b` sudah cukup untuk fallback, tapi `parsers` per provider
+harus diisi dari email nyata. Belum ada email nyata yang lewat Worker `aliasfarm`.
+
+## 4. IDE-only atau HTTP API? (PRD §34)
+
+Belum dikonfirmasi apakah kiro/codebuddy/muse/harbor/yeta punya HTTP API publik.
+Kalau ternyata IDE-only, adapter harus meniru header CLI — header itu belum diketahui
+dan tidak boleh ditebak.
+
+## 5. Batas D1 untuk `requests` (M17)
+
+Estimasi volume 30 hari belum diukur. Kalau melewati kuota tulis harian D1,
+opsinya: sampling `requests`, atau pindah detail request ke R2 dan sisakan agregat
+di D1. Keputusan diambil di Fase 16 setelah ada angka.
+
+## 6. Domain kedua (blocker Fase 4)
+
+`MAIL_DOMAINS` di repo ini masih `["example.com","example.net"]`. Domain produksi
+kedua belum terdaftar, jadi Fase 4 akan dijalankan dalam mode degradasi lebih dulu
+(`aliases.degraded = 1`, `recovery_depth = 1`). Fase 4 tidak ditutup sebelum run
+kedua (recovery beda domain) hijau.
+
+## 7. Yang sudah terverifikasi (bukan TODO)
+
+- Checksum MinGit 2.56.1.2 (SHA-256) cocok dengan halaman release git-for-windows:
+  `e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28`.
+- D1 `aliasfarm` sudah dibuat di akun Cloudflare (region APAC),
+  `database_id = da531f1e-db4d-4a92-b632-e7c75687ca4e`.
+- R2 `aliasfarm-backup` dan `aliasfarm-archive`: **belum dibuat** (nama bucket sudah
+  dipakai di `wrangler.jsonc`, pembuatan nyata dilakukan di Fase 14 saat backup dipakai).
+  `wrangler dev --local` mensimulasikan keduanya, jadi Fase 0 tidak terpengaruh.

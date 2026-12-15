@@ -1,0 +1,79 @@
+# aliasfarm
+
+Worker Cloudflare untuk mengoperasikan banyak akun layanan AI coding trial: alias email,
+penangkapan OTP, vault kredensial, pemeliharaan akun, dan gateway OpenAI-compatible.
+
+Nama resource (Worker, D1, R2, binding) semuanya **aliasfarm**.
+`mailfarm` hanya label historis untuk Worker lama yang masih hidup sampai Fase 13, dan
+sekarang disimpan apa adanya di `mailfarm/` sebagai referensi + sumber impor data.
+
+Sumber kebenaran tunggal: PRD `aliasfarm v2.0`. Peta eksekusi: `PLAN.md` di direktori plan.
+
+## Status
+
+Fase 0 selesai (lihat `docs/acceptance/F00.md`). Belum ada tabel, belum ada router.
+`router_enabled = 0`, `purge_enabled = 0`, `maintenance = 0` sejak awal.
+
+## Perintah
+
+```bash
+npm install                # hono + wrangler + typescript + workers-types
+npm run dev                # wrangler dev --local
+npm run check              # tsc --noEmit && node scripts/smoke.mjs
+npm run smoke              # harness acceptance saja
+npm run typecheck          # tsc --noEmit
+npm run db:create          # buat D1 aliasfarm (sekali, sudah dijalankan)
+npm run db:migrate:local   # apply migrasi ke D1 lokal (Fase 1+)
+npm run deploy             # wrangler deploy
+```
+
+## Layout
+
+```
+src/
+  index.ts          # Hono app + export { fetch, email, scheduled }
+  env.ts            # typing Bindings & Secrets
+  http/router.ts    # urutan auth: /api/health publik -> /api/* API_KEY -> /v1/* client key
+  http/admin.ts     # /api/*  (Fase 0: 404 envelope)
+  http/gateway.ts   # /v1/*   (Fase 0: 503 ROUTER_OFF / MAINTENANCE)
+  lib/errors.ts     # envelope {error, code, message, detail?}, code = enum tertutup
+  lib/guard.ts      # batas body 1 MB -> 413 PAYLOAD_TOO_LARGE
+  lib/secure.ts     # constant-time compare + bearer parsing
+  lib/flags.ts      # reader kill switch (Fase 1: pindah ke tabel settings)
+scripts/smoke.mjs   # acceptance harness, fixture dibuat sendiri
+legacy/             # kode Node lama (browser automation) - read-only, di luar tsconfig
+mailfarm/           # Worker lama yang masih live - tidak disentuh sampai Fase 13
+```
+
+## Envelope error
+
+```json
+{ "error": true, "code": "UNAUTHORIZED", "message": "missing or invalid credentials" }
+```
+
+`code` adalah enum tertutup: `UNAUTHORIZED, FORBIDDEN, NOT_FOUND, VALIDATION, CONFLICT,
+PAYLOAD_TOO_LARGE, ROUTER_OFF, MAINTENANCE, NO_ACCOUNT, ALL_FAILED, BUDGET, INTERNAL`.
+Tidak ada stack trace dan tidak ada pesan internal Cloudflare yang bocor ke respons.
+
+## Secret
+
+Hanya di `wrangler secret` (produksi) dan `.dev.vars` (lokal, gitignored):
+
+`VAULT_KEY`, `API_KEY`, `ROUTER_KEY`, `WEBHOOK_SECRET`, `TELEGRAM_TOKEN`,
+`TELEGRAM_CHAT`, `FORWARD_TO`.
+
+Non-secret: `MAIL_DOMAINS` (JSON array di `wrangler.jsonc` `vars`).
+`min_score`, `router_enabled`, `purge_enabled`, `maintenance` tinggal di tabel `settings`
+supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
+
+## Deviasi yang dicatat
+
+1. `scripts/smoke.mjs` membuat `.dev.vars` dari `.dev.vars.example` bila belum ada,
+   supaya tes 413 reproducible dari clone bersih. File itu gitignored.
+2. `MAIL_DOMAINS` juga ada di `.dev.vars.example`, jadi saat `--local` ia muncul sebagai
+   Secret (menimpa `vars`). Di produksi nilainya datang dari `vars`.
+3. Tabel `migrations` (aplikasi) berdampingan dengan `d1_migrations` (wrangler) — dibahas
+   di `PLAN.md` §4.3.
+4. `package.json` punya field `allowScripts` (`esbuild`, `workerd`) karena npm di mesin ini
+   memblokir postinstall paket tersebut secara default. Tanpa itu `wrangler dev` tidak bisa
+   jalan. Field ini bukan dependency tambahan.
