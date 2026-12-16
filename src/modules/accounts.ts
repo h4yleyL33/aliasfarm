@@ -10,6 +10,7 @@
  * supaya jawabannya CONFLICT, bukan 500 dari index.
  */
 import { AppError } from '../lib/errors.js';
+import { recordEvent } from '../lib/events.js';
 import { sealSecret, unsealSecret } from '../lib/vault.js';
 import type { Env } from '../env.js';
 import { generateBackupCodes, generatePassword, generateTotpSecret, totpVerify } from '../lib/crypto.js';
@@ -26,9 +27,22 @@ export const ACCOUNT_STATES = [
   'dormant',
   'purged',
 ] as const;
+export type AccountState = (typeof ACCOUNT_STATES)[number];
 export const ACCOUNT_HEALTH = ['ok', 'unknown', 'cooling', 'dead'] as const;
 
-interface AccountDbRow {
+/** Tabel transisi legal M8 (Fase 5). Tidak ada transisi lain yang diizinkan. */
+export const ACCOUNT_TRANSITIONS: Record<AccountState, readonly AccountState[]> = {
+  created: ['verified'],
+  verified: ['onboarded'],
+  onboarded: ['warm'],
+  warm: ['active'],
+  active: ['cooling'],
+  cooling: ['active', 'dormant'],
+  dormant: ['active', 'purged'],
+  purged: [],
+};
+
+export interface AccountDbRow {
   id: number;
   alias: string;
   provider_slug: string;
@@ -44,12 +58,15 @@ interface AccountDbRow {
   health: string;
   fail_count: number;
   warmup_day: number;
-  daily_quota: number;
+  daily_quota: number | null;
   max_concurrency: number;
   used_today: number;
   used_total: number;
   cooldown_until: string | null;
   created_at: string;
+  inflight?: number;
+  last_used?: string | null;
+  provider_score?: number;
 }
 
 /** Bentuk yang boleh keluar dari Worker: tanpa ciphertext, tanpa token. */
@@ -63,7 +80,7 @@ export interface PublicAccount {
   health: string;
   fail_count: number;
   warmup_day: number;
-  daily_quota: number;
+  daily_quota: number | null;
   max_concurrency: number;
   used_today: number;
   used_total: number;
@@ -74,11 +91,35 @@ export interface PublicAccount {
   has_backup_codes: boolean;
 }
 
-const SAFE_COLUMNS = `id, alias, provider_slug, persona_id, email,
-  password_ct, password_iv, totp_secret_ct, totp_secret_iv,
-  backup_codes_ct, backup_codes_iv,
-  state, health, fail_count, warmup_day, daily_quota, max_concurrency,
-  used_today, used_total, cooldown_until, created_at`;
+export interface EligibleAccount extends PublicAccount {
+  effective_quota: number;
+  effective_concurrency: number;
+}
+
+const SAFE_COLUMN_LIST = [
+  'id',
+  'alias',
+  'provider_slug',
+  'persona_id',
+  'email',
+  'password_ct',
+  'password_iv',
+  'totp_secret_ct',
+  'totp_secret_iv',
+  'backup_codes_ct',
+  'backup_codes_iv',
+  'state',
+  'health',
+  'fail_count',
+  'warmup_day',
+  'daily_quota',
+  'max_concurrency',
+  'used_today',
+  'used_total',
+  'cooldown_until',
+  'created_at',
+];
+const SAFE_COLUMNS = SAFE_COLUMN_LIST.join(', ');
 
 export function toPublicAccount(row: AccountDbRow): PublicAccount {
   return {
@@ -140,7 +181,7 @@ export interface CreateAccountInput {
   state?: string;
   health?: string;
   warmup_day?: number;
-  daily_quota?: number;
+  daily_quota?: number | null;
   max_concurrency?: number;
   /** Bila true, password acak dibuat dan disegel; teks aslinya dikembalikan sekali. */
   with_password?: boolean;
@@ -206,7 +247,7 @@ export async function createAccount(
       input.state ?? 'created',
       input.health ?? 'unknown',
       input.warmup_day ?? 1,
-      input.daily_quota ?? 0,
+      input.daily_quota === undefined ? 0 : input.daily_quota,
       input.max_concurrency ?? 1,
     );
 
@@ -272,4 +313,236 @@ export async function verifyAccountTotp(env: Env, id: number, code: string, now?
   const secret = await unsealSecret(env, { ct: row.totp_secret_ct, iv: row.totp_secret_iv });
   const seconds = now ?? Math.floor(Date.now() / 1000);
   return totpVerify(secret, code, seconds);
+}
+
+// ---------- M8: lifecycle & warmup (Fase 5) ----------
+
+export const WARMUP_FACTORS = [0.2, 0.4, 0.6, 0.8, 1, 1, 1] as const;
+
+/** `round(daily_quota * faktor[warmup_day-1])`; `daily_quota` NULL/0 → 0. */
+export function effectiveQuota(dailyQuota: number | null, warmupDay: number): number {
+  if (dailyQuota === null || dailyQuota <= 0) return 0;
+  const index = Math.min(Math.max(warmupDay, 1), WARMUP_FACTORS.length) - 1;
+  return Math.round(dailyQuota * WARMUP_FACTORS[index]);
+}
+
+/** Saat warmup (< hari ke-3) hanya boleh satu permintaan paralel. */
+export function effectiveConcurrency(maxConcurrency: number, warmupDay: number): number {
+  return warmupDay < 3 ? 1 : maxConcurrency;
+}
+
+function isLegalTransition(from: AccountState, to: AccountState): boolean {
+  return (ACCOUNT_TRANSITIONS[from] ?? []).includes(to);
+}
+
+export interface TransitionResult {
+  account: PublicAccount;
+  from: AccountState;
+  to: AccountState;
+}
+
+/**
+ * SATU-SATUNYA pintu perubahan `accounts.state` (dan `purged_at` saat
+ * `dormant→purged`). Semua trigger otomatis maupun rute manual lewat sini.
+ */
+export async function transitionAccount(
+  db: D1Database,
+  id: number,
+  to: string,
+  reason?: string | null,
+): Promise<TransitionResult | null> {
+  const current = await getAccount(db, id);
+  if (!current) return null;
+  const from = current.state as AccountState;
+  const target = to as AccountState;
+  if (from === target) throw new AppError('SAME_STATE', { from, to: target });
+  if (!ACCOUNT_STATES.includes(target) || !isLegalTransition(from, target)) {
+    throw new AppError('ILLEGAL_TRANSITION', { from, to: target });
+  }
+  if (target === 'purged') {
+    await db
+      .prepare("UPDATE accounts SET state = ?, purged_at = datetime('now') WHERE id = ? AND state = ?")
+      .bind(target, id, from)
+      .run();
+  } else {
+    await db.prepare('UPDATE accounts SET state = ? WHERE id = ? AND state = ?').bind(target, id, from).run();
+  }
+  await recordEvent(db, 'state.changed', current.alias, {
+    account_id: id,
+    from,
+    to: target,
+    reason: reason ?? null,
+  });
+  const row = await getAccount(db, id);
+  if (!row) throw new AppError('INTERNAL', 'account');
+  return { account: toPublicAccount(row), from, to: target };
+}
+
+/** `verified→onboarded` otomatis bila password tersegel dan kredensial lengkap. */
+async function tryAutoOnboard(db: D1Database, accountId: number): Promise<void> {
+  const row = await db
+    .prepare(
+      `SELECT id, state, password_ct, password_iv, totp_secret_ct, totp_secret_iv,
+              backup_codes_ct, backup_codes_iv, access_token, refresh_token
+         FROM accounts WHERE id = ?`,
+    )
+    .bind(accountId)
+    .first<{
+      id: number;
+      state: string;
+      password_ct: string | null;
+      password_iv: string | null;
+      totp_secret_ct: string | null;
+      totp_secret_iv: string | null;
+      backup_codes_ct: string | null;
+      backup_codes_iv: string | null;
+      access_token: string | null;
+      refresh_token: string | null;
+    }>();
+  if (!row || row.state !== 'verified') return;
+  const hasPassword = Boolean(row.password_ct && row.password_iv);
+  const hasCredential =
+    (row.totp_secret_ct !== null && row.totp_secret_iv !== null) ||
+    (row.backup_codes_ct !== null && row.backup_codes_iv !== null) ||
+    Boolean(row.access_token || row.refresh_token);
+  if (hasPassword && hasCredential) {
+    await transitionAccount(db, accountId, 'onboarded', 'kredensial_lengkap');
+  }
+}
+
+/** Trigger M4: OTP pertama untuk alias akun berstatus `created` → `verified`. */
+export async function noteOtpReceived(db: D1Database, alias: string): Promise<void> {
+  const key = alias.trim().toLowerCase();
+  if (!key) return;
+  const row = await db
+    .prepare(
+      `SELECT id, state FROM accounts
+        WHERE lower(alias) = ? OR lower(email) = ?
+        ORDER BY id ASC LIMIT 1`,
+    )
+    .bind(key, key)
+    .first<{ id: number; state: string }>();
+  if (!row) return;
+  if (row.state === 'created') {
+    await transitionAccount(db, row.id, 'verified', 'otp_pertama');
+  }
+  await tryAutoOnboard(db, row.id);
+}
+
+export interface AccountWarmupPatch {
+  warmup_day?: number;
+  daily_quota?: number | null;
+  max_concurrency?: number;
+}
+
+/** `PATCH /api/accounts/:id` — field non-lintas-state (persona, warmup, kuota, konkurensi). */
+export async function updateAccount(
+  db: D1Database,
+  id: number,
+  patch: AccountWarmupPatch,
+): Promise<PublicAccount | null> {
+  const current = await getAccount(db, id);
+  if (!current) return null;
+  const sets: string[] = [];
+  const binds: Array<number | null> = [];
+  if (patch.warmup_day !== undefined) {
+    sets.push('warmup_day = ?');
+    binds.push(patch.warmup_day);
+  }
+  if (patch.daily_quota !== undefined) {
+    sets.push('daily_quota = ?');
+    binds.push(patch.daily_quota);
+  }
+  if (patch.max_concurrency !== undefined) {
+    sets.push('max_concurrency = ?');
+    binds.push(patch.max_concurrency);
+  }
+  if (sets.length === 0) return toPublicAccount(current);
+  await db
+    .prepare(`UPDATE accounts SET ${sets.join(', ')} WHERE id = ?`)
+    .bind(...binds, id)
+    .run();
+  const row = await getAccount(db, id);
+  return row ? toPublicAccount(row) : null;
+}
+
+/** `POST /api/dev/reset-quota` — nol-kan `used_today` semua akun (untuk tes). */
+export async function resetUsedToday(db: D1Database): Promise<number> {
+  const result = await db.prepare('UPDATE accounts SET used_today = 0').run();
+  return Number(result.meta.changes ?? 0);
+}
+
+const ELIGIBLE_COLUMNS = SAFE_COLUMN_LIST.map((column) => `a.${column}`).join(', ');
+
+/**
+ * `GET /api/accounts/eligible?provider=` — query kandidat PRD §20 + syarat
+ * warmup Fase 5: `used_today < effective_quota` dan state warm/active.
+ * Filter kuota efektif dihitung di kode karena bergantung warmup_day.
+ */
+export async function listEligibleAccounts(
+  db: D1Database,
+  providerSlug?: string | null,
+): Promise<EligibleAccount[]> {
+  const where: string[] = [
+    "a.state IN ('warm', 'active')",
+    "a.health = 'ok'",
+    "a.daily_quota IS NOT NULL",
+    "a.used_today < a.daily_quota",
+    "(a.cooldown_until IS NULL OR a.cooldown_until < datetime('now'))",
+    'a.inflight < a.max_concurrency',
+    'COALESCE(a.access_token, a.refresh_token) IS NOT NULL',
+  ];
+  const binds: Array<string | number> = [];
+  if (providerSlug) {
+    where.push('a.provider_slug = ?');
+    binds.push(providerSlug);
+  }
+  const { results } = await db
+    .prepare(
+      `SELECT ${ELIGIBLE_COLUMNS}, p.score AS provider_score, a.last_used AS last_used
+         FROM accounts a
+         JOIN providers p ON p.slug = a.provider_slug
+        WHERE ${where.join(' AND ')}
+        ORDER BY p.score DESC, a.used_today ASC, COALESCE(a.last_used, '') ASC`,
+    )
+    .bind(...binds)
+    .all<AccountDbRow>();
+  const rows = results ?? [];
+  const out: EligibleAccount[] = [];
+  for (const row of rows) {
+    const quota = effectiveQuota(row.daily_quota, row.warmup_day);
+    if (quota <= 0 || row.used_today >= quota) continue;
+    out.push({
+      ...toPublicAccount(row),
+      effective_quota: quota,
+      effective_concurrency: effectiveConcurrency(row.max_concurrency, row.warmup_day),
+    });
+  }
+  return out;
+}
+
+/**
+ * Cron pelacak warmup (Fase 5):
+ * - `onboarded` → `warm` dan set `warmup_day = 1`;
+ * - `warm` dengan `warmup_day > 7` → `active`.
+ */
+export async function runWarmupCron(db: D1Database): Promise<{ warmed: number; activated: number }> {
+  const onboarded = await db
+    .prepare("SELECT id FROM accounts WHERE state = 'onboarded' ORDER BY id ASC")
+    .all<{ id: number }>();
+  let warmed = 0;
+  for (const row of onboarded.results ?? []) {
+    await db.prepare('UPDATE accounts SET warmup_day = 1 WHERE id = ?').bind(row.id).run();
+    await transitionAccount(db, row.id, 'warm', 'cron_onboarded_ke_warm');
+    warmed += 1;
+  }
+  const overripe = await db
+    .prepare("SELECT id FROM accounts WHERE state = 'warm' AND warmup_day > 7 ORDER BY id ASC")
+    .all<{ id: number }>();
+  let activated = 0;
+  for (const row of overripe.results ?? []) {
+    await transitionAccount(db, row.id, 'active', 'cron_warmup_selesai');
+    activated += 1;
+  }
+  return { warmed, activated };
 }

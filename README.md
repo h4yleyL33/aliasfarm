@@ -11,14 +11,21 @@ Sumber kebenaran tunggal: PRD `aliasfarm v2.0`. Peta eksekusi: `PLAN.md` di dire
 
 ## Status
 
-Fase 0, 1, 2, 3, dan 4 selesai (lihat `docs/acceptance/F00.md`–`F04.md`).
+Fase 0, 1, 2, 3, 4, dan 5 selesai (lihat `docs/acceptance/F00.md`–`F05.md`).
 Skema 26 tabel + seed ada; vault kriptografi hidup; admin API untuk
 `personas`, `providers`, `domains` (termasuk cek MX via DNS-over-HTTPS) sudah
 berjalan; pembuatan alias + rantai pemulihan (`POST /api/alias`,
 `POST /api/alias/backfill-recovery`), parser OTP (`/api/parsers`), pembacaan OTP
 (`GET /api/otp/:alias`), dan email handler (disposisi per penerima + forward
-loop-guard) sudah aktif. Gateway `/v1` masih stub:
-`router_enabled = 0`, `purge_enabled = 0`, `maintenance = 0` sejak awal.
+loop-guard) sudah aktif. Lifecycle akun M8 hidup: transisi state legal lewat
+`POST /api/accounts/:id/transition` (event `state.changed` tiap langkah,
+`purged_at` saat `dormant→purged`), trigger otomatis OTP pertama
+(`created→verified→onboarded`) dan cron warmup (`onboarded→warm`,
+`warmup_day > 7` → `warm→active`), kuota/konkurensi efektif warmup
+(`GET /api/accounts/eligible?provider=`), `PATCH /api/accounts/:id` untuk
+`warmup_day`/`daily_quota`/`max_concurrency`, dan `POST /api/dev/reset-quota`.
+Gateway `/v1` masih stub: `router_enabled = 0`, `purge_enabled = 0`,
+`maintenance = 0` sejak awal.
 
 ## Perintah
 
@@ -40,9 +47,9 @@ src/
   index.ts          # Hono app + export { fetch, email, scheduled }
   env.ts            # typing Bindings & Secrets
   http/router.ts    # urutan auth: /api/health publik -> /api/* API_KEY -> /v1/* client key
-  http/admin.ts     # /api/*  (Fase 2/3/4: accounts, personas, providers, domains, alias, parsers, otp)
+  http/admin.ts     # /api/*  (Fase 2/3/4/5: accounts, lifecycle, eligible, personas, providers, domains, alias, parsers, otp)
   http/gateway.ts   # /v1/*   (Fase 0: 503 ROUTER_OFF / MAINTENANCE)
-  modules/accounts.ts  # tulis/baca akun + segel rahasia + toPublicAccount
+  modules/accounts.ts  # tulis/baca akun, segel rahasia, transisi state, warmup, eligible, cron warmup
   modules/personas.ts  # CRUD persona + usage + proteksi hapus
   modules/providers.ts # CRUD provider + usage + proteksi hapus
   modules/domains.ts   # CRUD domain + cek MX + ringkasan degradasi
@@ -78,9 +85,9 @@ mailfarm/           # Worker lama yang masih live - tidak disentuh sampai Fase 1
 ```
 
 `code` adalah enum tertutup: `UNAUTHORIZED, FORBIDDEN, NOT_FOUND, VALIDATION, CONFLICT,
-PROVIDER_SKIP, PROVIDER_LOW_SCORE, PERSONA_REUSED, NEED_SECOND_DOMAIN,
-PAYLOAD_TOO_LARGE, ROUTER_OFF, MAINTENANCE, NO_ACCOUNT, NO_DOMAIN, ALL_FAILED, BUDGET,
-INTERNAL`. Tidak ada stack trace dan tidak ada pesan internal Cloudflare yang bocor ke respons.
+ILLEGAL_TRANSITION, SAME_STATE, PROVIDER_SKIP, PROVIDER_LOW_SCORE, PERSONA_REUSED,
+NEED_SECOND_DOMAIN, PAYLOAD_TOO_LARGE, ROUTER_OFF, MAINTENANCE, NO_ACCOUNT, NO_DOMAIN,
+ALL_FAILED, BUDGET, INTERNAL`. Tidak ada stack trace dan tidak ada pesan internal Cloudflare yang bocor ke respons.
 
 ## Secret
 
@@ -125,7 +132,7 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
    sekaligus; role yang masih dipakai harus di-`retired_at` dulu. Field `served`
    pada respons = domain ada di `MAIL_DOMAINS`.
 10. `PATCH /api/accounts/:id` di Fase 3 hanya menerima `persona_id` (angka ≥1 atau
-   `null`). Field akun lain menyusul di fase pemeliharaan.
+   `null`); Fase 5 menambah `warmup_day`, `daily_quota`, `max_concurrency`.
 11. Fase 4 menambah kode error baru ke enum tertutup: `NO_DOMAIN` (503) untuk "tidak
    ada domain sehat", serta `PROVIDER_SKIP`, `PROVIDER_LOW_SCORE`, `PERSONA_REUSED`,
    `NEED_SECOND_DOMAIN` (semuanya 409) untuk kegagalan spesifik M3/backfill. Spesifikasi
@@ -145,3 +152,19 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
    Miniflare `POST /cdn-cgi/local/explorer/api/local/email/routing/send?worker=aliasfarm`
    (bukan rute HTTP baru di Worker); bukti forward dibaca dari log wrangler
    (`Email handler forwarded message`).
+15. Fase 5 menambah kode error `ILLEGAL_TRANSITION` dan `SAME_STATE` (keduanya 409)
+   dengan `detail: {from,to}`; nilai `to` yang bukan state dikenal tetap 400
+   `VALIDATION` `detail.field = "to"`. Semua perubahan `accounts.state` (manual
+   maupun trigger email/cron) lewat satu fungsi `transitionAccount()`.
+16. Migrasi `003_accounts_warmup.sql` membangun ulang tabel `accounts` tanpa data
+   hilang: CHECK `warmup_day` dilonggarkan dari 1..7 menjadi 1..30 (cron harus bisa
+   membaca `warmup_day > 7` untuk `warm→active`; batas atas 30 hanya penjaga kewarasan),
+   dan `daily_quota` menjadi nullable (NULL = kuota efektif 0, akun tidak eligible).
+17. Fase 5 menafsirkan "kredensial lengkap" untuk `verified→onboarded` sebagai
+   `password_ct` + `password_iv` tersegel **dan** minimal satu kredensial lain
+   (TOTP, backup code, atau access/refresh token). `GET /api/accounts/eligible`
+   menerapkan seluruh syarat PRD §20 (state warm/active, health ok, token ada,
+   cooldown lewat, `inflight < max_concurrency`) plus `used_today < effective_quota`;
+   `effective_concurrency` dibatasi 1 saat `warmup_day < 3`. Smoke menjalankan cron
+   lewat `wrangler dev --test-scheduled` + `GET /__scheduled?cron=...` dan memberi
+   `access_token` fixture langsung di D1 lokal (token belum diterbitkan provider nyata).

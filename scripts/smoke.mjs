@@ -80,6 +80,15 @@ function purgeFixtures(label) {
         ['DELETE FROM personas WHERE label LIKE ?', 'f04-%'],
         ['DELETE FROM providers WHERE slug LIKE ?', 'f04-%'],
         ['DELETE FROM domains WHERE domain LIKE ?', 'f04-%'],
+        ['DELETE FROM otps WHERE alias LIKE ?', 'f05-%'],
+        ['DELETE FROM aliases WHERE provider_slug LIKE ?', 'f05-%'],
+        ['DELETE FROM events WHERE ref LIKE ?', 'f05-%'],
+        ['DELETE FROM model_map WHERE provider_slug LIKE ?', 'f05-%'],
+        ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f05-%'],
+        ['DELETE FROM personas WHERE label LIKE ?', 'f05-%'],
+        ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f05-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f05-%'],
+        ['DELETE FROM domains WHERE domain LIKE ?', 'f05-%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
@@ -95,7 +104,7 @@ function purgeFixtures(label) {
 // ---------- server ----------
 
 function startDev() {
-  const child = spawn(BIN, ['dev', '--local', '--port', String(PORT), '--ip', HOST], {
+  const child = spawn(BIN, ['dev', '--local', '--port', String(PORT), '--ip', HOST, '--test-scheduled'], {
     cwd: ROOT,
     shell: IS_WIN,
     env: { ...process.env, WRANGLER_HIDE_BANNER: 'true', NO_COLOR: '1', CI: '1' },
@@ -203,6 +212,31 @@ async function deleteJson(path, options = {}) {
 
 const F4_FORWARD_TO = 'forward@example.com';
 const F4_EXPLORER_EMAIL = `${BASE}/cdn-cgi/local/explorer/api/local/email/routing/send?worker=aliasfarm`;
+/** Trigger scheduled handler lewat rute `--test-scheduled` milik wrangler dev. */
+const F5_EXPLORER_SCHEDULED = `${BASE}/__scheduled`;
+
+async function runCron(cron = '*/15 * * * *') {
+  const res = await fetch(`${F5_EXPLORER_SCHEDULED}?cron=${encodeURIComponent(cron)}`);
+  const raw = await res.text();
+  return { status: res.status, raw, body: parseJson(raw) };
+}
+
+async function transition(id, to, reason) {
+  const payload = reason === undefined ? { to } : { to, reason };
+  return postJson(`/api/accounts/${id}/transition`, payload);
+}
+
+async function walkTo(id, targets) {
+  for (const to of targets) {
+    const res = await transition(id, to, 'smoke_f05');
+    expect(res.status === 200, `transisi ke ${to} gagal: ${res.status} ${res.raw.slice(0, 200)}`);
+  }
+}
+
+/** PRD §20: akun hanya eligible bila punya token akses (`access_token`/`refresh_token`). */
+function grantToken(id) {
+  runSql("UPDATE accounts SET access_token = 'f05-token' WHERE id = ?", [id]);
+}
 
 function runSql(sql, params = []) {
   const { db } = openLocalDatabase(ROOT);
@@ -280,6 +314,11 @@ const state = {
     aliasOk: null,
     aliasOk2: null,
     aliasNew: null,
+  },
+  f5: {
+    a: null,
+    emailAlias: null,
+    emailAccount: null,
   },
 };
 
@@ -1161,6 +1200,265 @@ try {
     return `to=${F4_FORWARD_TO} forwarded=false`;
   });
 
+  // ================= Fase 5 — M8 lifecycle & warmup =================
+  await postJson('/api/providers', { slug: 'f05-high', name: 'F05 High', status: 'active', score: 90, window_days: 30 });
+  await postJson('/api/providers', { slug: 'f05-low', name: 'F05 Low', status: 'active', score: 70, window_days: 30 });
+  await patchJson('/api/domains/f04-primary.test', { retired_at: '2026-01-01 00:00:00' });
+  const f5Domain = await postJson('/api/domains', { domain: 'f05-primary.test', role: 'primary' });
+  expect(f5Domain.status === 201, `domain F5 gagal: ${f5Domain.raw.slice(0, 200)}`);
+  markHealthy(['f05-primary.test']);
+
+  const f5Create = await postJson('/api/accounts', {
+    alias: 'f05-a@f05-primary.test',
+    provider_slug: 'f05-high',
+    email: 'f05-a@f05-primary.test',
+    health: 'ok',
+  });
+  expect(f5Create.status === 201, `akun F5 gagal: ${f5Create.raw.slice(0, 200)}`);
+  state.f5.a = f5Create.body.account;
+  grantToken(state.f5.a.id);
+
+  await check('F5 transisi manual created->verified->onboarded->warm->active + event tiap langkah', async () => {
+    const steps = [
+      ['verified', 'created', 'verified'],
+      ['onboarded', 'verified', 'onboarded'],
+      ['warm', 'onboarded', 'warm'],
+      ['active', 'warm', 'active'],
+    ];
+    const seen = [];
+    for (const [to, from, expected] of steps) {
+      const res = await transition(state.f5.a.id, to, `uji_${to}`);
+      expect(res.status === 200, `ke ${to}: ${res.status} ${res.raw.slice(0, 240)}`);
+      expect(res.body?.account?.state === expected, `state bukan ${expected}: ${res.raw.slice(0, 200)}`);
+      expect(res.body?.from === from && res.body?.to === expected, `from/to salah: ${res.raw.slice(0, 200)}`);
+      const ev = allSql("SELECT body FROM events WHERE kind = 'state.changed' AND ref = ? ORDER BY rowid DESC LIMIT 1", ['f05-a@f05-primary.test']);
+      expect(ev.length === 1, `event state.changed tidak ada untuk ${to}`);
+      const body = JSON.parse(ev[0].body);
+      expect(body.from === from && body.to === expected && body.reason === `uji_${to}`, `isi event salah: ${ev[0].body}`);
+      seen.push(`${from}->${expected}`);
+    }
+    const got = await getJson(`/api/accounts/${state.f5.a.id}`);
+    expect(got.body?.account?.state === 'active', `state akhir bukan active: ${got.raw.slice(0, 200)}`);
+    return seen.join(' ');
+  });
+
+  await check('F5 transisi ilegal warm->created -> 409 ILLEGAL_TRANSITION detail {from,to}', async () => {
+    // Turunkan dulu ke created lewat akun baru agar from=warm benar-benar diuji.
+    const acc = await postJson('/api/accounts', {
+      alias: 'f05-illegal@f05-primary.test',
+      provider_slug: 'f05-high',
+      email: 'f05-illegal@f05-primary.test',
+      health: 'ok',
+    });
+    expect(acc.status === 201, `akun kedua gagal: ${acc.raw.slice(0, 200)}`);
+    const id = acc.body.account.id;
+    await walkTo(id, ['verified', 'onboarded', 'warm']);
+    const res = await transition(id, 'created');
+    expect(res.status === 409, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.code === 'ILLEGAL_TRANSITION', `code bukan ILLEGAL_TRANSITION: ${res.raw.slice(0, 200)}`);
+    expect(res.body?.detail?.from === 'warm' && res.body?.detail?.to === 'created', `detail salah: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F5 transisi ke state sama -> 409 SAME_STATE detail {from,to}', async () => {
+    const res = await transition(state.f5.a.id, 'active');
+    expect(res.status === 409, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.code === 'SAME_STATE', `code bukan SAME_STATE: ${res.raw.slice(0, 200)}`);
+    expect(res.body?.detail?.from === 'active' && res.body?.detail?.to === 'active', `detail salah: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F5 transisi manual cooling->active, cooling->dormant, dormant->active', async () => {
+    const id = state.f5.a.id;
+    const seq = [];
+    for (const [to, expected] of [['cooling', 'cooling'], ['active', 'active'], ['cooling', 'cooling'], ['dormant', 'dormant'], ['active', 'active']]) {
+      const res = await transition(id, to, 'uji_manual');
+      expect(res.status === 200, `ke ${to}: ${res.status} ${res.raw.slice(0, 200)}`);
+      expect(res.body?.account?.state === expected, `state bukan ${expected}: ${res.raw.slice(0, 200)}`);
+      seq.push(expected);
+    }
+    // Kembalikan ke active untuk uji kuota berikutnya.
+    if (seq[seq.length - 1] !== 'active') await transition(id, 'active');
+    return seq.join('->');
+  });
+
+  await check('F5 PATCH warmup_day/daily_quota/max_concurrency + validasi field', async () => {
+    const ok = await patchJson(`/api/accounts/${state.f5.a.id}`, {
+      warmup_day: 2,
+      daily_quota: 100,
+      max_concurrency: 3,
+    });
+    expect(ok.status === 200, `status ${ok.status}, body ${ok.raw.slice(0, 200)}`);
+    expect(ok.body?.account?.warmup_day === 2 && ok.body?.account?.daily_quota === 100 && ok.body?.account?.max_concurrency === 3, `field tidak tersimpan: ${ok.raw.slice(0, 240)}`);
+    const bad = await patchJson(`/api/accounts/${state.f5.a.id}`, { warmup_day: 0 });
+    expect(bad.status === 400 && bad.body?.code === 'VALIDATION' && bad.body?.detail?.field === 'warmup_day', `validasi salah: ${bad.status} ${bad.raw.slice(0, 200)}`);
+    const empty = await patchJson(`/api/accounts/${state.f5.a.id}`, {});
+    expect(empty.status === 400 && empty.body?.detail?.field === 'body', `body kosong salah: ${empty.status} ${empty.raw.slice(0, 200)}`);
+    return ok.raw.trim();
+  });
+
+  await check('F5 warmup quota daily_quota=100 warmup_day 1..8 -> 20,40,60,80,100,100,100,100', async () => {
+    const expected = [20, 40, 60, 80, 100, 100, 100, 100];
+    const got = [];
+    for (let day = 1; day <= 8; day += 1) {
+      const patch = await patchJson(`/api/accounts/${state.f5.a.id}`, { warmup_day: day, daily_quota: 100, max_concurrency: 3 });
+      expect(patch.status === 200, `PATCH warmup_day=${day} gagal: ${patch.status} ${patch.raw.slice(0, 200)}`);
+      const res = await getJson('/api/accounts/eligible?provider=f05-high');
+      expect(res.status === 200, `eligible status ${res.status}: ${res.raw.slice(0, 200)}`);
+      expect(Array.isArray(res.body), 'eligible bukan array');
+      const row = res.body.find((item) => item.id === state.f5.a.id);
+      expect(row, `akun tidak eligible pada warmup_day=${day}: ${res.raw.slice(0, 240)}`);
+      got.push(row.effective_quota);
+      const expConc = day < 3 ? 1 : 3;
+      expect(row.effective_concurrency === expConc, `effective_concurrency day=${day} = ${row.effective_concurrency}, harus ${expConc}`);
+      const leaked = SECRET_KEYS.filter((key) => key in row);
+      expect(leaked.length === 0, `kolom rahasia bocor di eligible: ${leaked.join(',')}`);
+    }
+    expect(got.join(',') === expected.join(','), `effective_quota = ${got.join(',')}, harus ${expected.join(',')}`);
+    return `day1..8 -> ${got.join(',')}`;
+  });
+
+  await check('F5 max_concurrency warmup_day=2 -> efektif 1 walau tersimpan 3', async () => {
+    await patchJson(`/api/accounts/${state.f5.a.id}`, { warmup_day: 2, daily_quota: 100, max_concurrency: 3 });
+    const res = await getJson('/api/accounts/eligible?provider=f05-high');
+    const row = res.body?.find?.((item) => item.id === state.f5.a.id);
+    expect(row, `akun tidak muncul: ${res.raw.slice(0, 200)}`);
+    expect(row.max_concurrency === 3, `stored max_concurrency=${row.max_concurrency}`);
+    expect(row.effective_concurrency === 1, `effective_concurrency=${row.effective_concurrency}`);
+    return `stored=${row.max_concurrency} effective=${row.effective_concurrency}`;
+  });
+
+  await check('F5 daily_quota NULL -> tidak eligible (effective_quota 0)', async () => {
+    const patch = await patchJson(`/api/accounts/${state.f5.a.id}`, { warmup_day: 7, daily_quota: null, max_concurrency: 3 });
+    expect(patch.status === 200 && patch.body?.account?.daily_quota === null, `daily_quota null gagal: ${patch.raw.slice(0, 200)}`);
+    const res = await getJson('/api/accounts/eligible?provider=f05-high');
+    expect(res.status === 200, `eligible status ${res.status}`);
+    const row = res.body.find((item) => item.id === state.f5.a.id);
+    expect(!row, `akun dengan daily_quota NULL masih eligible: ${JSON.stringify(row)}`);
+    return `eligible=${res.body.length} akun_absen=true`;
+  });
+
+  await check('F5 used_today = effective_quota -> absen; setelah reset-quota muncul lagi', async () => {
+    await patchJson(`/api/accounts/${state.f5.a.id}`, { warmup_day: 7, daily_quota: 100, max_concurrency: 3 });
+    runSql('UPDATE accounts SET used_today = 100 WHERE id = ?', [state.f5.a.id]);
+    const before = await getJson('/api/accounts/eligible?provider=f05-high');
+    expect(before.status === 200, `eligible status ${before.status}`);
+    const rowAbsent = before.body.find((item) => item.id === state.f5.a.id);
+    expect(!rowAbsent, `akun dengan used_today=effective_quota masih eligible: ${JSON.stringify(rowAbsent)}`);
+    const reset = await postJson('/api/dev/reset-quota', {});
+    expect(reset.status === 200, `reset-quota status ${reset.status}: ${reset.raw.slice(0, 200)}`);
+    expect(typeof reset.body?.reset === 'number' && reset.body.reset >= 1, `body reset salah: ${reset.raw.slice(0, 200)}`);
+    const after = await getJson('/api/accounts/eligible?provider=f05-high');
+    const rowBack = after.body.find((item) => item.id === state.f5.a.id);
+    expect(rowBack, `akun tidak muncul lagi setelah reset-quota: ${after.raw.slice(0, 240)}`);
+    expect(rowBack.used_today === 0, `used_today bukan 0: ${rowBack.used_today}`);
+    return `before=absen reset=${reset.body.reset} after=muncul used_today=0`;
+  });
+
+  await check('F5 eligible urut score provider DESC, used_today ASC; provider filter', async () => {
+    // Akun pembanding di provider skor lebih rendah.
+    const lowAcc = await postJson('/api/accounts', {
+      alias: 'f05-low@f05-primary.test',
+      provider_slug: 'f05-low',
+      email: 'f05-low@f05-primary.test',
+      health: 'ok',
+    });
+    expect(lowAcc.status === 201, `akun low gagal: ${lowAcc.raw.slice(0, 200)}`);
+    const id = lowAcc.body.account.id;
+    grantToken(id);
+    await walkTo(lowAcc.body.account.id, ['verified', 'onboarded', 'warm', 'active']);
+    await patchJson(`/api/accounts/${lowAcc.body.account.id}`, { warmup_day: 7, daily_quota: 100, max_concurrency: 3 });
+    await patchJson(`/api/accounts/${state.f5.a.id}`, { warmup_day: 7, daily_quota: 100, max_concurrency: 3 });
+    await postJson('/api/dev/reset-quota', {});
+    const res = await getJson('/api/accounts/eligible?provider=f05-high');
+    expect(res.status === 200, `eligible status ${res.status}`);
+    const idsHigh = res.body.map((item) => item.id);
+    expect(idsHigh.includes(state.f5.a.id), 'akun high tidak ada di filter f05-high');
+    expect(!idsHigh.includes(lowAcc.body.account.id), 'akun f05-low bocor ke filter f05-high');
+    const all = await getJson('/api/accounts/eligible');
+    expect(all.status === 200, `eligible tanpa provider status ${all.status}`);
+    const mine = all.body.filter((item) => item.provider_slug.startsWith('f05-'));
+    const idxHigh = mine.findIndex((item) => item.provider_slug === 'f05-high');
+    const idxLow = mine.findIndex((item) => item.provider_slug === 'f05-low');
+    expect(idxHigh >= 0 && idxLow >= 0 && idxHigh < idxLow, `urutan skor salah: ${mine.map((i) => i.provider_slug).join(',')}`);
+    return `provider_filter=ok order=${mine.map((i) => i.provider_slug).join(',')}`;
+  });
+
+  await check('F5 email OTP pertama -> created->verified->onboarded otomatis + event', async () => {
+    const aliasRes = await postJson('/api/alias', { provider: 'f05-high', note: 'F5 email hook' });
+    expect(aliasRes.status === 201, `alias F5 gagal: ${aliasRes.status} ${aliasRes.raw.slice(0, 200)}`);
+    const alias = aliasRes.body.alias;
+    state.f5.emailAlias = alias;
+    const accRes = await postJson('/api/accounts', { alias, provider_slug: 'f05-high', email: alias, health: 'ok' });
+    expect(accRes.status === 201, `akun email hook gagal: ${accRes.raw.slice(0, 200)}`);
+    expect(accRes.body.account.state === 'created', `state awal bukan created: ${accRes.body.account.state}`);
+    state.f5.emailAccount = accRes.body.account;
+    const sent = await sendAndLog({
+      from: 'noreply@f05-provider.test',
+      to: [alias],
+      subject: 'Kode verifikasi aliasfarm F5',
+      text: 'Masukkan kode 654321 untuk verifikasi.',
+    });
+    expect(sent.status === 200, `email explorer status ${sent.status}: ${sent.raw.slice(0, 200)}`);
+    const got = await getJson(`/api/accounts/${state.f5.emailAccount.id}`);
+    expect(got.status === 200, `GET akun status ${got.status}`);
+    expect(got.body?.account?.state === 'onboarded', `state setelah OTP = ${got.body?.account?.state}, harus onboarded`);
+    const evs = allSql("SELECT body FROM events WHERE kind = 'state.changed' AND ref = ? ORDER BY rowid ASC", [alias]);
+    expect(evs.length === 2, `jumlah event state.changed = ${evs.length}, harus 2`);
+    const b0 = JSON.parse(evs[0].body);
+    const b1 = JSON.parse(evs[1].body);
+    expect(b0.from === 'created' && b0.to === 'verified', `event 1 salah: ${evs[0].body}`);
+    expect(b1.from === 'verified' && b1.to === 'onboarded', `event 2 salah: ${evs[1].body}`);
+    return `alias=${alias} state=${got.body.account.state} events=${b0.from}->${b0.to},${b1.from}->${b1.to}`;
+  });
+
+  await check('F5 cron onboarded->warm (warmup_day=1) lalu warmup_day>7 -> warm->active', async () => {
+    const id = state.f5.emailAccount.id;
+    const alias = state.f5.emailAlias;
+    // Paksa used_today kembali 0 dan cek tidak ada warmup_day lama.
+    const cron1 = await runCron('*/15 * * * *');
+    expect(cron1.status === 200, `cron1 status ${cron1.status}: ${cron1.raw.slice(0, 240)}`);
+    const after1 = await getJson(`/api/accounts/${id}`);
+    expect(after1.body?.account?.state === 'warm', `state setelah cron1 = ${after1.body?.account?.state}, harus warm`);
+    expect(after1.body?.account?.warmup_day === 1, `warmup_day setelah cron1 = ${after1.body?.account?.warmup_day}, harus 1`);
+    const patch = await patchJson(`/api/accounts/${id}`, { warmup_day: 8 });
+    expect(patch.status === 200, `PATCH warmup_day=8 gagal: ${patch.status} ${patch.raw.slice(0, 200)}`);
+    const cron2 = await runCron('*/15 * * * *');
+    expect(cron2.status === 200, `cron2 status ${cron2.status}: ${cron2.raw.slice(0, 240)}`);
+    const after2 = await getJson(`/api/accounts/${id}`);
+    expect(after2.body?.account?.state === 'active', `state setelah cron2 = ${after2.body?.account?.state}, harus active`);
+    const evs = allSql("SELECT body FROM events WHERE kind = 'state.changed' AND ref = ? ORDER BY rowid ASC", [alias]);
+    expect(evs.length === 4, `total event state.changed = ${evs.length}, harus 4 (created->verified->onboarded->warm->active)`);
+    const chain = evs.map((e) => { const b = JSON.parse(e.body); return `${b.from}->${b.to}`; }).join(',');
+    expect(chain === 'created->verified,verified->onboarded,onboarded->warm,warm->active', `rantai event salah: ${chain}`);
+    return `cron ${chain}`;
+  });
+
+  await check('F5 dormant->purged mengisi purged_at + event state.changed', async () => {
+    const id = state.f5.a.id;
+    // Saat ini active (dari uji urutan).
+    await walkTo(id, ['cooling', 'dormant']);
+    const before = allSql('SELECT purged_at FROM accounts WHERE id = ?', [id])[0];
+    expect(before && before.purged_at === null, `purged_at awal bukan null: ${JSON.stringify(before)}`);
+    const res = await transition(id, 'purged', 'uji_purge');
+    expect(res.status === 200, `purge status ${res.status}: ${res.raw.slice(0, 200)}`);
+    expect(res.body?.account?.state === 'purged', `state bukan purged: ${res.raw.slice(0, 200)}`);
+    const row = allSql('SELECT state, purged_at FROM accounts WHERE id = ?', [id])[0];
+    expect(row && row.purged_at && typeof row.purged_at === 'string' && row.purged_at.length >= 19, `purged_at kosong: ${JSON.stringify(row)}`);
+    const ev = allSql("SELECT body FROM events WHERE kind = 'state.changed' AND ref = ? ORDER BY rowid DESC LIMIT 1", ['f05-a@f05-primary.test']);
+    const body = JSON.parse(ev[0].body);
+    expect(body.from === 'dormant' && body.to === 'purged', `event purge salah: ${ev[0].body}`);
+    return `state=${row.state} purged_at=${row.purged_at}`;
+  });
+
+  await check('F5 transition akun tak ada -> 404, to tidak dikenal -> 400 VALIDATION', async () => {
+    const missing = await transition(999999, 'verified');
+    expect(missing.status === 404 && missing.body?.code === 'NOT_FOUND', `missing salah: ${missing.status} ${missing.raw.slice(0, 200)}`);
+    const bad = await postJson(`/api/accounts/${state.f5.emailAccount.id}/transition`, { to: 'bogus' });
+    expect(bad.status === 400 && bad.body?.code === 'VALIDATION' && bad.body?.detail?.field === 'to', `bad to salah: ${bad.status} ${bad.raw.slice(0, 200)}`);
+    return `missing=${missing.status} bad_to=${bad.status}`;
+  });
+
 } catch (error) {
   results.push({ name: 'harness', ok: false, detail: error?.message ?? String(error) });
 } finally {
@@ -1219,7 +1517,7 @@ try {
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 
-console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4) =====');
+console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5) =====');
 for (const [index, result] of results.entries()) {
   console.log(`${result.ok ? 'PASS' : 'FAIL'} [${index + 1}] ${result.name}`);
   console.log(`     -> ${String(result.detail).split('\n')[0]}`);

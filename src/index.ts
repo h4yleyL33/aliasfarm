@@ -6,6 +6,7 @@ import { bodyGuard } from './lib/guard.js';
 import { api, v1 } from './http/router.js';
 import type { AppEnv } from './http/admin.js';
 import { handleInboundEmail } from './modules/mail.js';
+import { runWarmupCron } from './modules/accounts.js';
 
 const app = new Hono<AppEnv>();
 
@@ -40,11 +41,16 @@ async function email(message: ForwardableEmailMessage, env: Env): Promise<void> 
 }
 
 /**
- * Cron: slot sudah dideklarasikan di wrangler.jsonc, isi menyusul
- * (probe 15m, rollup+backup 1h, purge 3h, MX 6h).
+ * Cron: slot sudah dideklarasikan di wrangler.jsonc. Fase 5 menjalankan
+ * pelacak warmup di setiap slot (`onboarded→warm`, `warmup_day > 7` → `warm→active`);
+ * slot probe/rollup/purge/MX menyusul di fase berikutnya.
  */
-async function scheduled(controller: ScheduledController): Promise<void> {
+async function scheduled(controller: ScheduledController, env: Env): Promise<void> {
   console.log('cron', controller.cron);
+  const result = await runWarmupCron(env.DB);
+  if (result.warmed > 0 || result.activated > 0) {
+    console.log('cron_warmup', JSON.stringify(result));
+  }
 }
 
 export default {

@@ -22,10 +22,15 @@ import {
   createAccount,
   getAccount,
   listAccounts,
+  listEligibleAccounts,
+  resetUsedToday,
   revealAccountSecrets,
   setAccountPersona,
   toPublicAccount,
+  transitionAccount,
+  updateAccount,
   verifyAccountTotp,
+  type AccountWarmupPatch,
 } from '../modules/accounts.js';
 import {
   createPersona,
@@ -178,6 +183,18 @@ admin.get('/accounts', async (c) => {
   return c.json({ accounts, count: accounts.length });
 });
 
+// Harus sebelum `/accounts/:id` supaya "eligible" tidak dianggap id.
+admin.get('/accounts/eligible', async (c) => {
+  const rawProvider = c.req.query('provider');
+  let provider: string | undefined;
+  if (rawProvider !== undefined && rawProvider.trim() !== '') {
+    provider = rawProvider.trim().toLowerCase();
+    if (!SLUG_RE.test(provider)) throw new AppError('VALIDATION', { field: 'provider' });
+  }
+  const accounts = await listEligibleAccounts(c.env.DB, provider);
+  return c.json(accounts);
+});
+
 admin.get('/accounts/:id', async (c) => {
   const id = requireIntParam(c.req.param('id'));
   const row = await getAccount(c.env.DB, id);
@@ -220,19 +237,63 @@ admin.post('/accounts', async (c) => {
   return c.json({ account, secrets }, 201 as ContentfulStatusCode);
 });
 
-/** Fase 3: satu-satunya field yang boleh diubah di sini adalah `persona_id`. */
+/** Fase 5: PATCH boleh mengubah persona_id, warmup_day, daily_quota, max_concurrency. */
 admin.patch('/accounts/:id', async (c) => {
   const id = requireIntParam(c.req.param('id'));
   const body = readJsonObject(c.get('bodyBytes'));
-  if (!('persona_id' in body)) throw new AppError('VALIDATION', { field: 'persona_id' });
-  const raw = body.persona_id;
-  let personaId: number | null;
-  if (raw === null) personaId = null;
-  else if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1) personaId = raw;
-  else throw new AppError('VALIDATION', { field: 'persona_id' });
-  const account = await setAccountPersona(c.env.DB, id, personaId);
+  const hasPersona = 'persona_id' in body;
+  const patch: AccountWarmupPatch = {};
+
+  let personaId: number | null = null;
+  if (hasPersona) {
+    const raw = body.persona_id;
+    if (raw === null) personaId = null;
+    else if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1) personaId = raw;
+    else throw new AppError('VALIDATION', { field: 'persona_id' });
+  }
+  if ('warmup_day' in body) {
+    const value = optionalInt(body, 'warmup_day', { min: 1, max: 30 });
+    if (value === undefined) throw new AppError('VALIDATION', { field: 'warmup_day' });
+    patch.warmup_day = value;
+  }
+  if ('daily_quota' in body) {
+    const value = optionalIntOrNull(body, 'daily_quota', { min: 0, max: 1_000_000 });
+    patch.daily_quota = value ?? null;
+  }
+  if ('max_concurrency' in body) {
+    const value = optionalInt(body, 'max_concurrency', { min: 1, max: 10_000 });
+    if (value === undefined) throw new AppError('VALIDATION', { field: 'max_concurrency' });
+    patch.max_concurrency = value;
+  }
+
+  if (!hasPersona && Object.keys(patch).length === 0) {
+    throw new AppError('VALIDATION', { field: 'body' });
+  }
+
+  const existing = await getAccount(c.env.DB, id);
+  if (!existing) throw new AppError('NOT_FOUND');
+
+  if (hasPersona) {
+    const updated = await setAccountPersona(c.env.DB, id, personaId ?? null);
+    if (!updated) throw new AppError('NOT_FOUND');
+  }
+  const account = await updateAccount(c.env.DB, id, patch);
   if (!account) throw new AppError('NOT_FOUND');
   return c.json({ account });
+});
+
+/** Fase 5: satu-satunya rute manual transisi state (termasuk cooling/dormant). */
+admin.post('/accounts/:id/transition', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const body = readJsonObject(c.get('bodyBytes'));
+  const to = requireString(body, 'to', { min: 1, max: 20 });
+  if (!(ACCOUNT_STATES as readonly string[]).includes(to)) {
+    throw new AppError('VALIDATION', { field: 'to' });
+  }
+  const reason = optionalString(body, 'reason', { max: 200 }) ?? null;
+  const result = await transitionAccount(c.env.DB, id, to, reason);
+  if (!result) throw new AppError('NOT_FOUND');
+  return c.json({ account: result.account, from: result.from, to: result.to });
 });
 
 admin.post('/accounts/:id/reveal', async (c) => {
@@ -254,6 +315,13 @@ admin.post('/accounts/:id/verify-totp', async (c) => {
   const now = at ?? Math.floor(Date.now() / 1000);
   const valid = await verifyAccountTotp(c.env, id, code, now);
   return c.json({ id, at: now, valid });
+});
+
+// ---------- dev helpers (Fase 5) ----------
+
+admin.post('/dev/reset-quota', async (c) => {
+  const reset = await resetUsedToday(c.env.DB);
+  return c.json({ reset });
 });
 
 // ---------- M12: providers ----------

@@ -17,6 +17,7 @@ import { recordEvent } from '../lib/events.js';
 import { parseEmailRaw } from '../lib/mime.js';
 import { FALLBACK_REGEX, type FallbackField } from '../lib/otp.js';
 import { getParser, type ParserRow } from './parsers.js';
+import { noteOtpReceived } from './accounts.js';
 
 const MAX_RAW = 20 * 1024;
 const MAX_SUBJECT = 500;
@@ -129,6 +130,10 @@ export async function handleInboundEmail(env: Env, message: ForwardableEmailMess
         hit?.score ?? null,
       )
       .run();
+
+    // Fase 5: OTP pertama untuk alias akun `created` → `verified`
+    // (dan `verified` → `onboarded` bila kredensial sudah lengkap).
+    await noteOtpReceived(db, known.alias);
 
     if (unmatched) {
       await recordEvent(db, 'mail.unmatched_parser', known.alias, {

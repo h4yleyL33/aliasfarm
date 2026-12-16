@@ -151,8 +151,8 @@ mustFail(
   "INSERT INTO accounts (alias, provider_slug, email, health) VALUES ('zz-bad-health','kiro','a@b','bogus')",
 );
 mustFail(
-  'accounts.warmup_day = 8 (M8: 1..7)',
-  "INSERT INTO accounts (alias, provider_slug, email, warmup_day) VALUES ('zz-bad-warmup','kiro','a@b',8)",
+  'accounts.warmup_day = 31 (M8: 1..30; migrasi 003 membuka >7 untuk transisi warm->active)',
+  "INSERT INTO accounts (alias, provider_slug, email, warmup_day) VALUES ('zz-bad-warmup','kiro','a@b',31)",
 );
 mustFail(
   "providers.trial_kind = 'forever'",
