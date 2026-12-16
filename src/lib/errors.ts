@@ -13,10 +13,15 @@ export const ERROR_STATUS = {
   NOT_FOUND: 404,
   VALIDATION: 400,
   CONFLICT: 409,
+  PROVIDER_SKIP: 409,
+  PROVIDER_LOW_SCORE: 409,
+  PERSONA_REUSED: 409,
+  NEED_SECOND_DOMAIN: 409,
   PAYLOAD_TOO_LARGE: 413,
   ROUTER_OFF: 503,
   MAINTENANCE: 503,
   NO_ACCOUNT: 503,
+  NO_DOMAIN: 503,
   ALL_FAILED: 502,
   BUDGET: 429,
   INTERNAL: 500,
@@ -30,10 +35,15 @@ const MESSAGES: Record<ErrorCode, string> = {
   NOT_FOUND: 'resource not found',
   VALIDATION: 'request is invalid',
   CONFLICT: 'request conflicts with current state',
+  PROVIDER_SKIP: 'provider is marked skip',
+  PROVIDER_LOW_SCORE: 'provider score is below settings.min_score',
+  PERSONA_REUSED: 'persona already used on this provider',
+  NEED_SECOND_DOMAIN: 'at least two healthy domains are required',
   PAYLOAD_TOO_LARGE: 'request body exceeds the allowed size',
   ROUTER_OFF: 'router is disabled',
   MAINTENANCE: 'service is in maintenance mode',
   NO_ACCOUNT: 'no eligible account for this request',
+  NO_DOMAIN: 'no healthy domain available',
   ALL_FAILED: 'all upstream attempts failed',
   BUDGET: 'quota exhausted for this credential',
   INTERNAL: 'internal error',
@@ -49,16 +59,18 @@ export interface ErrorEnvelope {
 export class AppError extends Error {
   readonly code: ErrorCode;
   readonly detail?: unknown;
+  private readonly statusOverride?: number;
 
-  constructor(code: ErrorCode, detail?: unknown) {
+  constructor(code: ErrorCode, detail?: unknown, statusOverride?: number) {
     super(MESSAGES[code]);
     this.name = 'AppError';
     this.code = code;
     if (detail !== undefined) this.detail = detail;
+    this.statusOverride = statusOverride;
   }
 
   get status(): number {
-    return ERROR_STATUS[this.code];
+    return this.statusOverride ?? ERROR_STATUS[this.code];
   }
 }
 

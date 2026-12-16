@@ -39,12 +39,17 @@ Estimasi volume 30 hari belum diukur. Kalau melewati kuota tulis harian D1,
 opsinya: sampling `requests`, atau pindah detail request ke R2 dan sisakan agregat
 di D1. Keputusan diambil di Fase 16 setelah ada angka.
 
-## 6. Domain kedua (blocker Fase 4)
+## 6. Domain kedua (mode degradasi Fase 4 — tinjau ulang 2027-01-16)
 
 `MAIL_DOMAINS` di repo ini masih `["example.com","example.net"]`. Domain produksi
-kedua belum terdaftar, jadi Fase 4 akan dijalankan dalam mode degradasi lebih dulu
-(`aliases.degraded = 1`, `recovery_depth = 1`). Fase 4 tidak ditutup sebelum run
-kedua (recovery beda domain) hijau.
+kedua belum terdaftar, jadi Fase 4 diterima dalam mode degradasi lebih dulu:
+alias baru lahir `degraded = 1`, `recovery_depth = 1`, `recovery_alias` di domain
+yang sama dengan local-part berbeda, dan event `alias.degraded` tercatat.
+Endpoint `POST /api/alias/backfill-recovery` wajib ada sejak sekarang (idempoten,
+hanya menyentuh `degraded = 1`, butuh ≥ 2 domain sehat, 409 `NEED_SECOND_DOMAIN`
+bila belum ada). Fase 4 ditutup setelah run degradasi hijau + run backfill
+(2 domain sehat) hijau. Tinjau ulang tanggal **2027-01-16**: bila domain kedua
+belum juga terdaftar, putuskan apakah tetap degradasi atau daftar domain baru.
 
 ## 7. Parameter TOTP & kebijakan password per provider (M5, Fase 2 → 5)
 

@@ -5,6 +5,7 @@ import { AppError, errorEnvelope, ERROR_STATUS } from './lib/errors.js';
 import { bodyGuard } from './lib/guard.js';
 import { api, v1 } from './http/router.js';
 import type { AppEnv } from './http/admin.js';
+import { handleInboundEmail } from './modules/mail.js';
 
 const app = new Hono<AppEnv>();
 
@@ -28,12 +29,14 @@ app.onError((error, c) => {
   return c.json(errorEnvelope(fallback), ERROR_STATUS.INTERNAL as ContentfulStatusCode);
 });
 
-/**
- * Email handler: Fase 5 (M4). Sebelum itu sengaja tidak memproses apa pun,
- * supaya domain yang masih dilayani Worker lama tidak kehilangan email.
- */
-async function email(message: ForwardableEmailMessage, _env: Env): Promise<void> {
-  message.setReject('aliasfarm: email handler belum aktif');
+/** Email handler (M4): disposisi per penerima, simpan OTP, teruskan sisanya. */
+async function email(message: ForwardableEmailMessage, env: Env): Promise<void> {
+  try {
+    await handleInboundEmail(env, message);
+  } catch (error) {
+    console.error('email_handler_error', error);
+    message.setReject('aliasfarm: email handler gagal');
+  }
 }
 
 /**

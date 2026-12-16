@@ -11,10 +11,13 @@ Sumber kebenaran tunggal: PRD `aliasfarm v2.0`. Peta eksekusi: `PLAN.md` di dire
 
 ## Status
 
-Fase 0, 1, 2, dan 3 selesai (lihat `docs/acceptance/F00.md`–`F03.md`).
+Fase 0, 1, 2, 3, dan 4 selesai (lihat `docs/acceptance/F00.md`–`F04.md`).
 Skema 26 tabel + seed ada; vault kriptografi hidup; admin API untuk
 `personas`, `providers`, `domains` (termasuk cek MX via DNS-over-HTTPS) sudah
-berjalan. Gateway `/v1` masih stub:
+berjalan; pembuatan alias + rantai pemulihan (`POST /api/alias`,
+`POST /api/alias/backfill-recovery`), parser OTP (`/api/parsers`), pembacaan OTP
+(`GET /api/otp/:alias`), dan email handler (disposisi per penerima + forward
+loop-guard) sudah aktif. Gateway `/v1` masih stub:
 `router_enabled = 0`, `purge_enabled = 0`, `maintenance = 0` sejak awal.
 
 ## Perintah
@@ -37,13 +40,19 @@ src/
   index.ts          # Hono app + export { fetch, email, scheduled }
   env.ts            # typing Bindings & Secrets
   http/router.ts    # urutan auth: /api/health publik -> /api/* API_KEY -> /v1/* client key
-  http/admin.ts     # /api/*  (Fase 2/3: accounts, personas, providers, domains)
+  http/admin.ts     # /api/*  (Fase 2/3/4: accounts, personas, providers, domains, alias, parsers, otp)
   http/gateway.ts   # /v1/*   (Fase 0: 503 ROUTER_OFF / MAINTENANCE)
   modules/accounts.ts  # tulis/baca akun + segel rahasia + toPublicAccount
   modules/personas.ts  # CRUD persona + usage + proteksi hapus
   modules/providers.ts # CRUD provider + usage + proteksi hapus
   modules/domains.ts   # CRUD domain + cek MX + ringkasan degradasi
+  modules/aliases.ts   # M3: createAlias (validasi berurutan, pick domain, recovery) + backfillRecovery
+  modules/parsers.ts   # tabel parsers: validasi regex (1 grup, <=200), CRUD
+  modules/mail.ts      # M4: handleInboundEmail, ekstraksi OTP, getLatestOtp
   lib/errors.ts     # envelope {error, code, message, detail?}, code = enum tertutup
+  lib/events.ts     # recordEvent -> tabel events
+  lib/mime.ts       # parser MIME mentah (header, RFC 2047, base64/QP, multipart, HTML)
+  lib/otp.ts        # regex fallback \b(\d{4,8})\b
   lib/guard.ts      # batas body 1 MB -> 413 PAYLOAD_TOO_LARGE
   lib/secure.ts     # constant-time compare + bearer parsing
   lib/validate.ts   # parsing bodyBytes + validator field -> VALIDATION detail.field
@@ -69,8 +78,9 @@ mailfarm/           # Worker lama yang masih live - tidak disentuh sampai Fase 1
 ```
 
 `code` adalah enum tertutup: `UNAUTHORIZED, FORBIDDEN, NOT_FOUND, VALIDATION, CONFLICT,
-PAYLOAD_TOO_LARGE, ROUTER_OFF, MAINTENANCE, NO_ACCOUNT, ALL_FAILED, BUDGET, INTERNAL`.
-Tidak ada stack trace dan tidak ada pesan internal Cloudflare yang bocor ke respons.
+PROVIDER_SKIP, PROVIDER_LOW_SCORE, PERSONA_REUSED, NEED_SECOND_DOMAIN,
+PAYLOAD_TOO_LARGE, ROUTER_OFF, MAINTENANCE, NO_ACCOUNT, NO_DOMAIN, ALL_FAILED, BUDGET,
+INTERNAL`. Tidak ada stack trace dan tidak ada pesan internal Cloudflare yang bocor ke respons.
 
 ## Secret
 
@@ -116,3 +126,22 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
    pada respons = domain ada di `MAIL_DOMAINS`.
 10. `PATCH /api/accounts/:id` di Fase 3 hanya menerima `persona_id` (angka ≥1 atau
    `null`). Field akun lain menyusul di fase pemeliharaan.
+11. Fase 4 menambah kode error baru ke enum tertutup: `NO_DOMAIN` (503) untuk "tidak
+   ada domain sehat", serta `PROVIDER_SKIP`, `PROVIDER_LOW_SCORE`, `PERSONA_REUSED`,
+   `NEED_SECOND_DOMAIN` (semuanya 409) untuk kegagalan spesifik M3/backfill. Spesifikasi
+   menyebut kode-kode itu apa adanya; menaruhnya di `code` (bukan hanya `detail.code`)
+   menjaga aturan "satu penanda error per respons". `VALIDATION` tetap 400 secara default,
+   dan regex parser yang tidak valid memakai override status 422 (`detail.field = "regex"`).
+12. Alias disimpan sebagai alamat lengkap `local@domain` (sesuai fixture `db-verify`),
+   huruf kecil. Format local-part: `{provider}-{8 char}` dengan alfabet
+   `bcdfghjklmnpqrstvwxyz234567` (tanpa a/e/i/o/0/1), dibangkitkan `crypto.getRandomValues`.
+   `email` di respons = `alias`.
+13. Pemilihan domain mengikuti urutan SPEC: `role=primary` sehat dulu, baru `standby`,
+   masing-masing urut jumlah alias aktif paling sedikit (seri: nama domain). Karena itu
+   primary tetap terpilih meski sudah punya lebih banyak alias daripada standby.
+14. Smoke Fase 4 menandai domain sehat (`mx_ok=1, health='ok'`) langsung di D1 lokal
+   setelah domain dibuat lewat API, sebab `example.test` tidak punya MX nyata dan
+   `mx_ok` hanya dinaikkan oleh `check` DoH. Email diuji lewat endpoint local explorer
+   Miniflare `POST /cdn-cgi/local/explorer/api/local/email/routing/send?worker=aliasfarm`
+   (bukan rute HTTP baru di Worker); bukti forward dibaca dari log wrangler
+   (`Email handler forwarded message`).

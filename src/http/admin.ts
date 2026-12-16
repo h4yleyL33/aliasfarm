@@ -60,6 +60,17 @@ import {
   toPublicDomain,
   updateDomain,
 } from '../modules/domains.js';
+import { backfillRecovery, createAlias } from '../modules/aliases.js';
+import { getLatestOtp } from '../modules/mail.js';
+import {
+  PRIORITY_FIELDS,
+  createParser,
+  listParsers,
+  toPublicParser,
+  updateParser,
+  type ParserPatch,
+  type PriorityField,
+} from '../modules/parsers.js';
 
 export type AppEnv = { Bindings: Env; Variables: { bodyBytes: Uint8Array } };
 
@@ -404,6 +415,67 @@ admin.delete('/domains/:domain', async (c) => {
   if (!existing) throw new AppError('NOT_FOUND');
   await deleteDomain(c.env.DB, domain);
   return c.json({ deleted: true, domain });
+});
+
+// ---------- M3: aliases ----------
+
+admin.post('/alias', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const created = await createAlias(c.env.DB, body);
+  return c.json(created, 201 as ContentfulStatusCode);
+});
+
+admin.post('/alias/backfill-recovery', async (c) => {
+  const result = await backfillRecovery(c.env.DB);
+  return c.json(result);
+});
+
+// ---------- M4: OTP & parsers ----------
+
+admin.get('/otp/:alias', async (c) => {
+  const otp = await getLatestOtp(c.env.DB, c.req.param('alias'));
+  return c.json(otp);
+});
+
+admin.get('/parsers', async (c) => {
+  const rows = await listParsers(c.env.DB);
+  const parsers = rows.map(toPublicParser);
+  return c.json({ parsers, count: parsers.length });
+});
+
+admin.post('/parsers', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const providerSlug = requireString(body, 'provider_slug', { min: 1, max: 40 }).toLowerCase();
+  if (!SLUG_RE.test(providerSlug)) throw new AppError('VALIDATION', { field: 'provider_slug' });
+  if (!('regex' in body)) throw new AppError('VALIDATION', { field: 'regex' }, 422);
+  const priority = optionalEnum(body, 'priority_field', PRIORITY_FIELDS) ?? 'any';
+  const enabled = optionalBool(body, 'enabled');
+  const row = await createParser(c.env.DB, {
+    provider_slug: providerSlug,
+    regex: body.regex,
+    priority_field: priority as PriorityField,
+    enabled,
+  });
+  return c.json({ parser: toPublicParser(row) }, 201 as ContentfulStatusCode);
+});
+
+admin.patch('/parsers/:slug', async (c) => {
+  const slug = c.req.param('slug').toLowerCase();
+  if (!SLUG_RE.test(slug)) throw new AppError('VALIDATION', { field: 'slug' });
+  const body = readJsonObject(c.get('bodyBytes'));
+  const patch: ParserPatch = {};
+  if ('regex' in body) patch.regex = body.regex;
+  if ('priority_field' in body) {
+    patch.priority_field = requireEnum(body, 'priority_field', PRIORITY_FIELDS) as PriorityField;
+  }
+  if ('enabled' in body) {
+    const enabled = optionalBool(body, 'enabled');
+    if (enabled === undefined) throw new AppError('VALIDATION', { field: 'enabled' });
+    patch.enabled = enabled;
+  }
+  const row = await updateParser(c.env.DB, slug, patch);
+  if (!row) throw new AppError('NOT_FOUND');
+  return c.json({ parser: toPublicParser(row) });
 });
 
 admin.all('*', () => {

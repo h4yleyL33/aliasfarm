@@ -71,6 +71,15 @@ function purgeFixtures(label) {
         ['DELETE FROM personas WHERE label LIKE ?', 'f03-%'],
         ['DELETE FROM providers WHERE slug LIKE ?', 'f03-%'],
         ['DELETE FROM domains WHERE domain LIKE ?', 'f03-%'],
+        ['DELETE FROM otps WHERE alias LIKE ?', 'f04-%'],
+        ['DELETE FROM parsers WHERE provider_slug LIKE ?', 'f04-%'],
+        ['DELETE FROM aliases WHERE provider_slug LIKE ?', 'f04-%'],
+        ['DELETE FROM events WHERE ref LIKE ?', 'f04-%'],
+        ['DELETE FROM model_map WHERE provider_slug LIKE ?', 'f04-%'],
+        ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f04-%'],
+        ['DELETE FROM personas WHERE label LIKE ?', 'f04-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f04-%'],
+        ['DELETE FROM domains WHERE domain LIKE ?', 'f04-%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
@@ -190,6 +199,52 @@ async function deleteJson(path, options = {}) {
   return { status: res.status, raw, body: parseJson(raw) };
 }
 
+// ---------- helper Fase 4 ----------
+
+const F4_FORWARD_TO = 'forward@example.com';
+const F4_EXPLORER_EMAIL = `${BASE}/cdn-cgi/local/explorer/api/local/email/routing/send?worker=aliasfarm`;
+
+function runSql(sql, params = []) {
+  const { db } = openLocalDatabase(ROOT);
+  try {
+    return db.prepare(sql).run(...params);
+  } finally {
+    db.close();
+  }
+}
+
+function allSql(sql, params = []) {
+  const { db } = openLocalDatabase(ROOT);
+  try {
+    return db.prepare(sql).all(...params);
+  } finally {
+    db.close();
+  }
+}
+
+/** Fixture: tandai domain sehat tanpa DNS nyata (mx_ok hanya bisa 1 lewat check DoH). */
+function markHealthy(domains) {
+  for (const domain of domains) {
+    runSql(
+      "UPDATE domains SET mx_ok = 1, health = 'ok', last_ok = datetime('now') WHERE domain = ?",
+      [domain],
+    );
+  }
+}
+
+async function sendAndLog(payload) {
+  const mark = log.join('').length;
+  const res = await fetch(F4_EXPLORER_EMAIL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const raw = await res.text();
+  await sleep(350);
+  const fresh = log.join('').slice(mark);
+  return { status: res.status, raw, body: parseJson(raw), forwarded: fresh.includes('forwarded message') };
+}
+
 const SECRET_KEYS = [
   'password',
   'password_ct',
@@ -220,6 +275,12 @@ const state = {
   providerFixture: null,
   accountA1: null,
   accountA2: null,
+  f4: {
+    personaId: null,
+    aliasOk: null,
+    aliasOk2: null,
+    aliasNew: null,
+  },
 };
 
 try {
@@ -798,6 +859,308 @@ try {
     expect(/gmail-smtp-in\.l\.google\.com/i.test(joined), `record tak terduga: ${joined}`);
     return `mx_ok=true records=${res.body.records.length} source=${res.body.source}`;
   });
+  // ================= Fase 4 =================
+  // Fixture: provider f04-* dan domain f04-*.test. domains.mx_ok hanya bisa
+  // menjadi 1 lewat check DoH; example.test tidak punya MX, jadi fixture
+  // domain sehat ditandai langsung di D1 lokal setelah dibuat lewat API.
+  await postJson('/api/providers', {
+    slug: 'f04-ok',
+    name: 'F04 OK',
+    status: 'active',
+    score: 80,
+    window_days: 30,
+  });
+  await postJson('/api/providers', {
+    slug: 'f04-skip',
+    name: 'F04 Skip',
+    status: 'skip',
+    score: 80,
+  });
+  await postJson('/api/providers', {
+    slug: 'f04-low',
+    name: 'F04 Low',
+    status: 'active',
+    score: 10,
+  });
+  await postJson('/api/providers', {
+    slug: 'f04-nullwin',
+    name: 'F04 Null Window',
+    status: 'active',
+    score: 90,
+  });
+  // Bebaskan role primary dari fixture F3 (f03-primary2.example masih aktif).
+  await patchJson('/api/domains/f03-primary2.example', { retired_at: '2026-01-01 00:00:00' });
+  const f4Primary = await postJson('/api/domains', { domain: 'f04-primary.test', role: 'primary' });
+  expect(f4Primary.status === 201, `domain primary F4 gagal: ${f4Primary.raw.slice(0, 200)}`);
+  const f4Persona = await postJson('/api/personas', { label: 'f04-persona', full_name: 'F04 Persona' });
+  state.f4.personaId = f4Persona.body?.persona?.id ?? null;
+
+  await check('F4 POST /api/alias tanpa domain sehat -> 503 NO_DOMAIN', async () => {
+    const res = await postJson('/api/alias', { provider: 'f04-ok' });
+    expect(res.status === 503, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.code === 'NO_DOMAIN', `code bukan NO_DOMAIN: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F4 POST /api/alias provider tak ada -> 404 NOT_FOUND', async () => {
+    const res = await postJson('/api/alias', { provider: 'f04-tidak-ada' });
+    expect(res.status === 404, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.code === 'NOT_FOUND', `code bukan NOT_FOUND: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  markHealthy(['f04-primary.test']);
+
+  await check('F4 POST /api/alias provider skip -> 409 PROVIDER_SKIP', async () => {
+    const res = await postJson('/api/alias', { provider: 'f04-skip' });
+    expect(res.status === 409, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.code === 'PROVIDER_SKIP', `code bukan PROVIDER_SKIP: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F4 POST /api/alias skor < min_score -> 409 PROVIDER_LOW_SCORE', async () => {
+    const res = await postJson('/api/alias', { provider: 'f04-low' });
+    expect(res.status === 409, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.code === 'PROVIDER_LOW_SCORE', `code bukan PROVIDER_LOW_SCORE: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F4 POST /api/alias mode degradasi -> 201, format alias, recovery_depth=1, degraded=true', async () => {
+    const res = await postJson('/api/alias', {
+      provider: 'f04-ok',
+      persona_id: state.f4.personaId,
+      note: 'uji F4',
+    });
+    expect(res.status === 201, `status ${res.status}, body ${res.raw.slice(0, 300)}`);
+    const a = res.body;
+    expect(typeof a?.alias === 'string' && /^f04-ok-[bcdfghjklmnpqrstuvwxyz234567]{8}@f04-primary\.test$/.test(a.alias), `format alias salah: ${a?.alias}`);
+    expect(a.alias === a.alias.toLowerCase(), 'alias tidak lowercase');
+    expect(a.email === a.alias, 'email harus sama dengan alias');
+    expect(a.recovery_depth === 1, `recovery_depth=${a.recovery_depth}`);
+    expect(a.degraded === true, `degraded=${a.degraded}`);
+    expect(/^f04-ok-[bcdfghjklmnpqrstuvwxyz234567]{8}@f04-primary\.test$/.test(a.recovery_alias), `recovery_alias salah: ${a.recovery_alias}`);
+    expect(a.recovery_alias !== a.alias, 'recovery_alias sama dengan alias');
+    const localA = a.alias.split('@')[0];
+    const localR = a.recovery_alias.split('@')[0];
+    expect(localA !== localR, 'local-part recovery harus beda');
+    expect(typeof a.expires_at === 'string' && a.expires_at.length >= 19, `expires_at salah: ${a.expires_at}`);
+    state.f4.aliasOk = a.alias;
+    const ev = allSql("SELECT kind FROM events WHERE kind = 'alias.degraded' AND ref = ?", [a.alias]);
+    expect(ev.length === 1, `event alias.degraded tidak tercatat (${ev.length})`);
+    return res.raw.trim();
+  });
+
+  await check('F4 POST /api/alias persona sama di provider sama -> 409 PERSONA_REUSED', async () => {
+    const res = await postJson('/api/alias', { provider: 'f04-ok', persona_id: state.f4.personaId });
+    expect(res.status === 409, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.code === 'PERSONA_REUSED', `code bukan PERSONA_REUSED: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F4 POST /api/alias window_days NULL -> expires_at null, alias kedua unik', async () => {
+    const res = await postJson('/api/alias', { provider: 'f04-nullwin' });
+    expect(res.status === 201, `status ${res.status}, body ${res.raw.slice(0, 300)}`);
+    expect(res.body?.expires_at === null, `expires_at harus null: ${res.raw.slice(0, 200)}`);
+    const res2 = await postJson('/api/alias', { provider: 'f04-nullwin' });
+    expect(res2.status === 201, `status ${res2.status}, body ${res2.raw.slice(0, 300)}`);
+    expect(res2.body?.alias !== res.body?.alias, 'alias kedua sama');
+    expect(res2.body?.recovery_alias !== res.body?.recovery_alias, 'recovery kedua sama');
+    state.f4.aliasNew = res2.body?.alias;
+    return `alias=${res.body.alias} alias2=${res2.body.alias} expires_at=null`;
+  });
+
+  await check('F4 POST /api/alias/backfill-recovery tanpa domain kedua -> 409 NEED_SECOND_DOMAIN', async () => {
+    const res = await postJson('/api/alias/backfill-recovery', {});
+    expect(res.status === 409, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.code === 'NEED_SECOND_DOMAIN', `code bukan NEED_SECOND_DOMAIN: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F4 POST /api/alias/backfill-recovery idempoten dengan 2 domain sehat', async () => {
+    const f4Standby = await postJson('/api/domains', { domain: 'f04-standby.test', role: 'standby' });
+    expect(f4Standby.status === 201, `domain standby F4 gagal: ${f4Standby.raw.slice(0, 200)}`);
+    markHealthy(['f04-standby.test']);
+    const before = allSql("SELECT alias, recovery_alias, recovery_depth, degraded FROM aliases WHERE provider_slug LIKE 'f04-%' AND degraded = 1");
+    const res = await postJson('/api/alias/backfill-recovery', {});
+    expect(res.status === 200, `status ${res.status}, body ${res.raw.slice(0, 300)}`);
+    expect(res.body?.candidates === before.length, `candidates=${res.body?.candidates} harus ${before.length}`);
+    expect(res.body?.fixed === before.length, `fixed=${res.body?.fixed} harus ${before.length}`);
+    const after = allSql("SELECT alias, recovery_alias, recovery_depth, degraded FROM aliases WHERE provider_slug LIKE 'f04-%'");
+    for (const row of after) {
+      expect(row.degraded === 0 && row.recovery_depth === 2, `baris belum pulih: ${JSON.stringify(row)}`);
+      expect(row.recovery_alias.endsWith('@f04-standby.test'), `recovery bukan di standby: ${row.recovery_alias}`);
+      expect(row.recovery_alias !== row.alias, 'recovery_alias = alias');
+    }
+    const again = await postJson('/api/alias/backfill-recovery', {});
+    expect(again.status === 200 && again.body?.candidates === 0 && again.body?.fixed === 0, `tidak idempoten: ${again.raw.slice(0, 200)}`);
+    const ev = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'alias.backfilled'");
+    expect(ev[0].n >= before.length, `event alias.backfilled kurang: ${ev[0].n}`);
+    return `candidates=${res.body.candidates} fixed=${res.body.fixed} rerun=0`;
+  });
+
+  await check('F4 POST /api/alias sekarang degraded=false (2 domain sehat) recovery beda domain', async () => {
+    const res = await postJson('/api/alias', { provider: 'f04-ok' });
+    expect(res.status === 201, `status ${res.status}, body ${res.raw.slice(0, 300)}`);
+    expect(res.body?.recovery_depth === 2 && res.body?.degraded === false, `salah: ${res.raw.slice(0, 300)}`);
+    const aliasDomain = String(res.body.alias).split('@')[1];
+    const recDomain = String(res.body.recovery_alias).split('@')[1];
+    // SPEC: primary sehat selalu dipilih lebih dulu (alias terbanyak pun), recovery ke domain sehat lain (standby).
+    expect(aliasDomain === 'f04-primary.test', `domain alias harus primary: ${aliasDomain}`);
+    expect(recDomain === 'f04-standby.test' && recDomain !== aliasDomain, `recovery bukan di domain sehat lain: ${res.body.recovery_alias}`);
+    state.f4.aliasOk2 = res.body.alias;
+    return res.raw.trim();
+  });
+
+  await check('F4 GET /api/otp/:alias tanpa OTP -> 404 NOT_FOUND', async () => {
+    const res = await getJson(`/api/otp/${encodeURIComponent(state.f4.aliasOk)}`);
+    expect(res.status === 404, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.body?.code === 'NOT_FOUND', `code bukan NOT_FOUND: ${res.raw.slice(0, 200)}`);
+    return res.raw.trim();
+  });
+
+  await check('F4 parsers: POST regex invalid/2 grup/1 grup/terlalu panjang -> 422 VALIDATION field=regex', async () => {
+    const bad = [
+      { provider_slug: 'f04-ok', regex: '([0-9]{6}' },
+      { provider_slug: 'f04-ok', regex: '([0-9]{6})([a-z]+)' },
+      { provider_slug: 'f04-ok', regex: 'kode tanpa grup' },
+      { provider_slug: 'f04-ok', regex: `(${'a'.repeat(205)})` },
+    ];
+    const details = [];
+    for (const payload of bad) {
+      const res = await postJson('/api/parsers', payload);
+      expect(res.status === 422, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+      expect(res.body?.code === 'VALIDATION' && res.body?.detail?.field === 'regex', `envelope salah: ${res.raw.slice(0, 200)}`);
+      details.push(res.status);
+    }
+    return `semua=${details.join(',')} code=VALIDATION field=regex`;
+  });
+
+  await check('F4 parsers: POST/PATCH/GET valid -> 201/200', async () => {
+    const created = await postJson('/api/parsers', {
+      provider_slug: 'f04-ok',
+      regex: 'verification code:\\s*(\\d{6})',
+      priority_field: 'subject',
+    });
+    expect(created.status === 201, `status ${created.status}, body ${created.raw.slice(0, 300)}`);
+    expect(created.body?.parser?.enabled === true, 'enabled bukan true');
+    const patched = await patchJson('/api/parsers/f04-ok', { priority_field: 'any', enabled: false });
+    expect(patched.status === 200 && patched.body?.parser?.priority_field === 'any' && patched.body?.parser?.enabled === false, `patch gagal: ${patched.raw.slice(0, 200)}`);
+    const patched2 = await patchJson('/api/parsers/f04-ok', { enabled: true, priority_field: 'subject' });
+    expect(patched2.status === 200 && patched2.body?.parser?.enabled === true, `patch2 gagal: ${patched2.raw.slice(0, 200)}`);
+    const list = await getJson('/api/parsers');
+    expect(list.status === 200 && list.body?.parsers?.some((p) => p.provider_slug === 'f04-ok'), `list gagal: ${list.raw.slice(0, 200)}`);
+    const badPatch = await patchJson('/api/parsers/f04-ok', { regex: 'dua([0-9])([a-z])' });
+    expect(badPatch.status === 422 && badPatch.body?.detail?.field === 'regex', `patch invalid: ${badPatch.raw.slice(0, 200)}`);
+    return `created=201 patched=200 enabled=true invalid_patch=422`;
+  });
+
+  await check('F4 email: parser cocok subject (skor 100) -> otps tersimpan, tidak di-forward', async () => {
+    const sent = await sendAndLog({
+      from: 'noreply@f04-provider.test',
+      to: [state.f4.aliasOk],
+      subject: 'Your verification code: 654321',
+      text: 'halo tanpa kode di body',
+    });
+    expect(sent.status === 200 && sent.body?.success === true, `status ${sent.status}, body ${sent.raw.slice(0, 300)}`);
+    expect(sent.body?.result?.outcome === 'ok', `outcome salah: ${sent.raw.slice(0, 200)}`);
+    expect(sent.forwarded === false, 'email alias dikenal tidak boleh di-forward');
+    const rows = allSql('SELECT code, subject, score, raw, alias FROM otps WHERE alias = ?', [state.f4.aliasOk]);
+    expect(rows.length === 1, `baris otps=${rows.length}`);
+    expect(rows[0].code === '654321' && rows[0].score === 100, `otp salah: ${JSON.stringify(rows[0])}`);
+    const res = await getJson(`/api/otp/${encodeURIComponent(state.f4.aliasOk)}`);
+    expect(res.status === 200, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(
+      res.body?.code === '654321' &&
+        res.body?.stale === false &&
+        typeof res.body?.age_seconds === 'number' &&
+        typeof res.body?.subject === 'string',
+      `otp route salah: ${res.raw.slice(0, 200)}`,
+    );
+    return `code=${rows[0].code} score=${rows[0].score} forwarded=false`;
+  });
+
+  await check('F4 email: fallback body (skor 60) dan subject (skor 90) -> tersimpan', async () => {
+    const sentBody = await sendAndLog({
+      from: 'noreply@f04-provider.test',
+      to: [state.f4.aliasNew],
+      subject: 'Selamat datang',
+      text: 'Kode kamu 246810 berlaku 10 menit',
+    });
+    expect(sentBody.status === 200 && sentBody.forwarded === false, `body kirim gagal: ${sentBody.status}`);
+    const sentSubj = await sendAndLog({
+      from: 'noreply@f04-provider.test',
+      to: [state.f4.aliasNew],
+      subject: 'Login 13579',
+      text: 'tanpa angka lain di sini',
+    });
+    expect(sentSubj.status === 200 && sentSubj.forwarded === false, `subject kirim gagal: ${sentSubj.status}`);
+    const rows = allSql('SELECT code, score FROM otps WHERE alias = ? ORDER BY rowid ASC', [state.f4.aliasNew]);
+    expect(rows.length === 2, `baris otps=${rows.length}`);
+    expect(rows[0].code === '246810' && rows[0].score === 60, `body salah: ${JSON.stringify(rows[0])}`);
+    expect(rows[1].code === '13579' && rows[1].score === 90, `subject salah: ${JSON.stringify(rows[1])}`);
+    return `body=${rows[0].code}/${rows[0].score} subject=${rows[1].code}/${rows[1].score}`;
+  });
+
+  await check('F4 email: alias dikenal tanpa parser -> fallback + event mail.unmatched_parser', async () => {
+    const before = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'mail.unmatched_parser'")[0].n;
+    const sent = await sendAndLog({
+      from: 'noreply@f04-provider.test',
+      to: [state.f4.aliasOk2],
+      subject: 'Masuk',
+      text: 'OTP 778899 ya',
+    });
+    expect(sent.status === 200 && sent.forwarded === false, `gagal: ${sent.status} ${sent.raw.slice(0, 200)}`);
+    const rows = allSql('SELECT code, score FROM otps WHERE alias = ?', [state.f4.aliasOk2]);
+    expect(rows.length === 1 && rows[0].code === '778899' && rows[0].score === 60, `otp salah: ${JSON.stringify(rows[0])}`);
+    const after = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'mail.unmatched_parser'")[0].n;
+    expect(after === before + 1, `event tidak bertambah: ${before} -> ${after}`);
+    return `code=${rows[0].code} score=${rows[0].score} event=mail.unmatched_parser`;
+  });
+
+  await check('F4 email: recovery alias -> forward FORWARD_TO + event mail.recovery', async () => {
+    const before = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'mail.recovery'")[0].n;
+    const recovery = state.f4.aliasOk ? allSql('SELECT recovery_alias FROM aliases WHERE alias = ?', [state.f4.aliasOk])[0].recovery_alias : null;
+    expect(recovery, 'recovery_alias tidak ada');
+    const sent = await sendAndLog({
+      from: 'noreply@f04-provider.test',
+      to: [recovery],
+      subject: 'Recovery',
+      text: 'isinya apa saja',
+    });
+    expect(sent.status === 200 && sent.forwarded === true, `harus di-forward: ${sent.status} forwarded=${sent.forwarded}`);
+    const after = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'mail.recovery'")[0].n;
+    expect(after === before + 1, `event mail.recovery tidak bertambah: ${before} -> ${after}`);
+    const rows = allSql('SELECT COUNT(*) AS n FROM otps WHERE alias = ?', [recovery]);
+    expect(rows[0].n === 0, 'recovery alias tidak boleh menyimpan otp');
+    return `recovery=${recovery} forwarded=true event=mail.recovery`;
+  });
+
+  await check('F4 email: alias tak dikenal -> forward FORWARD_TO + event mail.unknown_alias', async () => {
+    const before = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'mail.unknown_alias'")[0].n;
+    const sent = await sendAndLog({
+      from: 'noreply@f04-provider.test',
+      to: ['f04-random@f04-primary.test'],
+      subject: 'Asing',
+      text: 'tidak dikenal',
+    });
+    expect(sent.status === 200 && sent.forwarded === true, `harus di-forward: ${sent.status} forwarded=${sent.forwarded}`);
+    const after = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'mail.unknown_alias'")[0].n;
+    expect(after === before + 1, `event mail.unknown_alias tidak bertambah: ${before} -> ${after}`);
+    return `forwarded=true event=mail.unknown_alias`;
+  });
+
+  await check('F4 email: penerima = FORWARD_TO -> loop guard, tidak di-forward', async () => {
+    const sent = await sendAndLog({
+      from: 'noreply@f04-provider.test',
+      to: [F4_FORWARD_TO],
+      subject: 'Loop',
+      text: 'jangan diteruskan',
+    });
+    expect(sent.status === 200, `status ${sent.status}, body ${sent.raw.slice(0, 200)}`);
+    expect(sent.forwarded === false, 'email ke FORWARD_TO diteruskan lagi');
+    return `to=${F4_FORWARD_TO} forwarded=false`;
+  });
+
 } catch (error) {
   results.push({ name: 'harness', ok: false, detail: error?.message ?? String(error) });
 } finally {
@@ -856,7 +1219,7 @@ try {
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 
-console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3) =====');
+console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4) =====');
 for (const [index, result] of results.entries()) {
   console.log(`${result.ok ? 'PASS' : 'FAIL'} [${index + 1}] ${result.name}`);
   console.log(`     -> ${String(result.detail).split('\n')[0]}`);
