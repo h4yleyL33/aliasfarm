@@ -101,6 +101,7 @@ function purgeFixtures(label) {
         ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f07-%'],
         ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f07-%'],
         ['DELETE FROM providers WHERE slug LIKE ?', 'f07-%'],
+        ['DELETE FROM circuits WHERE provider_slug LIKE ?', 'f08-%'],
         ['DELETE FROM sticky WHERE provider_slug LIKE ?', 'f08-%'],
         ['DELETE FROM requests WHERE provider_slug LIKE ?', 'f08-%'],
         ['DELETE FROM events WHERE ref LIKE ?', 'f08-%'],
@@ -108,6 +109,16 @@ function purgeFixtures(label) {
         ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f08-%'],
         ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f08-%'],
         ['DELETE FROM providers WHERE slug LIKE ?', 'f08-%'],
+        ['DELETE FROM cache WHERE provider_slug LIKE ?', 'f09-%'],
+        ['DELETE FROM circuits WHERE provider_slug LIKE ?', 'f09-%'],
+        ['DELETE FROM sticky WHERE provider_slug LIKE ?', 'f09-%'],
+        ['DELETE FROM requests WHERE provider_slug LIKE ?', 'f09-%'],
+        ['DELETE FROM alerts WHERE ref LIKE ?', 'f09-%'],
+        ['DELETE FROM events WHERE ref LIKE ?', 'f09-%'],
+        ['DELETE FROM model_map WHERE alias LIKE ?', 'f09-%'],
+        ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f09-%'],
+        ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f09-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f09-%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
@@ -2329,6 +2340,452 @@ try {
     return `inflight_during=${during.n} inflight_after=${after.n} settings_dipulihkan=true`;
   });
 
+  // ================= Fase 9 — circuit breaker & cache =================
+
+  const F9_PROVIDER = 'f09-r';
+  const F9_ALIAS = 'f09-r/m1';
+  const F9_UPSTREAM = 'up-f09';
+  const f9 = {
+    settingsBefore: [],
+    ids: [],
+    tokens: ['code:200', 'code:200'],
+    refreshBefore: null,
+  };
+  const f9Reset = () => {
+    for (let i = 0; i < f9.ids.length; i += 1) {
+      runSql(
+        `UPDATE accounts
+            SET state = 'active', health = 'ok', daily_quota = 100, max_concurrency = 2,
+                used_today = 0, used_total = 0, inflight = 0, cooldown_until = NULL,
+                fail_count = 0, access_token = ?, refresh_token = 'ref-f09',
+                last_used = ?
+          WHERE id = ?`,
+        [f9.tokens[i], `2026-01-01T00:0${i}:00Z`, f9.ids[i]],
+      );
+    }
+    runSql('DELETE FROM sticky WHERE provider_slug = ?', [F9_PROVIDER]);
+    runSql('DELETE FROM requests WHERE provider_slug = ?', [F9_PROVIDER]);
+  };
+  const f9SetToken = (index, token) => {
+    f9.tokens[index] = token;
+    runSql('UPDATE accounts SET access_token = ? WHERE id = ?', [token, f9.ids[index]]);
+  };
+  const f9SetHealth = (index, health) => {
+    runSql('UPDATE accounts SET health = ? WHERE id = ?', [health, f9.ids[index]]);
+  };
+  const f9SetRefresh = async (refreshUrl) => {
+    const res = await patchJson(`/api/providers/${F9_PROVIDER}`, { refresh_url: refreshUrl });
+    expect(res.status === 200, `PATCH refresh_url f09: ${res.status} ${res.raw.slice(0, 200)}`);
+  };
+  const f9Chat = async (payload, extra = {}) => {
+    const res = await fetch(`${BASE}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${ROUTER_KEY}`,
+        ...extra,
+      },
+      body: JSON.stringify(payload),
+    });
+    const raw = await res.text();
+    return { status: res.status, raw, body: parseJson(raw), headers: res.headers };
+  };
+  const f9Body = (over = {}) => ({
+    model: F9_ALIAS,
+    messages: [{ role: 'user', content: 'halo' }],
+    ...over,
+  });
+  const f9CircuitRow = () =>
+    allSql('SELECT provider_slug, state, fails, opened_at, probe_at FROM circuits WHERE provider_slug = ?', [F9_PROVIDER])[0] ?? null;
+  const f9CircuitApi = async () => {
+    const res = await getJson('/api/circuits');
+    expect(res.status === 200, `GET /api/circuits: ${res.status} ${res.raw.slice(0, 200)}`);
+    return { res, row: res.body?.circuits?.find((row) => row.provider_slug === F9_PROVIDER) ?? null };
+  };
+  const f9ResetCircuit = async () => {
+    const res = await postJson(`/api/circuits/${F9_PROVIDER}/reset`, {});
+    expect(res.status === 200 && res.body?.circuit?.state === 'closed', `reset circuit: ${res.status} ${res.raw.slice(0, 200)}`);
+    return res;
+  };
+  const f9Ttl = (ttl) => runSql('UPDATE model_map SET cache_ttl = ? WHERE alias = ?', [ttl, F9_ALIAS]);
+  const f9Stats = async () => (await fetch(`${F6_MOCK_BASE}/__stats`)).json();
+  const f9ResetStats = async () => {
+    await fetch(`${F6_MOCK_BASE}/__stats?reset=1`);
+  };
+  const f9CacheRows = () =>
+    allSql('SELECT key, hits, expires_at, length(body) AS len FROM cache WHERE provider_slug = ?', [F9_PROVIDER]);
+  const f9LiveCache = () =>
+    allSql("SELECT COUNT(*) AS n FROM cache WHERE provider_slug = ? AND expires_at > datetime('now')", [F9_PROVIDER])[0].n;
+  const f9ClearCacheRows = () => runSql('DELETE FROM cache WHERE provider_slug = ?', [F9_PROVIDER]);
+  const f9EventCount = (kind, ref) =>
+    allSql('SELECT COUNT(*) AS n FROM events WHERE kind = ? AND ref = ?', [kind, ref])[0].n;
+  const f9AccountRow = (index) =>
+    allSql('SELECT used_today, used_total, fail_count, inflight, cooldown_until, access_token FROM accounts WHERE id = ?', [f9.ids[index]])[0];
+  const f9Requests = () =>
+    allSql('SELECT attempt, status, err FROM requests WHERE provider_slug = ? ORDER BY rowid ASC', [F9_PROVIDER]);
+  const f9PatchAdapter = async (extraHeaders) => {
+    const res = await patchJson(`/api/adapters/${F9_PROVIDER}`, { extra_headers: extraHeaders });
+    expect(res.status === 200, `PATCH extra_headers f09: ${res.status} ${res.raw.slice(0, 200)}`);
+    const tested = await postJson(`/api/adapters/${F9_PROVIDER}/test`, {});
+    expect(tested.status === 200 && tested.body?.status === 200, `test adapter f09: ${tested.raw.slice(0, 200)}`);
+    const enabled = await patchJson(`/api/adapters/${F9_PROVIDER}`, { enabled: true });
+    expect(enabled.status === 200, `enable adapter f09: ${enabled.status} ${enabled.raw.slice(0, 200)}`);
+  };
+
+  await check('F9 fixture: provider f09-r + adapter + model_map + 2 akun; GET /api/circuits', async () => {
+    const prov = await postJson('/api/providers', {
+      slug: F9_PROVIDER,
+      name: 'F09 Circuit Cache',
+      refresh_url: `${F6_MOCK_BASE}/refresh?code=200&token=mock-refreshed-token`,
+    });
+    expect(prov.status === 201, `provider f09-r: ${prov.status} ${prov.raw.slice(0, 200)}`);
+    f9.refreshBefore = prov.body.provider.refresh_url;
+    const adapter = await postJson('/api/adapters', {
+      provider_slug: F9_PROVIDER,
+      base_url: F6_MOCK_BASE,
+      auth_style: 'bearer',
+      extra_headers: { 'x-mock-ua': F6_MOCK_UA },
+      timeout_ms: 5000,
+    });
+    expect(adapter.status === 201, `adapter f09-r: ${adapter.status} ${adapter.raw.slice(0, 200)}`);
+    const tested = await postJson(`/api/adapters/${F9_PROVIDER}/test`, {});
+    expect(tested.status === 200 && tested.body?.status === 200, `test adapter f09-r: ${tested.raw.slice(0, 200)}`);
+    const enabled = await patchJson(`/api/adapters/${F9_PROVIDER}`, { enabled: true });
+    expect(enabled.status === 200, `enable adapter f09-r: ${enabled.status} ${enabled.raw.slice(0, 200)}`);
+    const map = await postJson('/api/model_map', {
+      alias: F9_ALIAS,
+      provider_slug: F9_PROVIDER,
+      upstream_model: F9_UPSTREAM,
+      tier: 'cheap',
+      cache_ttl: 0,
+    });
+    expect(map.status === 201, `model_map f09-r/m1: ${map.status} ${map.raw.slice(0, 200)}`);
+    for (let i = 0; i < 2; i += 1) {
+      const created = await postJson('/api/accounts', {
+        alias: `f09-a${i + 1}@f09.test`,
+        provider_slug: F9_PROVIDER,
+        email: `f09-a${i + 1}@f09.test`,
+        state: 'active',
+        health: 'ok',
+        daily_quota: 100,
+        max_concurrency: 2,
+      });
+      expect(created.status === 201, `akun f09-a${i + 1}: ${created.status} ${created.raw.slice(0, 200)}`);
+      f9.ids.push(created.body.account.id);
+    }
+    f9Reset();
+    await f9ResetCircuit();
+    f9.settingsBefore = allSql("SELECT key, value FROM settings WHERE key IN ('router_enabled','maintenance') ORDER BY key");
+    runSql("UPDATE settings SET value = '1' WHERE key = 'router_enabled'");
+    runSql("UPDATE settings SET value = '0' WHERE key = 'maintenance'");
+    const api = await f9CircuitApi();
+    expect(api.res.body.count >= 1 && api.row && api.row.state === 'closed' && api.row.fails === 0 && api.row.opened_at === null,
+      `circuits awal: ${api.res.raw.slice(0, 200)}`);
+    return `provider=${F9_PROVIDER} alias=${F9_ALIAS} accounts=${f9.ids.join(',')} circuits_count=${api.res.body.count} state=${api.row.state}`;
+  });
+
+  await check('F9 circuit: 5 gagal (500) dalam 60 detik -> open, fails++, opened_at, event circuit.fail/open, alert warn', async () => {
+    f9Reset();
+    runSql('DELETE FROM alerts WHERE ref = ?', [F9_PROVIDER]);
+    runSql('DELETE FROM events WHERE ref = ?', [F9_PROVIDER]);
+    await f9ResetCircuit();
+    runSql("UPDATE circuits SET fails = 0 WHERE provider_slug = ?", [F9_PROVIDER]);
+    runSql('DELETE FROM events WHERE ref = ?', [F9_PROVIDER]);
+    f9SetToken(0, 'code:500');
+    f9SetToken(1, 'code:500');
+    await f9ResetStats();
+    const r1 = await f9Chat(f9Body());
+    expect(r1.status === 502 && r1.body?.code === 'ALL_FAILED', `request1: ${r1.status} ${r1.raw.slice(0, 200)}`);
+    const r2 = await f9Chat(f9Body());
+    expect(r2.status === 502 && r2.body?.code === 'ALL_FAILED', `request2: ${r2.status} ${r2.raw.slice(0, 200)}`);
+    let row = f9CircuitRow();
+    expect(row.state === 'closed' && row.fails === 4, `setelah 4 gagal: ${JSON.stringify(row)}`);
+    const r3 = await f9Chat(f9Body());
+    expect(r3.status === 503 && r3.body?.code === 'NO_ACCOUNT' && r3.body?.detail?.reason === 'circuit_open',
+      `request3: ${r3.status} ${r3.raw.slice(0, 200)}`);
+    row = f9CircuitRow();
+    expect(row.state === 'open' && row.fails >= 5 && typeof row.opened_at === 'string', `setelah 5 gagal: ${JSON.stringify(row)}`);
+    const failEvents = f9EventCount('circuit.fail', F9_PROVIDER);
+    const openEvents = f9EventCount('circuit.open', F9_PROVIDER);
+    const alerts = allSql("SELECT kind, severity, ref FROM alerts WHERE ref = ? AND kind = 'circuit.open'", [F9_PROVIDER]);
+    const reqs = f9Requests();
+    expect(failEvents >= 5, `event circuit.fail: ${failEvents}`);
+    expect(openEvents === 1, `event circuit.open harus 1: ${openEvents}`);
+    expect(alerts.length === 1 && alerts[0].severity === 'warn', `alert circuit.open: ${JSON.stringify(alerts)}`);
+    expect(reqs.length === 5 && reqs.every((r) => r.status === 500), `requests rows: ${JSON.stringify(reqs)}`);
+    const api = await f9CircuitApi();
+    expect(api.row && api.row.state === 'open' && api.row.fails === row.fails && api.row.opened_at === row.opened_at,
+      `GET /api/circuits: ${api.res.raw.slice(0, 240)}`);
+    return `r1=${r1.status} r2=${r2.status} r3=${r3.status}/${r3.body.detail.reason} state=${row.state} fails=${row.fails} opened_at=${row.opened_at} fail_events=${failEvents} open_events=${openEvents} alert=${alerts[0].severity} req_rows=${reqs.length}`;
+  });
+
+  await check('F9 circuit open: provider hilang dari kandidat -> 503 NO_ACCOUNT, tanpa panggilan upstream', async () => {
+    await f9ResetStats();
+    const reqsBefore = f9Requests().length;
+    const res = await f9Chat(f9Body());
+    const stats = await f9Stats();
+    const reqsAfter = f9Requests().length;
+    expect(res.status === 503 && res.body?.code === 'NO_ACCOUNT' && res.body?.detail?.reason === 'circuit_open',
+      `saat open: ${res.status} ${res.raw.slice(0, 200)}`);
+    const retryAfter = Number(res.headers.get('retry-after'));
+    expect(Number.isFinite(retryAfter) && retryAfter >= 1 && retryAfter <= 30, `Retry-After: ${res.headers.get('retry-after')}`);
+    expect(stats.upstream_calls === 0, `upstream_calls harus 0: ${stats.upstream_calls}`);
+    expect(reqsAfter === reqsBefore, `requests bertambah: ${reqsBefore} -> ${reqsAfter}`);
+    return `status=${res.status} code=${res.body.code} reason=${res.body.detail.reason} retry_after=${retryAfter} upstream_calls=${stats.upstream_calls} req_rows=${reqsAfter}`;
+  });
+
+  await check('F9 half_open: setelah 30 detik 1 probe diizinkan; sukses -> closed, fails=0, event circuit.close', async () => {
+    f9Reset();
+    f9SetHealth(1, 'unknown');
+    f9SetToken(0, 'code:200;delay=800');
+    runSql("UPDATE circuits SET state = 'open', opened_at = datetime('now', '-31 seconds'), probe_at = NULL WHERE provider_slug = ?", [F9_PROVIDER]);
+    await f9ResetStats();
+    const pending = f9Chat(f9Body());
+    await sleep(250);
+    const during = f9CircuitRow();
+    expect(during.state === 'half_open', `saat probe: ${JSON.stringify(during)}`);
+    const second = await f9Chat(f9Body());
+    expect(second.status === 503 && second.body?.code === 'NO_ACCOUNT' && second.body?.detail?.reason === 'circuit_open',
+      `probe kedua saat half_open: ${second.status} ${second.raw.slice(0, 200)}`);
+    const res = await pending;
+    expect(res.status === 200 && res.headers.get('x-router-attempts') === '1', `probe sukses: ${res.status} ${res.raw.slice(0, 200)}`);
+    const row = f9CircuitRow();
+    const stats = await f9Stats();
+    expect(row.state === 'closed' && row.fails === 0 && row.opened_at === null, `setelah sukses: ${JSON.stringify(row)}`);
+    expect(f9EventCount('circuit.close', F9_PROVIDER) === 1, `event circuit.close: ${f9EventCount('circuit.close', F9_PROVIDER)}`);
+    expect(stats.upstream_calls === 1, `upstream_calls harus 1 (probe kedua ditolak): ${stats.upstream_calls}`);
+    f9SetToken(0, 'code:200');
+    return `during=${during.state} second=${second.status}/${second.body.detail.reason} probe=${res.status} state=${row.state} fails=${row.fails} close_events=1 upstream_calls=${stats.upstream_calls}`;
+  });
+
+  await check('F9 half_open gagal -> open lagi, opened_at diperbarui, event circuit.open bertambah', async () => {
+    f9Reset();
+    f9SetHealth(1, 'unknown');
+    f9SetToken(0, 'code:500');
+    await f9ResetCircuit();
+    runSql("UPDATE circuits SET state = 'open', opened_at = datetime('now', '-31 seconds'), probe_at = NULL WHERE provider_slug = ?", [F9_PROVIDER]);
+    const before = f9CircuitRow();
+    const openBefore = f9EventCount('circuit.open', F9_PROVIDER);
+    const res = await f9Chat(f9Body());
+    const row = f9CircuitRow();
+    expect(res.status === 503 && res.body?.code === 'NO_ACCOUNT' && res.body?.detail?.reason === 'circuit_open',
+      `probe gagal: ${res.status} ${res.raw.slice(0, 200)}`);
+    expect(row.state === 'open' && typeof row.opened_at === 'string' && row.opened_at !== before.opened_at,
+      `opened_at harus baru: before=${before.opened_at} after=${row.opened_at}`);
+    expect(f9EventCount('circuit.open', F9_PROVIDER) === openBefore + 1, `event circuit.open: ${openBefore} -> ${f9EventCount('circuit.open', F9_PROVIDER)}`);
+    f9SetToken(0, 'code:200');
+    return `status=${res.status} code=${res.body.code} state=${row.state} opened_before=${before.opened_at} opened_after=${row.opened_at} open_events=${openBefore + 1}`;
+  });
+
+  await check('F9 manual reset POST /api/circuits/:slug/reset -> closed, fails=0, event circuit.reset, chat jalan lagi', async () => {
+    f9Reset();
+    const resetEventsBefore = f9EventCount('circuit.reset', F9_PROVIDER);
+    const res = await f9ResetCircuit();
+    const row = f9CircuitRow();
+    expect(row.state === 'closed' && row.fails === 0 && row.opened_at === null, `setelah reset: ${JSON.stringify(row)}`);
+    expect(f9EventCount('circuit.reset', F9_PROVIDER) === resetEventsBefore + 1, `event circuit.reset: ${f9EventCount('circuit.reset', F9_PROVIDER)}`);
+    expect(res.body.circuit.state === 'closed' && res.body.circuit.fails === 0 && res.body.circuit.opened_at === null,
+      `respons reset: ${res.raw.slice(0, 200)}`);
+    const chat = await f9Chat(f9Body());
+    expect(chat.status === 200, `chat setelah reset: ${chat.status} ${chat.raw.slice(0, 200)}`);
+    return `state=${row.state} fails=${row.fails} opened_at=${row.opened_at} reset_events=${resetEventsBefore + 1} chat=${chat.status}`;
+  });
+
+  await check('F9 circuit tidak dihitung untuk 401/429/4xx (429->401 refresh 500, lalu 400)', async () => {
+    f9Reset();
+    await f9ResetCircuit();
+    runSql('DELETE FROM events WHERE ref = ?', [F9_PROVIDER]);
+    f9SetToken(0, 'code:429');
+    f9SetToken(1, 'code:401');
+    await f9SetRefresh(`${F6_MOCK_BASE}/refresh?code=500`);
+    const r1 = await f9Chat(f9Body());
+    let row = f9CircuitRow();
+    expect(r1.status === 502 && r1.body?.code === 'ALL_FAILED', `429+401: ${r1.status} ${r1.raw.slice(0, 200)}`);
+    expect(row.state === 'closed' && row.fails === 0 && f9EventCount('circuit.fail', F9_PROVIDER) === 0,
+      `circuit setelah 429/401: ${JSON.stringify(row)} fail_events=${f9EventCount('circuit.fail', F9_PROVIDER)}`);
+    await f9SetRefresh(`${F6_MOCK_BASE}/refresh?code=200&token=mock-refreshed-token`);
+    f9Reset();
+    await f9ResetCircuit();
+    runSql('DELETE FROM events WHERE ref = ?', [F9_PROVIDER]);
+    f9SetToken(0, 'code:400');
+    const r2 = await f9Chat(f9Body());
+    row = f9CircuitRow();
+    expect(r2.status === 400 && row.state === 'closed' && row.fails === 0 && f9EventCount('circuit.fail', F9_PROVIDER) === 0,
+      `circuit setelah 400: ${r2.status} ${JSON.stringify(row)}`);
+    f9SetToken(0, 'code:200');
+    return `r1=${r1.status} fails_after_429_401=${0} r2=${r2.status} state=${row.state} fails=${row.fails} fail_events=0`;
+  });
+
+  await check('F9 cache: 2 request identik + x-cache:on -> hit kedua, x-cache: hit, upstream_calls=1, used_today tetap', async () => {
+    f9Reset();
+    await f9ResetCircuit();
+    f9SetHealth(1, 'unknown');
+    f9Ttl(60);
+    f9ClearCacheRows();
+    await f9ResetStats();
+    const r1 = await f9Chat(f9Body(), { 'x-cache': 'on' });
+    const afterFirst = await f9Stats();
+    const r2 = await f9Chat(f9Body(), { 'x-cache': 'on' });
+    const afterSecond = await f9Stats();
+    const a1 = f9AccountRow(0);
+    const cache = f9CacheRows();
+    const reqs = f9Requests();
+    expect(r1.status === 200 && r1.headers.get('x-cache') === null, `miss pertama: ${r1.status} x-cache=${r1.headers.get('x-cache')}`);
+    expect(r2.status === 200 && r2.headers.get('x-cache') === 'hit', `hit kedua: ${r2.status} x-cache=${r2.headers.get('x-cache')} ${r2.raw.slice(0, 200)}`);
+    expect(r2.raw === r1.raw, 'body hit harus sama dengan body tersimpan');
+    expect(afterFirst.upstream_calls === 1 && afterSecond.upstream_calls === 1, `upstream_calls: ${afterFirst.upstream_calls} -> ${afterSecond.upstream_calls}`);
+    expect(a1.used_today === 1 && a1.used_total === 1, `used_today tidak boleh naik saat hit: ${JSON.stringify(a1)}`);
+    expect(cache.length === 1 && cache[0].hits === 1, `cache rows: ${JSON.stringify(cache)}`);
+    expect(reqs.length === 1, `requests rows: ${reqs.length}`);
+    expect(f9EventCount('cache.hit', F9_ALIAS) === 1, `event cache.hit: ${f9EventCount('cache.hit', F9_ALIAS)}`);
+    return `miss=${r1.status} hit=${r2.status} x_cache=${r2.headers.get('x-cache')} upstream_calls=${afterSecond.upstream_calls} used_today=${a1.used_today} hits=${cache[0].hits} cache_events=1`;
+  });
+
+  await check('F9 cache key: temperature berbeda -> miss (key berbeda)', async () => {
+    await f9ResetStats();
+    const r = await f9Chat(f9Body({ temperature: 0.5 }), { 'x-cache': 'on' });
+    const stats = await f9Stats();
+    const cache = f9CacheRows();
+    expect(r.status === 200 && r.headers.get('x-cache') === null && stats.upstream_calls === 1 && cache.length === 2,
+      `temperature beda: ${r.status} upstream=${stats.upstream_calls} cache=${cache.length}`);
+    return `status=${r.status} x_cache=${r.headers.get('x-cache') ?? 'none'} upstream_calls=${stats.upstream_calls} cache_rows=${cache.length}`;
+  });
+
+  await check('F9 cache TTL habis -> miss lagi (upstream dipanggil, baris ditulis ulang)', async () => {
+    runSql("UPDATE cache SET expires_at = datetime('now', '-1 seconds') WHERE provider_slug = ?", [F9_PROVIDER]);
+    await f9ResetStats();
+    const r = await f9Chat(f9Body(), { 'x-cache': 'on' });
+    const stats = await f9Stats();
+    const live = f9LiveCache();
+    expect(r.status === 200 && r.headers.get('x-cache') === null && stats.upstream_calls === 1 && live === 1,
+      `TTL habis: ${r.status} x-cache=${r.headers.get('x-cache')} upstream=${stats.upstream_calls} live=${live}`);
+    return `status=${r.status} x_cache=${r.headers.get('x-cache') ?? 'none'} upstream_calls=${stats.upstream_calls} live_rows=${live}`;
+  });
+
+  await check('F9 cache_ttl=0 -> tidak cache walau x-cache:on', async () => {
+    f9Ttl(0);
+    f9ClearCacheRows();
+    await f9ResetStats();
+    const r1 = await f9Chat(f9Body(), { 'x-cache': 'on' });
+    const r2 = await f9Chat(f9Body(), { 'x-cache': 'on' });
+    const stats = await f9Stats();
+    expect(r1.status === 200 && r2.status === 200 && r2.headers.get('x-cache') === null, `cache_ttl=0: ${r1.status}/${r2.status} x-cache=${r2.headers.get('x-cache')}`);
+    expect(stats.upstream_calls === 2 && f9CacheRows().length === 0, `cache_ttl=0 upstream=${stats.upstream_calls} rows=${f9CacheRows().length}`);
+    return `status=${r1.status}/${r2.status} x_cache=${r2.headers.get('x-cache') ?? 'none'} upstream_calls=${stats.upstream_calls} cache_rows=0`;
+  });
+
+  await check('F9 tanpa header x-cache -> tidak cache', async () => {
+    f9Ttl(60);
+    f9ClearCacheRows();
+    await f9ResetStats();
+    const r1 = await f9Chat(f9Body());
+    const r2 = await f9Chat(f9Body());
+    const stats = await f9Stats();
+    expect(r1.status === 200 && r2.status === 200 && r2.headers.get('x-cache') === null && stats.upstream_calls === 2 && f9CacheRows().length === 0,
+      `tanpa x-cache: ${r1.status}/${r2.status} upstream=${stats.upstream_calls} rows=${f9CacheRows().length}`);
+    return `status=${r1.status}/${r2.status} x_cache=${r2.headers.get('x-cache') ?? 'none'} upstream_calls=${stats.upstream_calls} cache_rows=0`;
+  });
+
+  await check('F9 stream=true -> tidak cache walau x-cache:on', async () => {
+    f9Ttl(60);
+    f9ClearCacheRows();
+    await f9ResetStats();
+    const r = await f9Chat(f9Body({ stream: true }), { 'x-cache': 'on' });
+    const stats = await f9Stats();
+    const events = (r.raw.match(/^data: /gm) ?? []).length;
+    expect(r.status === 200 && events === 6 && r.headers.get('x-cache') === null, `stream: ${r.status} events=${events} x-cache=${r.headers.get('x-cache')}`);
+    expect(stats.upstream_calls === 1 && f9CacheRows().length === 0, `stream upstream=${stats.upstream_calls} rows=${f9CacheRows().length}`);
+    return `status=${r.status} sse_events=${events} x_cache=${r.headers.get('x-cache') ?? 'none'} upstream_calls=${stats.upstream_calls} cache_rows=0`;
+  });
+
+  await check('F9 500 tidak disimpan ke cache', async () => {
+    f9Reset();
+    await f9ResetCircuit();
+    f9SetHealth(1, 'unknown');
+    f9Ttl(60);
+    f9ClearCacheRows();
+    f9SetToken(0, 'code:500');
+    await f9ResetStats();
+    const r = await f9Chat(f9Body(), { 'x-cache': 'on' });
+    const stats = await f9Stats();
+    expect(r.status === 502 && r.body?.code === 'ALL_FAILED', `500: ${r.status} ${r.raw.slice(0, 200)}`);
+    expect(f9CacheRows().length === 0 && stats.upstream_calls === 1, `500 tersimpan? rows=${f9CacheRows().length} upstream=${stats.upstream_calls}`);
+    f9SetToken(0, 'code:200');
+    await f9ResetCircuit();
+    return `status=${r.status} upstream_calls=${stats.upstream_calls} cache_rows=0`;
+  });
+
+  await check('F9 x-cache: refresh -> lewati baca (ke upstream), tetap tulis; hit berikutnya kena', async () => {
+    f9Reset();
+    await f9ResetCircuit();
+    f9SetHealth(1, 'unknown');
+    f9Ttl(60);
+    f9ClearCacheRows();
+    await f9ResetStats();
+    const r1 = await f9Chat(f9Body(), { 'x-cache': 'on' });
+    const r2 = await f9Chat(f9Body(), { 'x-cache': 'refresh' });
+    const s2 = await f9Stats();
+    const r3 = await f9Chat(f9Body(), { 'x-cache': 'on' });
+    const s3 = await f9Stats();
+    const a1 = f9AccountRow(0);
+    expect(r1.status === 200 && r1.headers.get('x-cache') === null, `awal: ${r1.status}`);
+    expect(r2.status === 200 && r2.headers.get('x-cache') === null && s2.upstream_calls === 2, `refresh: ${r2.status} x-cache=${r2.headers.get('x-cache')} upstream=${s2.upstream_calls}`);
+    expect(f9CacheRows().length === 1 && f9LiveCache() === 1, `tulis ulang: rows=${f9CacheRows().length}`);
+    expect(r3.status === 200 && r3.headers.get('x-cache') === 'hit' && s3.upstream_calls === 2, `hit sesudah refresh: ${r3.status} x-cache=${r3.headers.get('x-cache')} upstream=${s3.upstream_calls}`);
+    expect(a1.used_today === 2, `used_today harus 2 (dua miss, satu hit): ${a1.used_today}`);
+    return `refresh=${r2.status} x_cache_refresh=${r2.headers.get('x-cache') ?? 'none'} upstream_after_refresh=${s2.upstream_calls} hit_berikut=${r3.headers.get('x-cache')} upstream_final=${s3.upstream_calls} used_today=${a1.used_today}`;
+  });
+
+  await check('F9 body > 256 KB tidak disimpan ke cache', async () => {
+    f9Reset();
+    await f9ResetCircuit();
+    f9SetHealth(1, 'unknown');
+    f9Ttl(60);
+    f9ClearCacheRows();
+    await f9PatchAdapter({ 'x-mock-ua': F6_MOCK_UA, 'x-mock-pad': '270000' });
+    await f9ResetStats();
+    const r = await f9Chat(f9Body(), { 'x-cache': 'on' });
+    const stats = await f9Stats();
+    const bytes = new TextEncoder().encode(r.raw).byteLength;
+    expect(r.status === 200 && bytes > 262144, `body besar: ${r.status} bytes=${bytes} ${r.raw.slice(0, 120)}`);
+    expect(f9CacheRows().length === 0 && stats.upstream_calls === 1, `body besar tersimpan? rows=${f9CacheRows().length} upstream=${stats.upstream_calls}`);
+    await f9PatchAdapter({ 'x-mock-ua': F6_MOCK_UA });
+    return `status=${r.status} bytes=${bytes} upstream_calls=${stats.upstream_calls} cache_rows=0`;
+  });
+
+  await check('F9 DELETE /api/cache membersihkan semua; cron 0 * * * * hapus baris kedaluwarsa', async () => {
+    f9Reset();
+    await f9ResetCircuit();
+    f9SetHealth(1, 'unknown');
+    f9Ttl(60);
+    f9ClearCacheRows();
+    const warm = await f9Chat(f9Body(), { 'x-cache': 'on' });
+    expect(warm.status === 200 && f9CacheRows().length === 1, `pemanasan cache: ${warm.status} rows=${f9CacheRows().length}`);
+    const deleted = await deleteJson('/api/cache');
+    expect(deleted.status === 200 && typeof deleted.body?.deleted === 'number' && deleted.body.deleted >= 1, `DELETE /api/cache: ${deleted.status} ${deleted.raw.slice(0, 200)}`);
+    const rowsAfterDelete = allSql('SELECT COUNT(*) AS n FROM cache')[0].n;
+    expect(rowsAfterDelete === 0 && f9CacheRows().length === 0, `baris cache masih ada setelah DELETE: ${rowsAfterDelete}`);
+    // Dua baris buatan: satu live, satu kedaluwarsa; cron '0 * * * *' hanya menghapus yang kedaluwarsa.
+    runSql(
+      "INSERT INTO cache (key, provider_slug, body, status, expires_at, hits) VALUES (?, ?, ?, 200, datetime('now', '+1 hour'), 0)",
+      ['f09-cron-live', F9_PROVIDER, '{"ok":true}'],
+    );
+    runSql(
+      "INSERT INTO cache (key, provider_slug, body, status, expires_at, hits) VALUES (?, ?, ?, 200, datetime('now', '-10 seconds'), 0)",
+      ['f09-cron-expired', F9_PROVIDER, '{"ok":true}'],
+    );
+    const cron = await runCron('0 * * * *');
+    const liveExists = allSql("SELECT key FROM cache WHERE key IN ('f09-cron-live','f09-cron-expired') ORDER BY key");
+    const cacheNow = allSql("SELECT COUNT(*) AS n FROM cache WHERE key IN ('f09-cron-live','f09-cron-expired')")[0].n;
+    expect(cron.status === 200, `cron 0 * * * *: ${cron.status} ${cron.raw.slice(0, 200)}`);
+    expect(liveExists.length === 1 && liveExists[0].key === 'f09-cron-live' && cacheNow === 1,
+      `sisa setelah cron: ${JSON.stringify(liveExists)}`);
+    runSql("DELETE FROM cache WHERE key IN ('f09-cron-live','f09-cron-expired')");
+    // Pulihkan settings router ke nilai sebelum blok F9.
+    for (const row of f9.settingsBefore) runSql('UPDATE settings SET value = ? WHERE key = ?', [row.value, row.key]);
+    return `deleted=${deleted.body.deleted} rows_after_delete=${rowsAfterDelete} cron_status=${cron.status} sisa_cron=${liveExists.map((r) => r.key).join(',')} expired_dihapus=true settings_dipulihkan=true`;
+  });
+
   await check('F6 GET /api/adapters memuat last_test_at & last_test_status; envelope error konsisten (error boolean, message string)', async () => {
     const list = await getJson('/api/adapters');
     expect(list.status === 200, `GET adapters ${list.status}: ${list.raw.slice(0, 200)}`);
@@ -2408,7 +2865,7 @@ try {
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 
-console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8) =====');
+console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9) =====');
 for (const [index, result] of results.entries()) {
   console.log(`${result.ok ? 'PASS' : 'FAIL'} [${index + 1}] ${result.name}`);
   console.log(`     -> ${String(result.detail).split('\n')[0]}`);

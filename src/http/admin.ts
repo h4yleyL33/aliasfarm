@@ -101,6 +101,8 @@ import {
   type ModelTier,
 } from '../modules/model-map.js';
 import { probeAccountNow } from '../modules/probes.js';
+import { listCircuits, resetCircuit } from '../modules/circuits.js';
+import { clearCache } from '../modules/cache.js';
 
 export type AppEnv = { Bindings: Env; Variables: { bodyBytes: Uint8Array } };
 
@@ -729,6 +731,37 @@ admin.get('/model_map', async (c) => {
   const rows = await listModelMap(c.env.DB);
   const models = rows.map(toPublicModelMap);
   return c.json({ models, count: models.length });
+});
+
+// ---------- M14/M15: circuit breaker & cache (Fase 9) ----------
+
+admin.get('/circuits', async (c) => {
+  const rows = await listCircuits(c.env.DB);
+  const circuits = rows.map((row) => ({
+    provider_slug: row.provider_slug,
+    state: row.state,
+    fails: row.fails,
+    opened_at: row.opened_at,
+  }));
+  return c.json({ circuits, count: circuits.length });
+});
+
+admin.post('/circuits/:slug/reset', async (c) => {
+  const slug = c.req.param('slug').toLowerCase();
+  if (!SLUG_RE.test(slug)) throw new AppError('VALIDATION', { field: 'slug' });
+  await resetCircuit(c.env.DB, slug);
+  const rows = await listCircuits(c.env.DB);
+  const found = rows.find((row) => row.provider_slug === slug);
+  return c.json({
+    circuit: found
+      ? { provider_slug: found.provider_slug, state: found.state, fails: found.fails, opened_at: found.opened_at }
+      : { provider_slug: slug, state: 'closed', fails: 0, opened_at: null },
+  });
+});
+
+admin.delete('/cache', async (c) => {
+  const deleted = await clearCache(c.env.DB);
+  return c.json({ deleted });
 });
 
 admin.all('*', () => {

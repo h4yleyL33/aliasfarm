@@ -15,7 +15,11 @@
  *   POST /refresh                 -> 401, atau ?code=NNN (default 401);
  *                                    ?token=NAME -> {"access_token": NAME};
  *                                    dihitung (refresh_calls)
- *   GET  /__stats                 -> counter panggilan; ?reset=1 menolkan
+ *   GET  /__stats                 -> counter panggilan (termasuk upstream_calls
+ *                                    = jumlah request ke /v1/chat/completions);
+ *                                    ?reset=1 menolkan
+ *   header x-mock-pad: N          -> isi content respons non-stream = pong + N 'p'
+ *                                    (uji batas cache 256 KB)
  *   header x-mock-ua diharapkan = process.env.MOCK_UA ?? 'mock/1'
  */
 import { createServer } from 'node:http';
@@ -28,6 +32,7 @@ const stats = {
   health_calls: 0,
   refresh_calls: 0,
   chat_calls: 0,
+  upstream_calls: 0,
   chat_inflight: 0,
   max_chat_inflight: 0,
   last_chat_model: null,
@@ -67,6 +72,7 @@ const server = createServer((req, res) => {
       stats.health_calls = 0;
       stats.refresh_calls = 0;
       stats.chat_calls = 0;
+      stats.upstream_calls = 0;
       stats.chat_inflight = 0;
       stats.max_chat_inflight = 0;
       stats.last_chat_model = null;
@@ -83,6 +89,7 @@ const server = createServer((req, res) => {
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       stats.chat_calls += 1;
+      stats.upstream_calls += 1;
       let payload = {};
       try {
         payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
@@ -159,12 +166,14 @@ const server = createServer((req, res) => {
       }
 
       const delay = Number(url.searchParams.get('delay') ?? 0) || authDelay;
+      const rawPad = Number(req.headers['x-mock-pad'] ?? 0);
+      const pad = Number.isFinite(rawPad) && rawPad > 0 ? Math.min(Math.trunc(rawPad), 400_000) : 0;
       const finish = () => {
         send(200, {
           id: 'chatcmpl-mock',
           object: 'chat.completion',
           model: modelReceived,
-          choices: [{ index: 0, message: { role: 'assistant', content: 'pong' }, finish_reason: 'stop' }],
+          choices: [{ index: 0, message: { role: 'assistant', content: `pong${'p'.repeat(pad)}` }, finish_reason: 'stop' }],
           usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
         });
       };

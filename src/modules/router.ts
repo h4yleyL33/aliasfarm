@@ -16,6 +16,21 @@ import type { Context } from 'hono';
 import { AppError } from '../lib/errors.js';
 import { readJsonObject, type Json } from '../lib/validate.js';
 import { getModelMap, type ModelMapRow } from './model-map.js';
+import { recordEvent } from '../lib/events.js';
+import {
+  cacheKey,
+  cacheModeFromHeader,
+  getLiveCache,
+  putCache,
+  touchCacheHit,
+} from './cache.js';
+import {
+  claimCircuitPermit,
+  circuitRetryAfterSeconds,
+  recordCircuitFailure,
+  recordCircuitSuccess,
+  releaseHalfOpenProbe,
+} from './circuits.js';
 import type { AppEnv } from '../http/admin.js';
 
 const MAX_ATTEMPTS = 3;
@@ -309,6 +324,7 @@ async function attemptAccount(args: {
     } catch (error) {
       const err = errorClass(error);
       await addFailCount(env, candidate.id);
+      await recordCircuitFailure(env.DB, candidate.provider_slug);
       await logRequest(env, {
         alias,
         provider_slug: candidate.provider_slug,
@@ -362,6 +378,7 @@ async function attemptAccount(args: {
       } catch (error) {
         const err = errorClass(error);
         await addFailCount(env, candidate.id);
+        await recordCircuitFailure(env.DB, candidate.provider_slug);
         await logRequest(env, {
           alias,
           provider_slug: candidate.provider_slug,
@@ -423,6 +440,7 @@ async function attemptAccount(args: {
     if (status >= 500) {
       await upstream.text().catch(() => '');
       await addFailCount(env, candidate.id);
+      await recordCircuitFailure(env.DB, candidate.provider_slug);
       await logRequest(env, {
         alias,
         provider_slug: candidate.provider_slug,
@@ -471,6 +489,7 @@ async function attemptAccount(args: {
         } catch (error) {
           // Belum ada byte terkirim -> failover masih boleh.
           await addFailCount(env, candidate.id);
+          await recordCircuitFailure(env.DB, candidate.provider_slug);
           await logRequest(env, {
             alias,
             provider_slug: candidate.provider_slug,
@@ -487,6 +506,7 @@ async function attemptAccount(args: {
         }
       }
       await saveSuccess(env, candidate.id, sessionHash, candidate.provider_slug);
+      await recordCircuitSuccess(env.DB, candidate.provider_slug);
       const encoder = new TextEncoder();
       const decRef = env;
       const candRef = candidate;
@@ -574,6 +594,7 @@ async function attemptAccount(args: {
       // non-JSON diteruskan apa adanya
     }
     await saveSuccess(env, candidate.id, sessionHash, candidate.provider_slug);
+    await recordCircuitSuccess(env.DB, candidate.provider_slug);
     await logRequest(env, {
       alias,
       provider_slug: candidate.provider_slug,
@@ -630,6 +651,37 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
   if (!adapter || adapter.enabled !== 1 || !adapter.base_url || !provider) {
     c.header('Retry-After', String(RETRY_AFTER_MIN));
     throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug, reason: 'adapter_belum_siap' });
+  }
+
+  // Cache (M15): hanya bila cache_ttl > 0, x-cache on/refresh, dan non-stream.
+  const cacheMode = cacheModeFromHeader(c.req.header('x-cache'));
+  const cacheEnabled = mapping.cache_ttl > 0 && cacheMode !== 'off' && !stream;
+  const keyForCache = cacheEnabled ? await cacheKey(alias, messages, payload.temperature) : null;
+  if (cacheEnabled && cacheMode === 'on' && keyForCache) {
+    const hit = await getLiveCache(env.DB, keyForCache);
+    if (hit) {
+      await touchCacheHit(env.DB, keyForCache);
+      await recordEvent(env.DB, 'cache.hit', alias, {
+        key: keyForCache,
+        provider_slug: providerSlug,
+        hits: hit.hits + 1,
+      });
+      return new Response(hit.body, {
+        status: hit.status,
+        headers: {
+          'content-type': 'application/json',
+          'x-cache': 'hit',
+          'x-router-provider': providerSlug,
+        },
+      });
+    }
+  }
+
+  // Circuit breaker (M14): provider open tidak boleh masuk kandidat.
+  const permit = await claimCircuitPermit(env.DB, providerSlug);
+  if (permit === null) {
+    c.header('Retry-After', String(await circuitRetryAfterSeconds(env.DB, providerSlug)));
+    throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug, reason: 'circuit_open' });
   }
 
   // Query kandidat PRD §20 persis, urutan p.score DESC, used_today ASC, last_used ASC.
@@ -711,6 +763,25 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
       sessionHash,
     });
     if (outcome.kind === 'result') {
+      if (permit === 'half_open' && outcome.status >= 400) {
+        // 4xx tidak dihitung circuit: lepaskan kunci probe agar bisa dicoba lagi.
+        await releaseHalfOpenProbe(env.DB, providerSlug);
+      }
+      if (
+        cacheEnabled &&
+        keyForCache &&
+        outcome.status >= 200 &&
+        outcome.status < 300 &&
+        typeof outcome.body === 'string'
+      ) {
+        await putCache(env.DB, {
+          key: keyForCache,
+          provider_slug: providerSlug,
+          body: outcome.body,
+          status: outcome.status,
+          ttl: mapping.cache_ttl,
+        });
+      }
       const response = new Response(outcome.body, {
         status: outcome.status,
         headers: {
@@ -722,6 +793,22 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
       });
       return response;
     }
+    // Probe half_open yang gagal karena status tak terhitung circuit (401/429)
+    // harus melepas kunci probe-nya agar bisa dicoba lagi.
+    if (permit === 'half_open') {
+      await releaseHalfOpenProbe(env.DB, providerSlug);
+    }
+    // Circuit terbuka oleh kegagalan barusan: provider keluar dari kandidat,
+    // hentikan percobaan ke akun lain.
+    const after = await env.DB.prepare('SELECT state FROM circuits WHERE provider_slug = ?')
+      .bind(providerSlug)
+      .first<{ state: string }>();
+    if (after && after.state === 'open') break;
+  }
+
+  if (permit === 'half_open') {
+    // Tidak ada outcome yang menutup/membuka circuit (mis. semua inflight_full).
+    await releaseHalfOpenProbe(env.DB, providerSlug);
   }
 
   // Semua percobaan gagal: bila akun habis karena cooldown/kuota -> NO_ACCOUNT
@@ -740,6 +827,14 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
   if (!remaining || remaining.n === 0) {
     c.header('Retry-After', String(await retryAfterSeconds(env, providerSlug)));
     throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug });
+  }
+  // Circuit mungkin dibuka oleh kegagalan di atas: laporkan NO_ACCOUNT.
+  const circuit = await env.DB.prepare('SELECT state FROM circuits WHERE provider_slug = ?')
+    .bind(providerSlug)
+    .first<{ state: string }>();
+  if (circuit && circuit.state === 'open') {
+    c.header('Retry-After', String(await circuitRetryAfterSeconds(env.DB, providerSlug)));
+    throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug, reason: 'circuit_open' });
   }
   throw new AppError('ALL_FAILED', { attempts: attempt });
 }

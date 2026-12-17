@@ -11,7 +11,7 @@ Sumber kebenaran tunggal: PRD `aliasfarm v2.0`. Peta eksekusi: `PLAN.md` di dire
 
 ## Status
 
-Fase 0–8 selesai (lihat `docs/acceptance/F00.md`–`F08.md`).
+Fase 0–9 selesai (lihat `docs/acceptance/F00.md`–`F09.md`).
 Skema 27 tabel + seed ada; vault kriptografi hidup; admin API untuk
 `personas`, `providers`, `domains` (termasuk cek MX via DNS-over-HTTPS) sudah
 berjalan; pembuatan alias + rantai pemulihan (`POST /api/alias`,
@@ -51,6 +51,18 @@ di try/finally; satu baris `requests` per percobaan. `router_enabled = 0`,
 `purge_enabled = 0`, `maintenance = 0` tetap default seed (belum diaktifkan).
 Semua error validasi kini 422 `VALIDATION`.
 
+Fase 9 (M14/M15): circuit breaker per provider (`circuits`, `src/modules/circuits.ts`)
+— gagal timeout/network/5xx → `fails++` + event `circuit.fail`; 5 gagal dalam 60 detik
+→ `open` + event `circuit.open` + alert `warn`; open 30 detik → `half_open` satu probe;
+probe sukses → `closed` (`fails=0`, event `circuit.close`); probe gagal → `open` lagi;
+401/429/4xx tidak dihitung. Rute `GET /api/circuits`, `POST /api/circuits/:slug/reset`
+(event `circuit.reset`). Cache non-stream (`cache`, `src/modules/cache.ts`) hanya bila
+`model_map.cache_ttl > 0`, `x-cache: on` (atau `refresh` = lewati baca tetap tulis),
+`stream=false`; key `sha256(alias + JSON kanonik messages + temperature)`; hit →
+body tersimpan + `x-cache: hit` + `hits++` + event `cache.hit`, tanpa upstream/`used_today`;
+miss 2xx ≤ 256 KB disimpan; 4xx/5xx tidak; cron `0 * * * *` hapus kedaluwarsa;
+`DELETE /api/cache` bersihkan semua. Mock `/__stats` menambah `upstream_calls`.
+
 ## Perintah
 
 ```bash
@@ -73,7 +85,9 @@ src/
   http/router.ts    # urutan auth: /api/health publik -> /api/* API_KEY -> /v1/* client key
   http/admin.ts     # /api/*  (Fase 2–6: accounts, lifecycle, eligible, personas, providers, domains, alias, parsers, otp, adapters, model_map)
   http/gateway.ts   # /v1/*   (Fase 6: GET /v1/models bebas kill switch; Fase 8: auth ROUTER_KEY + ROUTER_OFF/MAINTENANCE untuk trafik lain)
-  modules/router.ts    # M13: POST /v1/chat/completions — kandidat §20, failover, refresh 401, streaming, sticky, requests
+  modules/router.ts    # M13: POST /v1/chat/completions — kandidat §20, failover, refresh 401, streaming, sticky, requests (+ Fase 9: circuit & cache)
+  modules/circuits.ts  # M14: circuit breaker per provider (closed/open/half_open), event circuit.*, alert warn
+  modules/cache.ts     # M15: cache non-stream — key kanonik sha256, TTL, hit/hits, purge kedaluwarsa
   modules/adapters.ts  # M12: CRUD adapter, validasi base_url/auth_style/auth_name/extra_headers/timeout_ms, testAdapter
   modules/model-map.ts # M12: model_map + alias enabled untuk /v1/models
   modules/probes.ts    # M9: probe akun, cron */15, cooling/recovered/dormant, alert latensi
@@ -273,3 +287,18 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
     `stream:true` 5 chunk `@200ms` + `[DONE]`, `model` respons = model yang
     diterima di body, `/refresh?code=NNN&token=NAME` (default 401). Bukti
     `curl.exe -N` ada di `scripts/f08-stream-check.mjs` + `F08.md` §2d.
+26. Fase 9 (M14/M15) menambah `src/modules/circuits.ts` + `src/modules/cache.ts`
+    (tanpa migrasi baru; `circuits`/`cache` sudah ada di `001_init.sql`, total 27
+    tabel) dan rute admin `GET /api/circuits`, `POST /api/circuits/:slug/reset`,
+    `DELETE /api/cache`; cron `0 * * * *` menjalankan `purgeExpiredCache`.
+    `x-cache` hanya `on`/`refresh` (absen = off); miss tidak mengirim header
+    `x-cache`; hit mengirim `x-cache: hit` + `x-router-provider`, tanpa
+    `x-router-attempts`/`x-router-account`, `used_today` tidak naik, event
+    `cache.hit`. Key cache memakai `messages` kanonik + `temperature` saja. Baris
+    `circuits` dibuat saat kegagalan pertama atau reset manual (`INSERT OR
+    IGNORE`). Threshold 5 gagal/60 dtk dihitung dari event `circuit.fail`; alert
+    `warn` satu per episode `opened_at`. Saat circuit terbuka di tengah request,
+    sisa akun tidak dicoba → 503 `NO_ACCOUNT` `detail.reason="circuit_open"` +
+    `Retry-After` (1–30 dtk). Probe `half_open` yang 4xx/401 melepas kunci probe.
+    Mock `/__stats` menambah `upstream_calls` (ikut reset) dan header
+    `x-mock-pad: N` untuk uji body > 256 KB. Bukti di `docs/acceptance/F09.md`.

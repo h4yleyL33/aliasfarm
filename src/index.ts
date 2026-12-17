@@ -8,6 +8,7 @@ import type { AppEnv } from './http/admin.js';
 import { handleInboundEmail } from './modules/mail.js';
 import { runWarmupCron } from './modules/accounts.js';
 import { runProbeCron } from './modules/probes.js';
+import { purgeExpiredCache } from './modules/cache.js';
 
 const app = new Hono<AppEnv>();
 
@@ -55,6 +56,10 @@ async function scheduled(controller: ScheduledController, env: Env): Promise<voi
   if (controller.cron === '*/15 * * * *') {
     const probe = await runProbeCron(env);
     console.log('cron_probe', JSON.stringify(probe));
+  }
+  if (controller.cron === '0 * * * *') {
+    const removed = await purgeExpiredCache(env.DB);
+    console.log('cron_cache_purge', JSON.stringify({ removed }));
   }
 }
 
