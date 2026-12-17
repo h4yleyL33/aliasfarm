@@ -11,6 +11,7 @@ import {
   optionalString,
   readJsonObject,
   requireEnum,
+  requireInt,
   requireIntParam,
   requireString,
   type Json,
@@ -76,6 +77,29 @@ import {
   type ParserPatch,
   type PriorityField,
 } from '../modules/parsers.js';
+import {
+  AUTH_STYLES,
+  createAdapter,
+  deleteAdapter,
+  encodeExtraHeaders,
+  getAdapter,
+  isAllowedBaseUrl,
+  listAdapters,
+  parseExtraHeaders,
+  testAdapter,
+  toPublicAdapter,
+  updateAdapter,
+  type AdapterPatch,
+  type AuthStyle,
+  type CreateAdapterInput,
+} from '../modules/adapters.js';
+import {
+  MODEL_TIERS,
+  createModelMap,
+  listModelMap,
+  toPublicModelMap,
+  type ModelTier,
+} from '../modules/model-map.js';
 
 export type AppEnv = { Bindings: Env; Variables: { bodyBytes: Uint8Array } };
 
@@ -252,7 +276,7 @@ admin.patch('/accounts/:id', async (c) => {
     else throw new AppError('VALIDATION', { field: 'persona_id' });
   }
   if ('warmup_day' in body) {
-    const value = optionalInt(body, 'warmup_day', { min: 1, max: 30 });
+    const value = optionalInt(body, 'warmup_day', { min: 1, max: 31 });
     if (value === undefined) throw new AppError('VALIDATION', { field: 'warmup_day' });
     patch.warmup_day = value;
   }
@@ -515,7 +539,7 @@ admin.post('/parsers', async (c) => {
   const body = readJsonObject(c.get('bodyBytes'));
   const providerSlug = requireString(body, 'provider_slug', { min: 1, max: 40 }).toLowerCase();
   if (!SLUG_RE.test(providerSlug)) throw new AppError('VALIDATION', { field: 'provider_slug' });
-  if (!('regex' in body)) throw new AppError('VALIDATION', { field: 'regex' }, 422);
+  if (!('regex' in body)) throw new AppError('VALIDATION', { field: 'regex' });
   const priority = optionalEnum(body, 'priority_field', PRIORITY_FIELDS) ?? 'any';
   const enabled = optionalBool(body, 'enabled');
   const row = await createParser(c.env.DB, {
@@ -544,6 +568,151 @@ admin.patch('/parsers/:slug', async (c) => {
   const row = await updateParser(c.env.DB, slug, patch);
   if (!row) throw new AppError('NOT_FOUND');
   return c.json({ parser: toPublicParser(row) });
+});
+
+// ---------- M12 (Fase 6): adapters & model_map ----------
+
+function readExtraHeaders(body: Json, forCreate: boolean): string | null | undefined {
+  if (!(forCreate || 'extra_headers' in body)) return forCreate ? null : undefined;
+  const value = body.extra_headers;
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string') {
+    const parsed = parseExtraHeaders(value);
+    return JSON.stringify(parsed);
+  }
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    return encodeExtraHeaders(value as Record<string, string>);
+  }
+  throw new AppError('VALIDATION', { field: 'extra_headers' });
+}
+
+function readAdapterFields(body: Json, forCreate: boolean): AdapterPatch {
+  const out: AdapterPatch = {};
+  if (forCreate || 'base_url' in body) {
+    const baseUrl = requireString(body, 'base_url', { min: 1, max: 500 });
+    if (!isAllowedBaseUrl(baseUrl)) throw new AppError('VALIDATION', { field: 'base_url' });
+    out.base_url = baseUrl;
+  }
+  if (forCreate || 'auth_style' in body) {
+    out.auth_style = requireEnum(body, 'auth_style', AUTH_STYLES) as AuthStyle;
+  }
+  if ('auth_name' in body) {
+    out.auth_name = optionalString(body, 'auth_name', { max: 120 }) ?? null;
+  } else if (forCreate) {
+    out.auth_name = null;
+  }
+  const headers = readExtraHeaders(body, forCreate);
+  if (headers !== undefined) out.extra_headers = headers;
+  if ('stream_style' in body) {
+    out.stream_style = optionalString(body, 'stream_style', { max: 40 }) ?? null;
+  } else if (forCreate) {
+    out.stream_style = null;
+  }
+  if (forCreate || 'timeout_ms' in body) {
+    const raw = forCreate ? requireInt(body, 'timeout_ms', { min: 1000, max: 300000 }) : optionalInt(body, 'timeout_ms', { min: 1000, max: 300000 });
+    if (raw === undefined) throw new AppError('VALIDATION', { field: 'timeout_ms' });
+    out.timeout_ms = raw;
+  }
+  const enabled = optionalBool(body, 'enabled');
+  if (enabled !== undefined) out.enabled = enabled;
+  else if (forCreate) out.enabled = false;
+  if ('notes' in body) {
+    out.notes = optionalString(body, 'notes', { max: 2000 }) ?? null;
+  } else if (forCreate) {
+    out.notes = null;
+  }
+  return out;
+}
+
+admin.get('/adapters', async (c) => {
+  const rows = await listAdapters(c.env.DB);
+  const adapters = rows.map(toPublicAdapter);
+  return c.json({ adapters, count: adapters.length });
+});
+
+admin.post('/adapters', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const providerSlug = requireString(body, 'provider_slug', { min: 1, max: 40 }).toLowerCase();
+  if (!SLUG_RE.test(providerSlug)) throw new AppError('VALIDATION', { field: 'provider_slug' });
+  const fields = readAdapterFields(body, true);
+  const style = fields.auth_style as AuthStyle;
+  const authName = fields.auth_name ?? null;
+  if ((style === 'header' || style === 'query') && (authName === null || authName.length === 0)) {
+    throw new AppError('VALIDATION', { field: 'auth_name' });
+  }
+  try {
+    const adapter = await createAdapter(c.env.DB, {
+      provider_slug: providerSlug,
+      base_url: fields.base_url as string,
+      auth_style: style,
+      auth_name: authName,
+      extra_headers: fields.extra_headers ?? null,
+      stream_style: fields.stream_style ?? null,
+      timeout_ms: fields.timeout_ms as number,
+      enabled: fields.enabled ?? false,
+      notes: fields.notes ?? null,
+    });
+    return c.json({ adapter }, 201 as ContentfulStatusCode);
+  } catch (error) {
+    if (error instanceof AppError && error.code === 'NEED_TEST') {
+      throw new AppError('NEED_TEST', { field: 'enabled' });
+    }
+    throw error;
+  }
+});
+
+admin.patch('/adapters/:slug', async (c) => {
+  const slug = c.req.param('slug').toLowerCase();
+  if (!SLUG_RE.test(slug)) throw new AppError('VALIDATION', { field: 'slug' });
+  const existing = await getAdapter(c.env.DB, slug);
+  if (!existing) throw new AppError('NOT_FOUND');
+  const body = readJsonObject(c.get('bodyBytes'));
+  const patch = readAdapterFields(body, false);
+  const adapter = await updateAdapter(c.env.DB, slug, patch);
+  if (!adapter) throw new AppError('NOT_FOUND');
+  return c.json({ adapter });
+});
+
+admin.delete('/adapters/:slug', async (c) => {
+  const slug = c.req.param('slug').toLowerCase();
+  if (!SLUG_RE.test(slug)) throw new AppError('VALIDATION', { field: 'slug' });
+  const existing = await getAdapter(c.env.DB, slug);
+  if (!existing) throw new AppError('NOT_FOUND');
+  await deleteAdapter(c.env.DB, slug);
+  return c.json({ deleted: true, provider_slug: slug });
+});
+
+/** Kirim satu request minimal ke upstream; selalu 200 dengan hasil tes. */
+admin.post('/adapters/:slug/test', async (c) => {
+  const slug = c.req.param('slug').toLowerCase();
+  if (!SLUG_RE.test(slug)) throw new AppError('VALIDATION', { field: 'slug' });
+  const tested = await testAdapter(c.env.DB, slug);
+  if (!tested) throw new AppError('NOT_FOUND');
+  return c.json({ adapter: { provider_slug: tested.adapter.provider_slug, last_test_at: tested.adapter.last_test_at, last_test_status: tested.adapter.last_test_status }, ...tested.result });
+});
+
+admin.post('/model_map', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const alias = requireString(body, 'alias', { min: 3, max: 120 });
+  const providerSlug = requireString(body, 'provider_slug', { min: 1, max: 40 }).toLowerCase();
+  if (!SLUG_RE.test(providerSlug)) throw new AppError('VALIDATION', { field: 'provider_slug' });
+  const upstreamModel = requireString(body, 'upstream_model', { min: 1, max: 200 });
+  const tier = optionalEnum(body, 'tier', MODEL_TIERS) ?? 'standard';
+  const cacheTtl = optionalInt(body, 'cache_ttl', { min: 0, max: 86400 }) ?? 0;
+  const model = await createModelMap(c.env.DB, {
+    alias,
+    provider_slug: providerSlug,
+    upstream_model: upstreamModel,
+    tier: tier as ModelTier,
+    cache_ttl: cacheTtl,
+  });
+  return c.json({ model }, 201 as ContentfulStatusCode);
+});
+
+admin.get('/model_map', async (c) => {
+  const rows = await listModelMap(c.env.DB);
+  const models = rows.map(toPublicModelMap);
+  return c.json({ models, count: models.length });
 });
 
 admin.all('*', () => {

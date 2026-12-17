@@ -29,7 +29,7 @@ CREATE TABLE accounts_new (
   last_checked      TEXT,
   last_used         TEXT,
   warmup_day        INTEGER NOT NULL DEFAULT 1
-                      CHECK (warmup_day BETWEEN 1 AND 30),
+                      CHECK (warmup_day BETWEEN 1 AND 31),
   daily_quota       INTEGER DEFAULT 0,
   max_concurrency   INTEGER NOT NULL DEFAULT 1,
   used_today        INTEGER NOT NULL DEFAULT 0,
@@ -76,3 +76,5 @@ CREATE INDEX IF NOT EXISTS ix_accounts_probe
   ON accounts (state, health, last_checked);
 CREATE INDEX IF NOT EXISTS ix_accounts_provider ON accounts (provider_slug, state);
 CREATE INDEX IF NOT EXISTS ix_accounts_cooldown ON accounts (cooldown_until);
+-- Pra-Fase 6: index antrean "due" (lifecycle/warmup berikutnya per state).
+CREATE INDEX IF NOT EXISTS idx_accounts_due ON accounts (state, warmup_day, last_checked);

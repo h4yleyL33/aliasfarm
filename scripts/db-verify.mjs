@@ -93,6 +93,12 @@ for (const table of appTables) {
   }
 }
 
+// Pra-Fase 6: index accounts wajib selamat dari rebuild 003.
+const accountIndexes = db.prepare('PRAGMA index_list(accounts)').all().map((row) => row.name);
+for (const required of ['ux_accounts_persona', 'idx_accounts_due']) {
+  line(`cek index accounts.${required} -> ${accountIndexes.includes(required) ? 'ADA' : fail(`index ${required}`, `hilang; ada: ${accountIndexes.join(',')}`)}`);
+}
+
 // ---------- D. seed idempoten ----------
 
 line('');
@@ -151,8 +157,8 @@ mustFail(
   "INSERT INTO accounts (alias, provider_slug, email, health) VALUES ('zz-bad-health','kiro','a@b','bogus')",
 );
 mustFail(
-  'accounts.warmup_day = 31 (M8: 1..30; migrasi 003 membuka >7 untuk transisi warm->active)',
-  "INSERT INTO accounts (alias, provider_slug, email, warmup_day) VALUES ('zz-bad-warmup','kiro','a@b',31)",
+  'accounts.warmup_day = 32 (M8: 1..31; migrasi 003 membuka >7 untuk transisi warm->active)',
+  "INSERT INTO accounts (alias, provider_slug, email, warmup_day) VALUES ('zz-bad-warmup','kiro','a@b',32)",
 );
 mustFail(
   "providers.trial_kind = 'forever'",

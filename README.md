@@ -11,7 +11,7 @@ Sumber kebenaran tunggal: PRD `aliasfarm v2.0`. Peta eksekusi: `PLAN.md` di dire
 
 ## Status
 
-Fase 0, 1, 2, 3, 4, dan 5 selesai (lihat `docs/acceptance/F00.md`–`F05.md`).
+Fase 0, 1, 2, 3, 4, 5, dan 6 selesai (lihat `docs/acceptance/F00.md`–`F05.md`).
 Skema 26 tabel + seed ada; vault kriptografi hidup; admin API untuk
 `personas`, `providers`, `domains` (termasuk cek MX via DNS-over-HTTPS) sudah
 berjalan; pembuatan alias + rantai pemulihan (`POST /api/alias`,
@@ -24,8 +24,15 @@ loop-guard) sudah aktif. Lifecycle akun M8 hidup: transisi state legal lewat
 `warmup_day > 7` → `warm→active`), kuota/konkurensi efektif warmup
 (`GET /api/accounts/eligible?provider=`), `PATCH /api/accounts/:id` untuk
 `warmup_day`/`daily_quota`/`max_concurrency`, dan `POST /api/dev/reset-quota`.
-Gateway `/v1` masih stub: `router_enabled = 0`, `purge_enabled = 0`,
-`maintenance = 0` sejak awal.
+M12 adapter & model map (Fase 6) hidup: `GET/POST /api/adapters`,
+`PATCH/DELETE /api/adapters/:slug`, `POST /api/adapters/:slug/test`
+(request minimal ke upstream, mencatat `last_test_at`/`last_test_status`,
+hasil 200 `{status, ms, snippet}`), `enabled=1` hanya setelah tes 2xx (selain
+itu 409 `NEED_TEST`), `POST/GET /api/model_map` (alias `{provider}/{nama}`),
+dan `GET /v1/models` bebas kill switch yang hanya mengembalikan alias
+`enabled=1`. Mock provider smoke: `scripts/mock-provider.mjs` (port 8788).
+Gateway `/v1` trafik masih stub: `router_enabled = 0`, `purge_enabled = 0`,
+`maintenance = 0` sejak awal. Semua error validasi kini 422 `VALIDATION`.
 
 ## Perintah
 
@@ -47,8 +54,10 @@ src/
   index.ts          # Hono app + export { fetch, email, scheduled }
   env.ts            # typing Bindings & Secrets
   http/router.ts    # urutan auth: /api/health publik -> /api/* API_KEY -> /v1/* client key
-  http/admin.ts     # /api/*  (Fase 2/3/4/5: accounts, lifecycle, eligible, personas, providers, domains, alias, parsers, otp)
-  http/gateway.ts   # /v1/*   (Fase 0: 503 ROUTER_OFF / MAINTENANCE)
+  http/admin.ts     # /api/*  (Fase 2–6: accounts, lifecycle, eligible, personas, providers, domains, alias, parsers, otp, adapters, model_map)
+  http/gateway.ts   # /v1/*   (Fase 6: GET /v1/models bebas kill switch; trafik lain 503 ROUTER_OFF / MAINTENANCE)
+  modules/adapters.ts  # M12: CRUD adapter, validasi base_url/auth_style/auth_name/extra_headers/timeout_ms, testAdapter
+  modules/model-map.ts # M12: model_map + alias enabled untuk /v1/models
   modules/accounts.ts  # tulis/baca akun, segel rahasia, transisi state, warmup, eligible, cron warmup
   modules/personas.ts  # CRUD persona + usage + proteksi hapus
   modules/providers.ts # CRUD provider + usage + proteksi hapus
@@ -137,8 +146,8 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
    ada domain sehat", serta `PROVIDER_SKIP`, `PROVIDER_LOW_SCORE`, `PERSONA_REUSED`,
    `NEED_SECOND_DOMAIN` (semuanya 409) untuk kegagalan spesifik M3/backfill. Spesifikasi
    menyebut kode-kode itu apa adanya; menaruhnya di `code` (bukan hanya `detail.code`)
-   menjaga aturan "satu penanda error per respons". `VALIDATION` tetap 400 secara default,
-   dan regex parser yang tidak valid memakai override status 422 (`detail.field = "regex"`).
+   menjaga aturan "satu penanda error per respons". Semua `VALIDATION` kini 422
+   (amandemen pra-Fase 6); override khusus regex parser sudah dihapus.
 12. Alias disimpan sebagai alamat lengkap `local@domain` (sesuai fixture `db-verify`),
    huruf kecil. Format local-part: `{provider}-{8 char}` dengan alfabet
    `bcdfghjklmnpqrstvwxyz234567` (tanpa a/e/i/o/0/1), dibangkitkan `crypto.getRandomValues`.
@@ -153,13 +162,15 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
    (bukan rute HTTP baru di Worker); bukti forward dibaca dari log wrangler
    (`Email handler forwarded message`).
 15. Fase 5 menambah kode error `ILLEGAL_TRANSITION` dan `SAME_STATE` (keduanya 409)
-   dengan `detail: {from,to}`; nilai `to` yang bukan state dikenal tetap 400
-   `VALIDATION` `detail.field = "to"`. Semua perubahan `accounts.state` (manual
-   maupun trigger email/cron) lewat satu fungsi `transitionAccount()`.
+   dengan `detail: {from,to}`; nilai `to` yang bukan state dikenal menjadi 422
+   `VALIDATION` `detail.field = "to"` (semula 400 sebelum amandemen pra-F6). Semua
+   perubahan `accounts.state` (manual maupun trigger email/cron) lewat satu fungsi
+   `transitionAccount()`.
 16. Migrasi `003_accounts_warmup.sql` membangun ulang tabel `accounts` tanpa data
-   hilang: CHECK `warmup_day` dilonggarkan dari 1..7 menjadi 1..30 (cron harus bisa
-   membaca `warmup_day > 7` untuk `warm→active`; batas atas 30 hanya penjaga kewarasan),
-   dan `daily_quota` menjadi nullable (NULL = kuota efektif 0, akun tidak eligible).
+   hilang: CHECK `warmup_day` dilonggarkan dari 1..7 menjadi 1..31 (amandemen
+   pra-F6 menaikkan batas atas 30 → 31; cron harus bisa membaca `warmup_day > 7`
+   untuk `warm→active`), dan `daily_quota` menjadi nullable (NULL = kuota efektif 0,
+   akun tidak eligible).
 17. Fase 5 menafsirkan "kredensial lengkap" untuk `verified→onboarded` sebagai
    `password_ct` + `password_iv` tersegel **dan** minimal satu kredensial lain
    (TOTP, backup code, atau access/refresh token). `GET /api/accounts/eligible`
@@ -168,3 +179,25 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
    `effective_concurrency` dibatasi 1 saat `warmup_day < 3`. Smoke menjalankan cron
    lewat `wrangler dev --test-scheduled` + `GET /__scheduled?cron=...` dan memberi
    `access_token` fixture langsung di D1 lokal (token belum diterbitkan provider nyata).
+18. Amandemen pra-Fase 6: (a) `idx_accounts_due ON accounts (state, warmup_day, last_checked)`
+    ditambahkan di akhir `003_accounts_warmup.sql` agar selamat dari rebuild dan
+    diuji `db-verify`; (b) semua `VALIDATION` menjadi 422 lewat `ERROR_STATUS`;
+    (c) `warmup_day` 1..31 di migrasi, PATCH, dan `db-verify` (uji 32); (d) envelope
+    `{error:boolean, code, message, detail?}` diverifikasi smoke pada ≥ 4 kode
+    (`UNAUTHORIZED`, `NOT_FOUND`, `PAYLOAD_TOO_LARGE`, `VALIDATION`, `CONFLICT`).
+19. Fase 6 (M12) membebaskan `GET /v1/models` dari kill switch (metadata, bukan
+    trafik); rute `/v1/*` lain tetap 503 `ROUTER_OFF`/`MAINTENANCE`. Respons hanya
+    alias `model_map.enabled = 1` dalam bentuk `{object:"list", data:[{id,object:"model"}]}`;
+    auth client key menyusul Fase 11. Catatan `F00.md` sudah diamandemen.
+20. Fase 6 menambah kode error `NEED_TEST` (409): `enabled=1` hanya boleh setelah
+    `last_test_status` 2xx. `base_url` wajib https, kecuali loopback `http://localhost`,
+    `http://127.0.0.1`, `http://[::1]` untuk mock smoke (port 8788,
+    `scripts/mock-provider.mjs`). `extra_headers` disimpan sebagai string JSON
+    (input boleh string JSON atau objek; divalidasi ≤ 20 pasangan string) dan
+    ditampilkan sebagai objek di respons. `POST /api/adapters/:slug/test` selalu
+    menjawab 200 `{status, ms, snippet, adapter:{provider_slug,last_test_at,last_test_status}}`
+    (plus `error?` bila fetch gagal); `snippet` dipotong ≤ 200 byte.
+21. Fase 6 menambah migrasi `004_adapters_test.sql` (`adapters.last_test_at`,
+    `adapters.last_test_status` lewat `ALTER TABLE ... ADD COLUMN`); `GET /api/model_map`
+    ditambahkan sebagai pelengkap `POST /api/model_map` (POST tidak punya cara membaca
+    ulang). Alias wajib `{provider}/{nama}` dengan segmen provider = `provider_slug`.

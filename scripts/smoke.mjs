@@ -89,6 +89,11 @@ function purgeFixtures(label) {
         ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f05-%'],
         ['DELETE FROM providers WHERE slug LIKE ?', 'f05-%'],
         ['DELETE FROM domains WHERE domain LIKE ?', 'f05-%'],
+        ['DELETE FROM events WHERE ref LIKE ?', 'f06-%'],
+        ['DELETE FROM model_map WHERE alias LIKE ?', 'f06-%'],
+        ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f06-%'],
+        ['DELETE FROM aliases WHERE provider_slug LIKE ?', 'f06-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f06-%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
@@ -214,6 +219,40 @@ const F4_FORWARD_TO = 'forward@example.com';
 const F4_EXPLORER_EMAIL = `${BASE}/cdn-cgi/local/explorer/api/local/email/routing/send?worker=aliasfarm`;
 /** Trigger scheduled handler lewat rute `--test-scheduled` milik wrangler dev. */
 const F5_EXPLORER_SCHEDULED = `${BASE}/__scheduled`;
+const F6_MOCK_PORT = 8788;
+const F6_MOCK_BASE = `http://${HOST}:${F6_MOCK_PORT}`;
+const F6_MOCK_UA = 'mock/1';
+
+function startMock() {
+  const child = spawn(process.execPath, [join(ROOT, 'scripts', 'mock-provider.mjs')], {
+    cwd: ROOT,
+    env: { ...process.env, MOCK_PORT: String(F6_MOCK_PORT), MOCK_HOST: HOST, MOCK_UA: F6_MOCK_UA },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout.on('data', (chunk) => log.push(chunk.toString('utf8')));
+  child.stderr.on('data', (chunk) => log.push(chunk.toString('utf8')));
+  return child;
+}
+
+async function waitForMock(timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${F6_MOCK_BASE}/health`);
+      if (res.status === 200) return true;
+    } catch {
+      // mock belum siap
+    }
+    await sleep(200);
+  }
+  throw new Error(`mock provider tidak siap dalam ${timeoutMs}ms`);
+}
+
+function stopMock(child) {
+  if (!child || child.killed) return;
+  if (IS_WIN) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { shell: true, stdio: 'ignore' });
+  else child.kill('SIGTERM');
+}
 
 async function runCron(cron = '*/15 * * * *') {
   const res = await fetch(`${F5_EXPLORER_SCHEDULED}?cron=${encodeURIComponent(cron)}`);
@@ -297,6 +336,7 @@ const SECRET_KEYS = [
 // ---------- main ----------
 
 let child;
+let mockChild;
 let exitCode = 0;
 
 const state = {
@@ -319,6 +359,10 @@ const state = {
     a: null,
     emailAlias: null,
     emailAccount: null,
+  },
+  f6: {
+    adapterSlug: null,
+    alias: null,
   },
 };
 
@@ -354,6 +398,7 @@ try {
     const body = parseJson(raw);
     expect(body?.code === 'UNAUTHORIZED', `code bukan UNAUTHORIZED: ${raw}`);
     expect(body?.error === true, `envelope tanpa error:true: ${raw}`);
+    expect(typeof body?.message === 'string' && body.message.length > 0, `envelope message bukan string: ${raw}`);
     return raw.trim();
   });
 
@@ -363,6 +408,8 @@ try {
     expect(res.status === 404, `status ${res.status}, body ${raw}`);
     const body = parseJson(raw);
     expect(body?.code === 'NOT_FOUND', `code bukan NOT_FOUND: ${raw}`);
+    expect(typeof body?.error === 'boolean' && body.error === true, `envelope error bukan boolean true: ${raw}`);
+    expect(typeof body?.message === 'string' && body.message.length > 0, `envelope message bukan string: ${raw}`);
     return raw.trim();
   });
 
@@ -376,15 +423,17 @@ try {
     expect(res.status === 413, `status ${res.status}, body ${raw.slice(0, 300)}`);
     const body = parseJson(raw);
     expect(body?.code === 'PAYLOAD_TOO_LARGE', `code bukan PAYLOAD_TOO_LARGE: ${raw.slice(0, 300)}`);
+    expect(typeof body?.error === 'boolean' && body.error === true, `envelope error bukan boolean true: ${raw.slice(0, 300)}`);
+    expect(typeof body?.message === 'string' && body.message.length > 0, `envelope message bukan string: ${raw.slice(0, 300)}`);
     return raw.trim();
   });
 
-  await check('F0 GET /v1/models -> 503 ROUTER_OFF', async () => {
+  await check('F0 GET /v1/models -> 200 daftar kosong saat router_enabled=0 (Fase 6)', async () => {
     const res = await fetch(`${BASE}/v1/models`);
     const raw = await res.text();
-    expect(res.status === 503, `status ${res.status}, body ${raw}`);
+    expect(res.status === 200, `status ${res.status}, body ${raw.slice(0, 300)}`);
     const body = parseJson(raw);
-    expect(body?.code === 'ROUTER_OFF', `code bukan ROUTER_OFF: ${raw}`);
+    expect(body?.object === 'list' && Array.isArray(body?.data), `bentuk list salah: ${raw.slice(0, 300)}`);
     return raw.trim();
   });
 
@@ -433,14 +482,14 @@ try {
     return `id=${account.id} password_unik=true totp_unik=true`;
   });
 
-  await check('F2 POST /api/accounts #1 dengan rahasia di body -> 400 VALIDATION', async () => {
+  await check('F2 POST /api/accounts #1 dengan rahasia di body -> 422 VALIDATION', async () => {
     const res = await postJson('/api/accounts', {
       alias: `${F2_PREFIX}leak@${F2_DOMAIN}`,
       provider_slug: 'kiro',
       email: `${F2_PREFIX}leak@${F2_DOMAIN}`,
       password: 'kirim-sendiri',
     });
-    expect(res.status === 400, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.status === 422, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
     expect(res.body?.code === 'VALIDATION', `code bukan VALIDATION: ${res.raw.slice(0, 200)}`);
     expect(res.body?.detail?.field === 'secrets', `detail.field bukan secrets: ${res.raw.slice(0, 200)}`);
     return res.raw.trim();
@@ -526,9 +575,9 @@ try {
     return res.raw.trim();
   });
 
-  await check('F2 POST /api/accounts tanpa alias -> 400 VALIDATION', async () => {
+  await check('F2 POST /api/accounts tanpa alias -> 422 VALIDATION', async () => {
     const res = await postJson('/api/accounts', { provider_slug: 'kiro' });
-    expect(res.status === 400, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.status === 422, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
     expect(res.body?.code === 'VALIDATION', `code bukan VALIDATION: ${res.raw.slice(0, 200)}`);
     expect(res.body?.detail?.field === 'alias', `detail.field bukan alias: ${res.raw.slice(0, 200)}`);
     return res.raw.trim();
@@ -562,9 +611,9 @@ try {
     return `id=${persona.id} label=${persona.label}`;
   });
 
-  await check('F3 POST /api/personas tanpa full_name -> 400 VALIDATION field=full_name', async () => {
+  await check('F3 POST /api/personas tanpa full_name -> 422 VALIDATION field=full_name', async () => {
     const res = await postJson('/api/personas', { label: 'f03-persona-x' });
-    expect(res.status === 400, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.status === 422, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
     expect(res.body?.code === 'VALIDATION', `code bukan VALIDATION: ${res.raw.slice(0, 200)}`);
     expect(res.body?.detail?.field === 'full_name', `detail.field bukan full_name: ${res.raw.slice(0, 200)}`);
     return res.raw.trim();
@@ -597,9 +646,9 @@ try {
     return res.raw.trim();
   });
 
-  await check('F3 PATCH /api/personas/:id dob tidak valid -> 400 VALIDATION field=dob', async () => {
+  await check('F3 PATCH /api/personas/:id dob tidak valid -> 422 VALIDATION field=dob', async () => {
     const res = await patchJson(`/api/personas/${state.personaA.id}`, { dob: '31-12-1990' });
-    expect(res.status === 400, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.status === 422, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
     expect(res.body?.detail?.field === 'dob', `detail.field bukan dob: ${res.raw.slice(0, 200)}`);
     return res.raw.trim();
   });
@@ -653,16 +702,16 @@ try {
     return `score=${p.score} status=${p.status} credits=${p.credits}`;
   });
 
-  await check('F3 PATCH /api/providers score=101 -> 400 VALIDATION field=score', async () => {
+  await check('F3 PATCH /api/providers score=101 -> 422 VALIDATION field=score', async () => {
     const res = await patchJson('/api/providers/f03-fixture', { score: 101 });
-    expect(res.status === 400, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.status === 422, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
     expect(res.body?.detail?.field === 'score', `detail.field bukan score: ${res.raw.slice(0, 200)}`);
     return res.raw.trim();
   });
 
-  await check('F3 PATCH /api/providers trial_kind ngawur -> 400 VALIDATION field=trial_kind', async () => {
+  await check('F3 PATCH /api/providers trial_kind ngawur -> 422 VALIDATION field=trial_kind', async () => {
     const res = await patchJson('/api/providers/f03-fixture', { trial_kind: 'bogus' });
-    expect(res.status === 400, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.status === 422, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
     expect(res.body?.detail?.field === 'trial_kind', `detail.field bukan trial_kind: ${res.raw.slice(0, 200)}`);
     return res.raw.trim();
   });
@@ -708,25 +757,25 @@ try {
     return res.raw.trim();
   });
 
-  await check('F3 POST /api/accounts persona tidak ada -> 400 VALIDATION field=persona_id', async () => {
+  await check('F3 POST /api/accounts persona tidak ada -> 422 VALIDATION field=persona_id', async () => {
     const res = await postJson('/api/accounts', {
       alias: 'f03-a3@example.test',
       provider_slug: 'f03-fixture',
       email: 'f03-a3@example.test',
       persona_id: 999999,
     });
-    expect(res.status === 400, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.status === 422, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
     expect(res.body?.detail?.field === 'persona_id', `detail.field bukan persona_id: ${res.raw.slice(0, 200)}`);
     return res.raw.trim();
   });
 
-  await check('F3 POST /api/accounts provider tidak ada -> 400 VALIDATION field=provider_slug', async () => {
+  await check('F3 POST /api/accounts provider tidak ada -> 422 VALIDATION field=provider_slug', async () => {
     const res = await postJson('/api/accounts', {
       alias: 'f03-a3@example.test',
       provider_slug: 'f03-nope',
       email: 'f03-a3@example.test',
     });
-    expect(res.status === 400, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
+    expect(res.status === 422, `status ${res.status}, body ${res.raw.slice(0, 200)}`);
     expect(res.body?.detail?.field === 'provider_slug', `detail.field bukan provider_slug: ${res.raw.slice(0, 200)}`);
     return res.raw.trim();
   });
@@ -1291,9 +1340,9 @@ try {
     expect(ok.status === 200, `status ${ok.status}, body ${ok.raw.slice(0, 200)}`);
     expect(ok.body?.account?.warmup_day === 2 && ok.body?.account?.daily_quota === 100 && ok.body?.account?.max_concurrency === 3, `field tidak tersimpan: ${ok.raw.slice(0, 240)}`);
     const bad = await patchJson(`/api/accounts/${state.f5.a.id}`, { warmup_day: 0 });
-    expect(bad.status === 400 && bad.body?.code === 'VALIDATION' && bad.body?.detail?.field === 'warmup_day', `validasi salah: ${bad.status} ${bad.raw.slice(0, 200)}`);
+    expect(bad.status === 422 && bad.body?.code === 'VALIDATION' && bad.body?.detail?.field === 'warmup_day', `validasi salah: ${bad.status} ${bad.raw.slice(0, 200)}`);
     const empty = await patchJson(`/api/accounts/${state.f5.a.id}`, {});
-    expect(empty.status === 400 && empty.body?.detail?.field === 'body', `body kosong salah: ${empty.status} ${empty.raw.slice(0, 200)}`);
+    expect(empty.status === 422 && empty.body?.detail?.field === 'body', `body kosong salah: ${empty.status} ${empty.raw.slice(0, 200)}`);
     return ok.raw.trim();
   });
 
@@ -1451,17 +1500,194 @@ try {
     return `state=${row.state} purged_at=${row.purged_at}`;
   });
 
-  await check('F5 transition akun tak ada -> 404, to tidak dikenal -> 400 VALIDATION', async () => {
+  await check('F5 transition akun tak ada -> 404, to tidak dikenal -> 422 VALIDATION', async () => {
     const missing = await transition(999999, 'verified');
     expect(missing.status === 404 && missing.body?.code === 'NOT_FOUND', `missing salah: ${missing.status} ${missing.raw.slice(0, 200)}`);
     const bad = await postJson(`/api/accounts/${state.f5.emailAccount.id}/transition`, { to: 'bogus' });
-    expect(bad.status === 400 && bad.body?.code === 'VALIDATION' && bad.body?.detail?.field === 'to', `bad to salah: ${bad.status} ${bad.raw.slice(0, 200)}`);
+    expect(bad.status === 422 && bad.body?.code === 'VALIDATION' && bad.body?.detail?.field === 'to', `bad to salah: ${bad.status} ${bad.raw.slice(0, 200)}`);
     return `missing=${missing.status} bad_to=${bad.status}`;
+  });
+
+  // ================= Fase 6 — M12 adapter & model map =================
+
+  mockChild = startMock();
+  await waitForMock();
+  log.push('[smoke] mock provider siap\n');
+
+  await check('F6 mock provider: health 200, UA salah 401, UA benar 200, fail=429 -> 429', async () => {
+    const health = await fetch(`${F6_MOCK_BASE}/health`);
+    expect(health.status === 200, `health ${health.status}`);
+    const bad = await fetch(`${F6_MOCK_BASE}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-mock-ua': 'salah' },
+      body: '{}',
+    });
+    expect(bad.status === 401, `UA salah -> ${bad.status}`);
+    const ok = await fetch(`${F6_MOCK_BASE}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-mock-ua': F6_MOCK_UA },
+      body: '{}',
+    });
+    expect(ok.status === 200, `UA benar -> ${ok.status}`);
+    const limited = await fetch(`${F6_MOCK_BASE}/v1/chat/completions?fail=429`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-mock-ua': F6_MOCK_UA },
+      body: '{}',
+    });
+    expect(limited.status === 429, `fail=429 -> ${limited.status}`);
+    return `health=${health.status} bad=${bad.status} ok=${ok.status} limited=${limited.status}`;
+  });
+
+  await check('F6 POST /api/adapters validasi: auth_style 422, extra_headers bukan json 422, timeout 500 422, http non-loopback 422', async () => {
+    const prov = await postJson('/api/providers', { slug: 'f06-mock', name: 'F06 Mock' });
+    expect(prov.status === 201, `provider f06-mock gagal: ${prov.status} ${prov.raw.slice(0, 200)}`);
+    const base = {
+      provider_slug: 'f06-mock',
+      base_url: F6_MOCK_BASE,
+      auth_style: 'none',
+      timeout_ms: 5000,
+    };
+    const badStyle = await postJson('/api/adapters', { ...base, auth_style: 'basic' });
+    expect(badStyle.status === 422 && badStyle.body?.code === 'VALIDATION' && badStyle.body?.detail?.field === 'auth_style', `auth_style salah: ${badStyle.status} ${badStyle.raw.slice(0, 200)}`);
+    const badHeaders = await postJson('/api/adapters', { ...base, extra_headers: 'bukan json' });
+    expect(badHeaders.status === 422 && badHeaders.body?.detail?.field === 'extra_headers', `extra_headers salah: ${badHeaders.status} ${badHeaders.raw.slice(0, 200)}`);
+    const badTimeout = await postJson('/api/adapters', { ...base, timeout_ms: 500 });
+    expect(badTimeout.status === 422 && badTimeout.body?.detail?.field === 'timeout_ms', `timeout salah: ${badTimeout.status} ${badTimeout.raw.slice(0, 200)}`);
+    const badUrl = await postJson('/api/adapters', { ...base, base_url: 'http://example.com' });
+    expect(badUrl.status === 422 && badUrl.body?.detail?.field === 'base_url', `base_url http non-loopback salah: ${badUrl.status} ${badUrl.raw.slice(0, 200)}`);
+    const badName = await postJson('/api/adapters', { ...base, auth_style: 'header', auth_name: '' });
+    expect(badName.status === 422, `auth_name wajib header: ${badName.status} ${badName.raw.slice(0, 200)}`);
+    return `style=${badStyle.status} headers=${badHeaders.status} timeout=${badTimeout.status} url=${badUrl.status}`;
+  });
+
+  await check('F6 adapter: enabled=1 tanpa test -> 409 NEED_TEST; test tanpa UA -> 401; extra_headers benar -> test 200; enabled=1 -> 200', async () => {
+    const created = await postJson('/api/adapters', {
+      provider_slug: 'f06-mock',
+      base_url: F6_MOCK_BASE,
+      auth_style: 'header',
+      auth_name: 'x-mock-ua',
+      extra_headers: JSON.stringify({ 'x-mock-ua': 'salah' }),
+      timeout_ms: 5000,
+      notes: 'smoke F6',
+    });
+    expect(created.status === 201, `buat adapter gagal: ${created.status} ${created.raw.slice(0, 200)}`);
+    state.f6.adapterSlug = 'f06-mock';
+    expect(created.body?.adapter?.enabled === false, `adapter awal enabled: ${created.raw.slice(0, 200)}`);
+
+    const noTest = await patchJson('/api/adapters/f06-mock', { enabled: true });
+    expect(noTest.status === 409 && noTest.body?.code === 'NEED_TEST', `enabled tanpa test: ${noTest.status} ${noTest.raw.slice(0, 200)}`);
+
+    const t1 = await postJson('/api/adapters/f06-mock/test', {});
+    expect(t1.status === 200, `test1 http ${t1.status}: ${t1.raw.slice(0, 200)}`);
+    expect(t1.body?.status === 401, `test1 status upstream ${t1.body?.status}, body ${t1.raw.slice(0, 200)}`);
+    expect(typeof t1.body?.ms === 'number' && typeof t1.body?.snippet === 'string', `bentuk hasil test salah: ${t1.raw.slice(0, 240)}`);
+    expect(Buffer.byteLength(t1.body.snippet, 'utf8') <= 200, `snippet > 200 byte: ${Buffer.byteLength(t1.body.snippet, 'utf8')}`);
+    const row1 = allSql("SELECT last_test_at, last_test_status FROM adapters WHERE provider_slug = 'f06-mock'")[0];
+    expect(row1?.last_test_status === 401 && typeof row1?.last_test_at === 'string', `last_test tidak tercatat: ${JSON.stringify(row1)}`);
+
+    const stillNo = await patchJson('/api/adapters/f06-mock', { enabled: true });
+    expect(stillNo.status === 409 && stillNo.body?.code === 'NEED_TEST', `enabled setelah 401: ${stillNo.status} ${stillNo.raw.slice(0, 200)}`);
+
+    const fixHeaders = await patchJson('/api/adapters/f06-mock', { extra_headers: JSON.stringify({ 'x-mock-ua': F6_MOCK_UA }) });
+    expect(fixHeaders.status === 200, `PATCH extra_headers gagal: ${fixHeaders.status} ${fixHeaders.raw.slice(0, 200)}`);
+    const t2 = await postJson('/api/adapters/f06-mock/test', {});
+    expect(t2.status === 200 && t2.body?.status === 200, `test2 harus 200/200: ${t2.raw.slice(0, 240)}`);
+    expect(typeof t2.body?.ms === 'number' && Buffer.byteLength(String(t2.body?.snippet ?? ''), 'utf8') <= 200, `bentuk test2 salah: ${t2.raw.slice(0, 240)}`);
+
+    const enabled = await patchJson('/api/adapters/f06-mock', { enabled: true });
+    expect(enabled.status === 200 && enabled.body?.adapter?.enabled === true, `enabled=1 gagal: ${enabled.status} ${enabled.raw.slice(0, 200)}`);
+    const row2 = allSql("SELECT last_test_at, last_test_status, enabled FROM adapters WHERE provider_slug = 'f06-mock'")[0];
+    expect(row2?.last_test_status === 200 && row2?.enabled === 1, `baris akhir salah: ${JSON.stringify(row2)}`);
+    return `test1=${t1.body.status} test2=${t2.body.status} enabled=1 ms2=${t2.body.ms} snippet2=${String(t2.body.snippet).slice(0, 40)}`;
+  });
+
+  await check('F6 POST /api/model_map: 201, duplikat 409, tier invalid 422, alias salah 422', async () => {
+    const res = await postJson('/api/model_map', {
+      alias: 'f06-mock/m1',
+      provider_slug: 'f06-mock',
+      upstream_model: 'mock-1',
+      tier: 'cheap',
+      cache_ttl: 60,
+    });
+    expect(res.status === 201, `model_map 201 gagal: ${res.status} ${res.raw.slice(0, 200)}`);
+    expect(res.body?.model?.alias === 'f06-mock/m1' && res.body?.model?.enabled === true, `bentuk model_map salah: ${res.raw.slice(0, 240)}`);
+    const dup = await postJson('/api/model_map', {
+      alias: 'f06-mock/m1',
+      provider_slug: 'f06-mock',
+      upstream_model: 'mock-1',
+      tier: 'cheap',
+      cache_ttl: 60,
+    });
+    expect(dup.status === 409 && dup.body?.code === 'CONFLICT', `duplikat harus 409: ${dup.status} ${dup.raw.slice(0, 200)}`);
+    const badTier = await postJson('/api/model_map', {
+      alias: 'f06-mock/m2',
+      provider_slug: 'f06-mock',
+      upstream_model: 'mock-1',
+      tier: 'murah',
+    });
+    expect(badTier.status === 422 && badTier.body?.detail?.field === 'tier', `tier invalid harus 422: ${badTier.status} ${badTier.raw.slice(0, 200)}`);
+    const badAlias = await postJson('/api/model_map', {
+      alias: 'salahformat',
+      provider_slug: 'f06-mock',
+      upstream_model: 'mock-1',
+      tier: 'cheap',
+    });
+    expect(badAlias.status === 422 && badAlias.body?.detail?.field === 'alias', `alias invalid harus 422: ${badAlias.status} ${badAlias.raw.slice(0, 200)}`);
+    const second = await postJson('/api/model_map', {
+      alias: 'f06-mock/m-off',
+      provider_slug: 'f06-mock',
+      upstream_model: 'mock-1',
+      tier: 'standard',
+      cache_ttl: 0,
+    });
+    expect(second.status === 201, `model_map kedua gagal: ${second.status} ${second.raw.slice(0, 200)}`);
+    runSql("UPDATE model_map SET enabled = 0 WHERE alias = 'f06-mock/m-off'");
+    state.f6.alias = 'f06-mock/m1';
+    return `alias=${res.body.model.alias} dup=${dup.status} tier=${badTier.status} alias_bad=${badAlias.status}`;
+  });
+
+  await check('F6 GET /v1/models saat router_enabled=0 -> 200 hanya alias enabled (OpenAI list)', async () => {
+    const before = allSql("SELECT key, value FROM settings WHERE key IN ('router_enabled','purge_enabled','maintenance') ORDER BY key");
+    const flag = Object.fromEntries(before.map((r) => [r.key, r.value]));
+    expect(flag.router_enabled === '0', `prasyarat router_enabled=0, dapat ${JSON.stringify(flag)}`);
+    const res = await fetch(`${BASE}/v1/models`);
+    const raw = await res.text();
+    expect(res.status === 200, `status ${res.status}, body ${raw.slice(0, 300)}`);
+    const body = parseJson(raw);
+    expect(body?.object === 'list' && Array.isArray(body?.data), `bentuk list salah: ${raw.slice(0, 300)}`);
+    const ids = body.data.map((m) => m.id);
+    expect(ids.includes('f06-mock/m1'), `alias enabled tidak muncul: ${raw.slice(0, 300)}`);
+    expect(!ids.includes('f06-mock/m-off'), `alias disabled ikut muncul: ${raw.slice(0, 300)}`);
+    expect(body.data.every((m) => m.object === 'model' && typeof m.id === 'string'), `item model tidak valid: ${raw.slice(0, 300)}`);
+    const after = allSql("SELECT key, value FROM settings WHERE key IN ('router_enabled','purge_enabled','maintenance') ORDER BY key");
+    expect(JSON.stringify(after) === JSON.stringify(before), `settings berubah: ${JSON.stringify(after)}`);
+    return `status=${res.status} ids=${ids.join(',')} router_enabled=${flag.router_enabled}`;
+  });
+
+  await check('F6 GET /api/adapters memuat last_test_at & last_test_status; envelope error konsisten (error boolean, message string)', async () => {
+    const list = await getJson('/api/adapters');
+    expect(list.status === 200, `GET adapters ${list.status}: ${list.raw.slice(0, 200)}`);
+    const found = list.body?.adapters?.find((a) => a.provider_slug === 'f06-mock');
+    expect(found, `adapter f06-mock tidak ada di daftar: ${list.raw.slice(0, 240)}`);
+    expect(found.enabled === true && found.last_test_status === 200 && typeof found.last_test_at === 'string', `adapter publik salah: ${JSON.stringify(found)}`);
+    const samples = [
+      ['NOT_FOUND', (await getJson('/api/tidak-ada')).body],
+      ['UNAUTHORIZED', (await getJson('/api/adapters', { noKey: true })).body],
+      ['VALIDATION', (await postJson('/api/adapters', { provider_slug: 'f06-mock', base_url: F6_MOCK_BASE, auth_style: 'bogus', timeout_ms: 5000 })).body],
+      ['CONFLICT', (await postJson('/api/model_map', { alias: 'f06-mock/m1', provider_slug: 'f06-mock', upstream_model: 'mock-1', tier: 'cheap' })).body],
+    ];
+    for (const [code, body] of samples) {
+      expect(body && typeof body.error === 'boolean' && body.error === true, `envelope ${code} error bukan boolean: ${JSON.stringify(body)}`);
+      expect(typeof body.message === 'string' && body.message.length > 0, `envelope ${code} message bukan string: ${JSON.stringify(body)}`);
+      expect(body.code === code, `kode envelope ${code} salah: ${JSON.stringify(body)}`);
+    }
+    return `last_test_status=${found.last_test_status} envelope=${samples.map(([c]) => c).join(',')}`;
   });
 
 } catch (error) {
   results.push({ name: 'harness', ok: false, detail: error?.message ?? String(error) });
 } finally {
+  stopMock(mockChild);
   stopDev(child);
   await sleep(1500);
 
@@ -1517,7 +1743,7 @@ try {
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 
-console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5) =====');
+console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6) =====');
 for (const [index, result] of results.entries()) {
   console.log(`${result.ok ? 'PASS' : 'FAIL'} [${index + 1}] ${result.name}`);
   console.log(`     -> ${String(result.detail).split('\n')[0]}`);

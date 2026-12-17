@@ -33,7 +33,7 @@ export function toPublicParser(row: ParserRow): PublicParser {
 }
 
 function invalidRegex(): never {
-  throw new AppError('VALIDATION', { field: 'regex' }, 422);
+  throw new AppError('VALIDATION', { field: 'regex' });
 }
 
 /** Validasi regex: string, 1..200 karakter, dapat dikompilasi, tepat 1 capture group. */
