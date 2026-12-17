@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const D1_DIR = join(ROOT, '.wrangler', 'state', 'v3', 'd1', 'miniflare-D1DatabaseObject');
-const EXPECTED_TABLES = 26;
+const EXPECTED_TABLES = 27;
 
 const failures = [];
 const line = (text = '') => console.log(text);
@@ -95,7 +95,7 @@ for (const table of appTables) {
 
 // Pra-Fase 6: index accounts wajib selamat dari rebuild 003.
 const accountIndexes = db.prepare('PRAGMA index_list(accounts)').all().map((row) => row.name);
-for (const required of ['ux_accounts_persona', 'idx_accounts_pick', 'idx_accounts_due', 'idx_accounts_token']) {
+for (const required of ['ux_accounts_persona', 'idx_accounts_pick', 'idx_accounts_due', 'idx_accounts_token', 'idx_accounts_probe', 'idx_accounts_provider', 'idx_accounts_cooldown']) {
   line(`cek index accounts.${required} -> ${accountIndexes.includes(required) ? 'ADA' : fail(`index ${required}`, `hilang; ada: ${accountIndexes.join(',')}`)}`);
 }
 

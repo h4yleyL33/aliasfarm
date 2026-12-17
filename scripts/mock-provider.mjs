@@ -1,16 +1,21 @@
 #!/usr/bin/env node
 /**
- * Mock provider untuk smoke test Fase 6 (adapter & model map) dan Fase 7 (probe).
- * Plain Node (tanpa dependency), port 8788.
+ * Mock provider untuk smoke test Fase 6 (adapter & model map), Fase 7 (probe),
+ * dan Fase 8 (router). Plain Node (tanpa dependency), port 8788.
  *
  * Kontrak:
- *   GET  /health                  -> 200 {"ok":true}; ?code=NNN membalas kode NNN;
+ *   GET  /health                  -> 200 {"ok":true}; ?code=NNN membalas NNN;
  *                                    ?delay=MS menunda balasan (uji konkurensi)
- *   POST /v1/chat/completions     -> 200 JSON tetap; 401 bila header x-mock-ua
- *                                    tidak cocok dengan MOCK_UA; 429 bila ?fail=429
- *   POST /refresh                 -> 401 (refresh selalu gagal di mock); dihitung
- *   GET  /__stats                 -> counter panggilan (health, refresh, chat,
- *                                    max_health_inflight); ?reset=1 menolkan
+ *   POST /v1/chat/completions     -> 200 JSON; `Authorization: Bearer code:NNN`
+ *                                    membalas NNN; ?fail=429 -> 429; 401 bila
+ *                                    header x-mock-ua tidak cocok MOCK_UA;
+ *                                    body.stream=true -> SSE 5 chunk @200ms lalu
+ *                                    data: [DONE]; field `model` di respons =
+ *                                    model yang diterima di body (bukti rewrite)
+ *   POST /refresh                 -> 401, atau ?code=NNN (default 401);
+ *                                    ?token=NAME -> {"access_token": NAME};
+ *                                    dihitung (refresh_calls)
+ *   GET  /__stats                 -> counter panggilan; ?reset=1 menolkan
  *   header x-mock-ua diharapkan = process.env.MOCK_UA ?? 'mock/1'
  */
 import { createServer } from 'node:http';
@@ -23,6 +28,10 @@ const stats = {
   health_calls: 0,
   refresh_calls: 0,
   chat_calls: 0,
+  chat_inflight: 0,
+  max_chat_inflight: 0,
+  last_chat_model: null,
+  last_chat_authorization: null,
   health_inflight: 0,
   max_health_inflight: 0,
 };
@@ -58,6 +67,10 @@ const server = createServer((req, res) => {
       stats.health_calls = 0;
       stats.refresh_calls = 0;
       stats.chat_calls = 0;
+      stats.chat_inflight = 0;
+      stats.max_chat_inflight = 0;
+      stats.last_chat_model = null;
+      stats.last_chat_authorization = null;
       stats.health_inflight = 0;
       stats.max_health_inflight = 0;
     }
@@ -70,30 +83,126 @@ const server = createServer((req, res) => {
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       stats.chat_calls += 1;
+      let payload = {};
+      try {
+        payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      } catch {
+        payload = {};
+      }
+      const modelReceived = typeof payload.model === 'string' ? payload.model : null;
+      stats.last_chat_model = modelReceived;
+      stats.last_chat_authorization = req.headers.authorization ?? null;
+
+      // 1) ?fail=429 selalu menang (kompatibilitas F6)
       if (url.searchParams.get('fail') === '429') {
         send(429, { error: { message: 'mock rate limited' } });
         return;
       }
+      // 2) Bearer code:NNN[;delay=MS] -> balas NNN (delay opsional untuk uji timeout)
+      const auth = req.headers.authorization ?? '';
+      const match = /^Bearer code:(\d{3})(?:;delay=(\d+))?$/i.exec(auth);
+      const authDelay = match && match[2] ? Number(match[2]) : 0;
+      if (match) {
+        const code = Number(match[1]);
+        if (code >= 400) {
+          send(code, { error: { message: `mock auth code ${code}`, code } });
+          return;
+        }
+      }
+      // 3) UA check (F6)
       if (req.headers['x-mock-ua'] !== EXPECTED_UA) {
         send(401, { error: { message: 'mock ua mismatch' } });
         return;
       }
-      send(200, {
-        id: 'chatcmpl-mock',
-        object: 'chat.completion',
-        model: 'mock-1',
-        choices: [{ index: 0, message: { role: 'assistant', content: 'pong' }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-      });
+
+      const stream = payload.stream === true;
+      if (stream) {
+        stats.chat_inflight += 1;
+        stats.max_chat_inflight = Math.max(stats.max_chat_inflight, stats.chat_inflight);
+        res.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+        });
+        let i = 0;
+        let counted = true;
+        const done = () => {
+          if (counted) {
+            counted = false;
+            stats.chat_inflight = Math.max(0, stats.chat_inflight - 1);
+          }
+        };
+        res.on('close', done);
+        const tick = () => {
+          if (res.destroyed || res.writableEnded) {
+            done();
+            return;
+          }
+          if (i < 5) {
+            const chunk = {
+              id: 'chatcmpl-mock',
+              object: 'chat.completion.chunk',
+              model: modelReceived,
+              choices: [{ index: 0, delta: { content: `chunk-${i + 1}` }, finish_reason: null }],
+            };
+            res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+            i += 1;
+            setTimeout(tick, 200);
+          } else {
+            res.write('data: [DONE]\n\n');
+            res.end();
+            done();
+          }
+        };
+        tick();
+        return;
+      }
+
+      const delay = Number(url.searchParams.get('delay') ?? 0) || authDelay;
+      const finish = () => {
+        send(200, {
+          id: 'chatcmpl-mock',
+          object: 'chat.completion',
+          model: modelReceived,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'pong' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        });
+      };
+      if (delay > 0) {
+        stats.chat_inflight += 1;
+        stats.max_chat_inflight = Math.max(stats.max_chat_inflight, stats.chat_inflight);
+        let counted = true;
+        const done = () => {
+          if (counted) {
+            counted = false;
+            stats.chat_inflight = Math.max(0, stats.chat_inflight - 1);
+          }
+        };
+        req.on('close', done);
+        setTimeout(() => {
+          done();
+          finish();
+        }, delay);
+      } else {
+        finish();
+      }
     });
     return;
   }
 
   if (req.method === 'POST' && url.pathname === '/refresh') {
-    req.resume();
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       stats.refresh_calls += 1;
-      send(401, { error: { message: 'mock refresh rejected' } });
+      const rawCode = url.searchParams.get('code');
+      const code = rawCode && /^\d{3}$/.test(rawCode) ? Number(rawCode) : 401;
+      if (code < 200 || code >= 300) {
+        send(code, { error: { message: `mock refresh ${code}` } });
+        return;
+      }
+      const token = url.searchParams.get('token') ?? 'mock-refreshed-token';
+      send(code, { access_token: token, token_type: 'bearer' });
     });
     return;
   }

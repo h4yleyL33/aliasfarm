@@ -1,0 +1,745 @@
+/**
+ * M13 (Fase 8) — router inti: POST /v1/chat/completions.
+ *
+ * Alur: validasi body -> alias model_map (404 MODEL_NOT_FOUND) -> query
+ * kandidat PRD §20 (maks 5, pakai maks 3 akun berbeda) -> sticky x-session-id
+ * (hash, 10 menit, hanya bila akun masih eligible) -> loop percobaan:
+ *   401 -> refresh sekali per akun, retry akun sama; masih/gagal -> failover
+ *   429 -> cooldown_until +15 menit, failover
+ *   timeout / network / 5xx -> fail_count++, failover
+ *   4xx lain -> kembalikan langsung ke client, tanpa failover
+ *   2xx -> used_today++, used_total++, last_used=now, header x-router-*
+ * Setiap percobaan menulis satu baris `requests` (attempt 1..3).
+ * `inflight` naik/turun di try/finally, termasuk timeout & stream.
+ */
+import type { Context } from 'hono';
+import { AppError } from '../lib/errors.js';
+import { readJsonObject, type Json } from '../lib/validate.js';
+import { getModelMap, type ModelMapRow } from './model-map.js';
+import type { AppEnv } from '../http/admin.js';
+
+const MAX_ATTEMPTS = 3;
+const STICKY_MINUTES = 10;
+const RETRY_AFTER_MIN = 30;
+
+type Bindings = AppEnv['Bindings'];
+
+interface CandidateRow {
+  id: number;
+  alias: string;
+  provider_slug: string;
+  access_token: string | null;
+  refresh_token: string | null;
+  state: string;
+  health: string;
+  used_today: number;
+  daily_quota: number | null;
+  max_concurrency: number;
+  inflight: number;
+  cooldown_until: string | null;
+  last_used: string | null;
+  score: number;
+}
+
+interface AdapterRow {
+  provider_slug: string;
+  base_url: string | null;
+  auth_style: string;
+  auth_name: string | null;
+  extra_headers: string | null;
+  timeout_ms: number;
+  enabled: number;
+}
+
+interface ProviderRow {
+  slug: string;
+  refresh_url: string | null;
+}
+
+interface RouterHeaders {
+  provider: string;
+  attempts: number;
+  account: string;
+}
+
+type AttemptOutcome =
+  | { kind: 'result'; status: number; body: BodyInit | null; contentType: string; headers: RouterHeaders }
+  | { kind: 'failover' };
+
+function parseExtraHeaders(raw: string | null): Record<string, string> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'string') out[key] = value;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+async function loadAdapter(env: Bindings, slug: string): Promise<AdapterRow | null> {
+  const row = await env.DB.prepare(
+    `SELECT provider_slug, base_url, auth_style, auth_name, extra_headers, timeout_ms, enabled
+       FROM adapters WHERE provider_slug = ?`,
+  )
+    .bind(slug)
+    .first<AdapterRow>();
+  return row ?? null;
+}
+
+async function loadProvider(env: Bindings, slug: string): Promise<ProviderRow | null> {
+  const row = await env.DB.prepare('SELECT slug, refresh_url FROM providers WHERE slug = ?')
+    .bind(slug)
+    .first<ProviderRow>();
+  return row ?? null;
+}
+
+function buildRequest(
+  adapter: AdapterRow,
+  token: string | null,
+): { headers: Record<string, string>; url: string } {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  Object.assign(headers, parseExtraHeaders(adapter.extra_headers));
+  const query = new URLSearchParams();
+  if (token) {
+    if (adapter.auth_style === 'bearer') headers.authorization = `Bearer ${token}`;
+    else if (adapter.auth_style === 'header' && adapter.auth_name) headers[adapter.auth_name] = token;
+    else if (adapter.auth_style === 'query' && adapter.auth_name) query.set(adapter.auth_name, token);
+  }
+  const url = new URL(`${(adapter.base_url ?? '').replace(/\/+$/, '')}/v1/chat/completions`);
+  for (const [k, v] of query) url.searchParams.set(k, v);
+  return { headers, url: url.toString() };
+}
+
+async function fetchUpstream(url: string, headers: Record<string, string>, body: string, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { method: 'POST', headers, body, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function refreshToken(
+  provider: ProviderRow,
+  baseUrl: string,
+  refreshTok: string | null,
+  timeoutMs: number,
+): Promise<{ ok: boolean; accessToken: string | null }> {
+  if (!provider.refresh_url) return { ok: false, accessToken: null };
+  const url = /^https?:\/\//i.test(provider.refresh_url)
+    ? provider.refresh_url
+    : `${baseUrl.replace(/\/+$/, '')}/${provider.refresh_url.replace(/^\/+/, '')}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ refresh_token: refreshTok }),
+      signal: controller.signal,
+    });
+    if (res.status < 200 || res.status >= 300) return { ok: false, accessToken: null };
+    let token: string | null = null;
+    try {
+      const data = (await res.json()) as Record<string, unknown>;
+      if (typeof data.access_token === 'string') token = data.access_token;
+    } catch {
+      // respons tanpa JSON tetap dianggap sukses
+    }
+    return { ok: true, accessToken: token };
+  } catch {
+    return { ok: false, accessToken: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function last4(id: number): string {
+  return String(id).slice(-4);
+}
+
+function errorClass(error: unknown): string {
+  return error instanceof Error && error.name === 'AbortError' ? 'timeout' : 'network';
+}
+
+interface RequestLogRow {
+  alias: string;
+  provider_slug: string;
+  account_id: number;
+  attempt: number;
+  status: number | null;
+  latency_ms: number;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  err: string | null;
+}
+
+async function logRequest(env: Bindings, row: RequestLogRow): Promise<void> {
+  await env.DB.prepare(
+    `INSERT INTO requests
+       (client, model_alias, provider_slug, account_id, attempt, status, latency_ms,
+        prompt_tokens, completion_tokens, cached, err)
+     VALUES ('router', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+  )
+    .bind(
+      row.alias,
+      row.provider_slug,
+      row.account_id,
+      row.attempt,
+      row.status,
+      row.latency_ms,
+      row.prompt_tokens,
+      row.completion_tokens,
+      row.err,
+    )
+    .run();
+}
+
+async function addFailCount(env: Bindings, accountId: number): Promise<void> {
+  await env.DB.prepare('UPDATE accounts SET fail_count = fail_count + 1 WHERE id = ?')
+    .bind(accountId)
+    .run();
+}
+
+async function releaseInflight(env: Bindings, accountId: number): Promise<void> {
+  await env.DB.prepare(
+    'UPDATE accounts SET inflight = CASE WHEN inflight > 0 THEN inflight - 1 ELSE 0 END WHERE id = ?',
+  )
+    .bind(accountId)
+    .run();
+}
+
+async function saveSuccess(
+  env: Bindings,
+  accountId: number,
+  sessionHash: string | null,
+  providerSlug: string,
+): Promise<void> {
+  await env.DB.prepare(
+    `UPDATE accounts
+        SET used_today = used_today + 1, used_total = used_total + 1,
+            last_used = datetime('now')
+      WHERE id = ?`,
+  )
+    .bind(accountId)
+    .run();
+  if (sessionHash) {
+    await env.DB.prepare(
+      `INSERT INTO sticky (session_hash, account_id, provider_slug, expires_at)
+       VALUES (?, ?, ?, datetime('now', '+${STICKY_MINUTES} minutes'))
+       ON CONFLICT(session_hash) DO UPDATE SET
+         account_id = excluded.account_id,
+         provider_slug = excluded.provider_slug,
+         expires_at = excluded.expires_at`,
+    )
+      .bind(sessionHash, accountId, providerSlug)
+      .run();
+  }
+}
+
+async function retryAfterSeconds(env: Bindings, providerSlug: string): Promise<number> {
+  const row = await env.DB.prepare(
+    `SELECT MIN(CAST(strftime('%s', cooldown_until) AS INTEGER) - CAST(strftime('%s', 'now') AS INTEGER)) AS secs
+       FROM accounts
+      WHERE provider_slug = ? AND cooldown_until IS NOT NULL AND cooldown_until > datetime('now')`,
+  )
+    .bind(providerSlug)
+    .first<{ secs: number | null }>();
+  const secs = row?.secs;
+  if (secs === null || secs === undefined || !Number.isFinite(secs)) return RETRY_AFTER_MIN;
+  return Math.max(RETRY_AFTER_MIN, secs);
+}
+
+function toInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : null;
+}
+
+/**
+ * Satu percobaan pada satu akun. `inflight` sudah diklaim pemanggil dan
+ * dilepas di sini untuk jalur non-stream; jalur stream melepas lewat stream.
+ */
+async function attemptAccount(args: {
+  env: Bindings;
+  candidate: CandidateRow;
+  adapter: AdapterRow;
+  provider: ProviderRow;
+  alias: string;
+  upstreamModel: string;
+  payload: Json;
+  stream: boolean;
+  attempt: number;
+  sessionHash: string | null;
+}): Promise<AttemptOutcome> {
+  const { env, candidate, adapter, provider, alias, upstreamModel, payload, stream, attempt, sessionHash } = args;
+  const headersOut: RouterHeaders = {
+    provider: candidate.provider_slug,
+    attempts: attempt,
+    account: last4(candidate.id),
+  };
+  const started = Date.now();
+  const baseUrl = adapter.base_url ?? '';
+  const bodyText = JSON.stringify({ ...payload, model: upstreamModel });
+
+  let released = false;
+  const release = async (): Promise<void> => {
+    if (released) return;
+    released = true;
+    await releaseInflight(env, candidate.id);
+  };
+
+  try {
+    let token = candidate.access_token ?? candidate.refresh_token;
+    let req = buildRequest(adapter, token);
+    let upstream: Response;
+    try {
+      upstream = await fetchUpstream(req.url, req.headers, bodyText, adapter.timeout_ms);
+    } catch (error) {
+      const err = errorClass(error);
+      await addFailCount(env, candidate.id);
+      await logRequest(env, {
+        alias,
+        provider_slug: candidate.provider_slug,
+        account_id: candidate.id,
+        attempt,
+        status: null,
+        latency_ms: Date.now() - started,
+        prompt_tokens: null,
+        completion_tokens: null,
+        err,
+      });
+      await release();
+      return { kind: 'failover' };
+    }
+
+    if (upstream.status === 401) {
+      // Refresh sekali per akun lalu retry akun yang sama sekali.
+      const refreshed = await refreshToken(
+        provider,
+        baseUrl,
+        candidate.refresh_token ?? candidate.access_token,
+        adapter.timeout_ms,
+      );
+      if (!refreshed.ok) {
+        await upstream.text().catch(() => '');
+        await addFailCount(env, candidate.id);
+        await logRequest(env, {
+          alias,
+          provider_slug: candidate.provider_slug,
+          account_id: candidate.id,
+          attempt,
+          status: 401,
+          latency_ms: Date.now() - started,
+          prompt_tokens: null,
+          completion_tokens: null,
+          err: 'refresh_failed',
+        });
+        await release();
+        return { kind: 'failover' };
+      }
+      if (refreshed.accessToken) {
+        token = refreshed.accessToken;
+        await env.DB.prepare('UPDATE accounts SET access_token = ? WHERE id = ?')
+          .bind(token, candidate.id)
+          .run();
+      }
+      await upstream.text().catch(() => '');
+      req = buildRequest(adapter, token);
+      try {
+        upstream = await fetchUpstream(req.url, req.headers, bodyText, adapter.timeout_ms);
+      } catch (error) {
+        const err = errorClass(error);
+        await addFailCount(env, candidate.id);
+        await logRequest(env, {
+          alias,
+          provider_slug: candidate.provider_slug,
+          account_id: candidate.id,
+          attempt,
+          status: null,
+          latency_ms: Date.now() - started,
+          prompt_tokens: null,
+          completion_tokens: null,
+          err,
+        });
+        await release();
+        return { kind: 'failover' };
+      }
+    }
+
+    const status = upstream.status;
+
+    if (status === 401) {
+      await upstream.text().catch(() => '');
+      await addFailCount(env, candidate.id);
+      await logRequest(env, {
+        alias,
+        provider_slug: candidate.provider_slug,
+        account_id: candidate.id,
+        attempt,
+        status,
+        latency_ms: Date.now() - started,
+        prompt_tokens: null,
+        completion_tokens: null,
+        err: 'unauthorized',
+      });
+      await release();
+      return { kind: 'failover' };
+    }
+
+    if (status === 429) {
+      await upstream.text().catch(() => '');
+      await env.DB.prepare(
+        "UPDATE accounts SET cooldown_until = datetime('now', '+15 minutes') WHERE id = ?",
+      )
+        .bind(candidate.id)
+        .run();
+      await logRequest(env, {
+        alias,
+        provider_slug: candidate.provider_slug,
+        account_id: candidate.id,
+        attempt,
+        status,
+        latency_ms: Date.now() - started,
+        prompt_tokens: null,
+        completion_tokens: null,
+        err: 'rate_limited',
+      });
+      await release();
+      return { kind: 'failover' };
+    }
+
+    if (status >= 500) {
+      await upstream.text().catch(() => '');
+      await addFailCount(env, candidate.id);
+      await logRequest(env, {
+        alias,
+        provider_slug: candidate.provider_slug,
+        account_id: candidate.id,
+        attempt,
+        status,
+        latency_ms: Date.now() - started,
+        prompt_tokens: null,
+        completion_tokens: null,
+        err: `http_${status}`,
+      });
+      await release();
+      return { kind: 'failover' };
+    }
+
+    if (status >= 400) {
+      const raw = await upstream.text();
+      await logRequest(env, {
+        alias,
+        provider_slug: candidate.provider_slug,
+        account_id: candidate.id,
+        attempt,
+        status,
+        latency_ms: Date.now() - started,
+        prompt_tokens: null,
+        completion_tokens: null,
+        err: `http_${status}`,
+      });
+      await release();
+      return {
+        kind: 'result',
+        status,
+        body: raw,
+        contentType: upstream.headers.get('content-type') ?? 'application/json',
+        headers: headersOut,
+      };
+    }
+
+    // 2xx
+    if (stream) {
+      const reader = upstream.body?.getReader() ?? null;
+      let first: ReadableStreamReadResult<Uint8Array> | null = null;
+      if (reader) {
+        try {
+          first = await reader.read();
+        } catch (error) {
+          // Belum ada byte terkirim -> failover masih boleh.
+          await addFailCount(env, candidate.id);
+          await logRequest(env, {
+            alias,
+            provider_slug: candidate.provider_slug,
+            account_id: candidate.id,
+            attempt,
+            status,
+            latency_ms: Date.now() - started,
+            prompt_tokens: null,
+            completion_tokens: null,
+            err: errorClass(error),
+          });
+          await release();
+          return { kind: 'failover' };
+        }
+      }
+      await saveSuccess(env, candidate.id, sessionHash, candidate.provider_slug);
+      const encoder = new TextEncoder();
+      const decRef = env;
+      const candRef = candidate;
+      const firstChunk = first;
+      const readerRef = reader;
+      let finished = false;
+      const finish = async (err: string | null): Promise<void> => {
+        if (finished) return;
+        finished = true;
+        await logRequest(decRef, {
+          alias,
+          provider_slug: candRef.provider_slug,
+          account_id: candRef.id,
+          attempt,
+          status,
+          latency_ms: Date.now() - started,
+          prompt_tokens: null,
+          completion_tokens: null,
+          err,
+        });
+        await release();
+      };
+      let firstPending = firstChunk;
+      const out = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (firstPending) {
+            const chunk = firstPending;
+            firstPending = null;
+            if (chunk.done) {
+              await finish(null);
+              controller.close();
+              return;
+            }
+            if (chunk.value) controller.enqueue(chunk.value);
+            return;
+          }
+          if (!readerRef) {
+            await finish(null);
+            controller.close();
+            return;
+          }
+          try {
+            const { done, value } = await readerRef.read();
+            if (done) {
+              await finish(null);
+              controller.close();
+              return;
+            }
+            if (value) controller.enqueue(value);
+          } catch (error) {
+            // Byte sudah terkirim: tutup dengan SSE error event berisi attempts.
+            const payloadErr = JSON.stringify({
+              error: { message: 'upstream stream error', attempts: attempt },
+            });
+            controller.enqueue(encoder.encode(`data: ${payloadErr}\n\n`));
+            await finish(errorClass(error));
+            controller.close();
+          }
+        },
+        async cancel() {
+          if (readerRef) await readerRef.cancel().catch(() => undefined);
+          await finish(null);
+        },
+      });
+      return {
+        kind: 'result',
+        status,
+        body: out,
+        contentType: upstream.headers.get('content-type') ?? 'text/event-stream',
+        headers: headersOut,
+      };
+    }
+
+    const raw = await upstream.text();
+    let promptTokens: number | null = null;
+    let completionTokens: number | null = null;
+    try {
+      const data = JSON.parse(raw) as Record<string, unknown>;
+      const usage = data.usage as Record<string, unknown> | undefined;
+      if (usage) {
+        promptTokens = toInt(usage.prompt_tokens);
+        completionTokens = toInt(usage.completion_tokens);
+      }
+    } catch {
+      // non-JSON diteruskan apa adanya
+    }
+    await saveSuccess(env, candidate.id, sessionHash, candidate.provider_slug);
+    await logRequest(env, {
+      alias,
+      provider_slug: candidate.provider_slug,
+      account_id: candidate.id,
+      attempt,
+      status,
+      latency_ms: Date.now() - started,
+      prompt_tokens: promptTokens,
+      completion_tokens: completionTokens,
+      err: null,
+    });
+    await release();
+    return {
+      kind: 'result',
+      status,
+      body: raw,
+      contentType: upstream.headers.get('content-type') ?? 'application/json',
+      headers: headersOut,
+    };
+  } finally {
+    // Jaring aman: jalur error tak terduga tetap melepas inflight.
+    if (!args.stream) await release();
+  }
+}
+
+export async function handleChatCompletions(c: Context<AppEnv>): Promise<Response> {
+  const env = c.env;
+  const payload = readJsonObject(c.get('bodyBytes'));
+
+  const rawModel = payload.model;
+  if (typeof rawModel !== 'string' || rawModel.trim().length === 0) {
+    throw new AppError('VALIDATION', { field: 'model' });
+  }
+  const alias = rawModel.trim();
+  const messages = payload.messages;
+  if (!Array.isArray(messages) || messages.length === 0) {
+    throw new AppError('VALIDATION', { field: 'messages' });
+  }
+  const mapping: ModelMapRow | null = await getModelMap(env.DB, alias);
+  if (!mapping || mapping.enabled !== 1) {
+    throw new AppError('MODEL_NOT_FOUND', { model: alias });
+  }
+  if (typeof mapping.upstream_model !== 'string' || mapping.upstream_model.trim().length === 0) {
+    // Alias enabled tanpa upstream_model tidak bisa diteruskan: tolak sebagai
+    // 404 MODEL_NOT_FOUND (tidak pernah mengirim alias sebagai model upstream).
+    throw new AppError('MODEL_NOT_FOUND', { model: alias, reason: 'upstream_model_null' });
+  }
+  const upstreamModel = mapping.upstream_model;
+  const stream = payload.stream === true;
+  const providerSlug = mapping.provider_slug;
+
+  const adapter = await loadAdapter(env, providerSlug);
+  const provider = await loadProvider(env, providerSlug);
+  if (!adapter || adapter.enabled !== 1 || !adapter.base_url || !provider) {
+    c.header('Retry-After', String(RETRY_AFTER_MIN));
+    throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug, reason: 'adapter_belum_siap' });
+  }
+
+  // Query kandidat PRD §20 persis, urutan p.score DESC, used_today ASC, last_used ASC.
+  const candidatesResult = await env.DB.prepare(
+    `SELECT a.id, a.alias, a.provider_slug, a.access_token, a.refresh_token, a.state, a.health,
+            a.used_today, a.daily_quota, a.max_concurrency, a.inflight, a.cooldown_until,
+            a.last_used, p.score AS score
+       FROM accounts a
+       JOIN providers p ON p.slug = a.provider_slug
+      WHERE a.provider_slug = ?
+        AND a.state IN ('warm','active')
+        AND a.health = 'ok'
+        AND a.used_today < a.daily_quota
+        AND (a.cooldown_until IS NULL OR a.cooldown_until < datetime('now'))
+        AND a.inflight < a.max_concurrency
+        AND COALESCE(a.access_token, a.refresh_token) IS NOT NULL
+      ORDER BY p.score DESC, a.used_today ASC, COALESCE(a.last_used, '') ASC
+      LIMIT 5`,
+  )
+    .bind(providerSlug)
+    .all<CandidateRow>();
+  let candidates = candidatesResult.results ?? [];
+  if (candidates.length === 0) {
+    c.header('Retry-After', String(await retryAfterSeconds(env, providerSlug)));
+    throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug });
+  }
+
+  // Sticky: x-session-id di-hash, berlaku 10 menit, hanya dipakai bila akun
+  // yang di-pin masih ada di daftar kandidat eligible.
+  const sessionId = c.req.header('x-session-id');
+  let sessionHash: string | null = null;
+  if (sessionId) {
+    sessionHash = await sha256Hex(sessionId);
+    const pinned = await env.DB.prepare(
+      `SELECT account_id FROM sticky
+        WHERE session_hash = ? AND provider_slug = ? AND expires_at > datetime('now')`,
+    )
+      .bind(sessionHash, providerSlug)
+      .first<{ account_id: number }>();
+    if (pinned) {
+      const found = candidates.find((row) => row.id === pinned.account_id);
+      if (found) candidates = [found, ...candidates.filter((row) => row.id !== found.id)];
+    }
+  }
+
+  const plan = candidates.slice(0, MAX_ATTEMPTS);
+  let attempt = 0;
+  for (const candidate of plan) {
+    attempt += 1;
+    const claimed = await env.DB.prepare(
+      'UPDATE accounts SET inflight = inflight + 1 WHERE id = ? AND inflight < max_concurrency',
+    )
+      .bind(candidate.id)
+      .run();
+    if (Number(claimed.meta.changes ?? 0) === 0) {
+      await logRequest(env, {
+        alias,
+        provider_slug: candidate.provider_slug,
+        account_id: candidate.id,
+        attempt,
+        status: null,
+        latency_ms: 0,
+        prompt_tokens: null,
+        completion_tokens: null,
+        err: 'inflight_full',
+      });
+      continue;
+    }
+    const outcome = await attemptAccount({
+      env,
+      candidate,
+      adapter,
+      provider,
+      alias,
+      upstreamModel,
+      payload,
+      stream,
+      attempt,
+      sessionHash,
+    });
+    if (outcome.kind === 'result') {
+      const response = new Response(outcome.body, {
+        status: outcome.status,
+        headers: {
+          'content-type': outcome.contentType,
+          'x-router-provider': outcome.headers.provider,
+          'x-router-attempts': String(outcome.headers.attempts),
+          'x-router-account': outcome.headers.account,
+        },
+      });
+      return response;
+    }
+  }
+
+  // Semua percobaan gagal: bila akun habis karena cooldown/kuota -> NO_ACCOUNT
+  // dengan Retry-After; selain itu ALL_FAILED.
+  const remaining = await env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM accounts
+      WHERE provider_slug = ?
+        AND state IN ('warm','active') AND health = 'ok'
+        AND used_today < daily_quota
+        AND (cooldown_until IS NULL OR cooldown_until < datetime('now'))
+        AND inflight < max_concurrency
+        AND COALESCE(access_token, refresh_token) IS NOT NULL`,
+  )
+    .bind(providerSlug)
+    .first<{ n: number }>();
+  if (!remaining || remaining.n === 0) {
+    c.header('Retry-After', String(await retryAfterSeconds(env, providerSlug)));
+    throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug });
+  }
+  throw new AppError('ALL_FAILED', { attempts: attempt });
+}

@@ -261,7 +261,8 @@ async function withProviderSlot<T>(providerSlug: string, fn: () => Promise<T>): 
 
 /**
  * Jalankan satu probe untuk satu akun dan terapkan aturan hasilnya.
- * `provider` null berarti provider belum siap (akun tidak diubah).
+ * `provider` null berarti provider belum siap (akun tidak diubah, tanpa event).
+ * Probe yang benar-benar dijalankan mencatat event `probe.run`.
  */
 export async function runProbeForAccount(
   env: Env,
@@ -269,6 +270,22 @@ export async function runProbeForAccount(
   provider: ProbeProviderRow | null,
 ): Promise<ProbeResult> {
   if (!provider) return { status: null, ms: 0, outcome: 'skipped' };
+  const result = await executeProbe(env, account, provider);
+  await recordEvent(env.DB, 'probe.run', account.alias, {
+    account_id: account.id,
+    provider_slug: account.provider_slug,
+    status: result.status,
+    ms: result.ms,
+    outcome: result.outcome,
+  });
+  return result;
+}
+
+async function executeProbe(
+  env: Env,
+  account: ProbeAccountRow,
+  provider: ProbeProviderRow,
+): Promise<ProbeResult> {
 
   const first = await withProviderSlot(account.provider_slug, async () => {
     let attempt = await fetchProbe(provider, account.access_token ?? account.refresh_token);
@@ -534,9 +551,14 @@ export async function probeAccountNow(env: Env, id: number): Promise<ProbeResult
     .bind(id)
     .first<ProbeAccountRow>();
   if (!account) throw new AppError('NOT_FOUND');
+  if (account.state === 'created') {
+    throw new AppError('ILLEGAL_TRANSITION', { from: account.state, to: 'probe' });
+  }
   const provider = await loadProbeProvider(env, account.provider_slug);
   if (!provider) {
-    throw new AppError('VALIDATION', { field: 'provider', reason: 'health_url_atau_adapter_belum_siap' });
+    // Provider belum punya health_url atau adapter belum enabled: lewati tanpa
+    // mengubah akun dan tanpa event probe.* (hasile skipped).
+    return { status: null, ms: 0, outcome: 'skipped' };
   }
   return runProbeForAccount(env, account, provider);
 }

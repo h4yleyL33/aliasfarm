@@ -72,10 +72,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_accounts_persona
 
 CREATE INDEX IF NOT EXISTS idx_accounts_pick
   ON accounts (provider_slug, state, health, used_today);
-CREATE INDEX IF NOT EXISTS ix_accounts_probe
+CREATE INDEX IF NOT EXISTS idx_accounts_probe
   ON accounts (state, health, last_checked);
-CREATE INDEX IF NOT EXISTS ix_accounts_provider ON accounts (provider_slug, state);
-CREATE INDEX IF NOT EXISTS ix_accounts_cooldown ON accounts (cooldown_until);
+CREATE INDEX IF NOT EXISTS idx_accounts_provider ON accounts (provider_slug, state);
+CREATE INDEX IF NOT EXISTS idx_accounts_cooldown ON accounts (cooldown_until);
 -- Pra-Fase 6: index antrean "due" (lifecycle/warmup berikutnya per state).
 CREATE INDEX IF NOT EXISTS idx_accounts_due ON accounts (state, warmup_day, last_checked);
 -- Pra-Fase 7: antrean token yang akan kedaluwarsa.

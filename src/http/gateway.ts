@@ -1,17 +1,19 @@
 import { Hono } from 'hono';
 import { AppError } from '../lib/errors.js';
 import { getSettingBool } from '../lib/settings.js';
+import { assertBearer } from '../lib/secure.js';
 import { listEnabledModelAliases } from '../modules/model-map.js';
+import { handleChatCompletions } from '../modules/router.js';
 import type { AppEnv } from './admin.js';
+import type { Context } from 'hono';
 
 /**
  * Gateway OpenAI-compatible.
- * Fase 6: GET /v1/models dibebaskan dari kill switch (metadata, bukan trafik)
- * dan mengembalikan alias model_map yang enabled.
- * Auth client key baru ada di Fase 11, routing chat di Fase 9.
- * Kontrak rute trafik (/v1/* selain models):
- *   maintenance=1     -> 503 MAINTENANCE
- *   router_enabled=0  -> 503 ROUTER_OFF
+ * - GET /v1/models: metadata, bebas kill switch & tanpa auth (keputusan Fase 6).
+ * - Trafik /v1/* lain: wajib `Authorization: Bearer <ROUTER_KEY>`, lalu
+ *   router_enabled=0 -> 503 ROUTER_OFF, maintenance=1 -> 503 MAINTENANCE.
+ * - POST /v1/chat/completions: router inti M13 (Fase 8).
+ * Auth client key menyusul Fase 11.
  */
 export const gateway = new Hono<AppEnv>();
 
@@ -23,10 +25,22 @@ gateway.get('/models', async (c) => {
   });
 });
 
-gateway.all('*', async (c) => {
+async function guardTraffic(c: Context<AppEnv>): Promise<void> {
+  assertBearer(c.req.header('authorization'), c.env.ROUTER_KEY);
+  if (!(await getSettingBool(c.env.DB, 'router_enabled', false))) {
+    throw new AppError('ROUTER_OFF');
+  }
   if (await getSettingBool(c.env.DB, 'maintenance', false)) {
     throw new AppError('MAINTENANCE');
   }
-  // Routing chat baru dibangun di Fase 9; sebelum itu tetap ROUTER_OFF.
-  throw new AppError('ROUTER_OFF');
+}
+
+gateway.post('/chat/completions', async (c) => {
+  await guardTraffic(c);
+  return handleChatCompletions(c);
+});
+
+gateway.all('*', async (c) => {
+  await guardTraffic(c);
+  throw new AppError('NOT_FOUND');
 });

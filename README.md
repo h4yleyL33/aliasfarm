@@ -11,8 +11,8 @@ Sumber kebenaran tunggal: PRD `aliasfarm v2.0`. Peta eksekusi: `PLAN.md` di dire
 
 ## Status
 
-Fase 0–7 selesai (lihat `docs/acceptance/F00.md`–`F07.md`).
-Skema 26 tabel + seed ada; vault kriptografi hidup; admin API untuk
+Fase 0–8 selesai (lihat `docs/acceptance/F00.md`–`F08.md`).
+Skema 27 tabel + seed ada; vault kriptografi hidup; admin API untuk
 `personas`, `providers`, `domains` (termasuk cek MX via DNS-over-HTTPS) sudah
 berjalan; pembuatan alias + rantai pemulihan (`POST /api/alias`,
 `POST /api/alias/backfill-recovery`), parser OTP (`/api/parsers`), pembacaan OTP
@@ -37,8 +37,19 @@ yang provider-nya punya `health_url` + adapter enabled (maks 3 paralel per
 provider), transisi `cooling`/`recovered`/`dormant` dengan event & alert
 (`probe.cooling` warn, `probe.dormant` crit, `probe.latency` warn bila ≥ 20
 `requests` 1 jam dan p95 > 3× baseline 7 hari; Telegram menyusul Fase 15).
-Gateway `/v1` trafik masih stub: `router_enabled = 0`, `purge_enabled = 0`,
-`maintenance = 0` sejak awal. Semua error validasi kini 422 `VALIDATION`.
+M13 router inti (Fase 8) hidup: `POST /v1/chat/completions` wajib
+`Authorization: Bearer <ROUTER_KEY>` lalu `router_enabled=0` → 503 `ROUTER_OFF`,
+`maintenance=1` → 503 `MAINTENANCE` (urutan auth → ROUTER_OFF → MAINTENANCE);
+validasi `model` (alias `model_map.enabled=1`, selain itu 404 `MODEL_NOT_FOUND`)
+dan `messages` (422 `VALIDATION`), payload diteruskan dengan `model` diganti
+`upstream_model`; kandidat PRD §20, maks 3 akun berbeda, 401 refresh sekali,
+429 cooldown +15 menit, 5xx/timeout `fail_count++`, 4xx lain langsung ke client,
+sukses `used_today++`/`used_total++`/`last_used` + header `x-router-provider`,
+`x-router-attempts`, `x-router-account`; streaming diteruskan tanpa buffer;
+sticky `x-session-id` (SHA-256, 10 menit, tabel `sticky`); `inflight` naik/turun
+di try/finally; satu baris `requests` per percobaan. `router_enabled = 0`,
+`purge_enabled = 0`, `maintenance = 0` tetap default seed (belum diaktifkan).
+Semua error validasi kini 422 `VALIDATION`.
 
 ## Perintah
 
@@ -61,10 +72,11 @@ src/
   env.ts            # typing Bindings & Secrets
   http/router.ts    # urutan auth: /api/health publik -> /api/* API_KEY -> /v1/* client key
   http/admin.ts     # /api/*  (Fase 2–6: accounts, lifecycle, eligible, personas, providers, domains, alias, parsers, otp, adapters, model_map)
-  http/gateway.ts   # /v1/*   (Fase 6: GET /v1/models bebas kill switch; trafik lain 503 ROUTER_OFF / MAINTENANCE)
+  http/gateway.ts   # /v1/*   (Fase 6: GET /v1/models bebas kill switch; Fase 8: auth ROUTER_KEY + ROUTER_OFF/MAINTENANCE untuk trafik lain)
+  modules/router.ts    # M13: POST /v1/chat/completions — kandidat §20, failover, refresh 401, streaming, sticky, requests
   modules/adapters.ts  # M12: CRUD adapter, validasi base_url/auth_style/auth_name/extra_headers/timeout_ms, testAdapter
   modules/model-map.ts # M12: model_map + alias enabled untuk /v1/models
-modules/probes.ts    # M9: probe akun, cron */15, cooling/recovered/dormant, alert latensi
+  modules/probes.ts    # M9: probe akun, cron */15, cooling/recovered/dormant, alert latensi
   modules/accounts.ts  # tulis/baca akun, segel rahasia, transisi state, warmup, eligible, cron warmup
   modules/personas.ts  # CRUD persona + usage + proteksi hapus
   modules/providers.ts # CRUD provider + usage + proteksi hapus
@@ -87,6 +99,7 @@ modules/probes.ts    # M9: probe akun, cron */15, cooling/recovered/dormant, ale
   lib/mail.ts       # parsing MAIL_DOMAINS + normalisasi/validasi domain
 scripts/
   smoke.mjs         # acceptance harness, fixture dibuat sendiri
+  f08-stream-check.mjs # bukti curl -N streaming (manual, menyalakan mock + wrangler dev)
   db-reset.mjs      # hapus .wrangler/state lalu apply migrasi
   db-verify.mjs     # harness assertion skema
   lib/              # d1.mjs, env.mjs, rfc6238.mjs (pembanding TOTP independen)
@@ -100,8 +113,8 @@ mailfarm/           # Worker lama yang masih live - tidak disentuh sampai Fase 1
 { "error": true, "code": "UNAUTHORIZED", "message": "missing or invalid credentials" }
 ```
 
-`code` adalah enum tertutup: `UNAUTHORIZED, FORBIDDEN, NOT_FOUND, VALIDATION, CONFLICT,
-ILLEGAL_TRANSITION, SAME_STATE, PROVIDER_SKIP, PROVIDER_LOW_SCORE, PERSONA_REUSED,
+`code` adalah enum tertutup: `UNAUTHORIZED, FORBIDDEN, NOT_FOUND, MODEL_NOT_FOUND, VALIDATION, CONFLICT,
+ILLEGAL_TRANSITION, SAME_STATE, NEED_TEST, PROVIDER_SKIP, PROVIDER_LOW_SCORE, PERSONA_REUSED,
 NEED_SECOND_DOMAIN, PAYLOAD_TOO_LARGE, ROUTER_OFF, MAINTENANCE, NO_ACCOUNT, NO_DOMAIN,
 ALL_FAILED, BUDGET, INTERNAL`. Tidak ada stack trace dan tidak ada pesan internal Cloudflare yang bocor ke respons.
 
@@ -224,4 +237,39 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
     (POST `{refresh_token}`); seed masih `NULL` (TODO.md §1) sehingga tanpa
     `refresh_url` 401 langsung dihitung gagal. Anomali latensi: baseline 7 hari
     di luar 1 jam terakhir, p95 dihitung di Worker, dedupe satu alert aktif per
-    provider. `outcome` = `ok|recovered|throttled|misconfig|failed|cooling`.
+    provider. `outcome` = `ok|recovered|throttled|misconfig|failed|cooling|skipped`.
+24. Perbaikan putaran kedua F7 (tercatat juga di `docs/acceptance/F08.md`):
+   (index) `ix_accounts_probe`, `ix_accounts_provider`, `ix_accounts_cooldown`
+    di-rename menjadi `idx_accounts_*` di `001_init.sql` dan rebuild
+    `003_accounts_warmup.sql`; `db-verify` mewajibkan ketujuhnya. (perilaku)
+    probe akun `state='created'` → 409 `ILLEGAL_TRANSITION`
+    `{from:"created", to:"probe"}`; provider tanpa `health_url`/adapter enabled →
+    200 `{status:null, ms:0, outcome:"skipped"}` tanpa update DB/event; PASS 98
+    smoke mencetak `fail_count_before`/`fail_count_after` dan meng-assert sama
+    (nilai awal 2 diset fixture baris itu); assert `probe_streak=0` setelah 500.
+25. Fase 8 (M13) menambah `migrations/006_sticky.sql` (tabel `sticky` +
+    `idx_sticky_expires`, `idx_sticky_provider`; total 27 tabel) dan
+    `src/modules/router.ts`; `gateway.ts` kini memasang `guardTraffic` pada
+    `POST /v1/chat/completions` dan `all('*')` (urutan auth `ROUTER_KEY` →
+    `router_enabled=0` 503 `ROUTER_OFF` → `maintenance=1` 503 `MAINTENANCE`);
+    `GET /v1/models` tetap publik tanpa auth (keputusan Fase 6). Kode error
+    `MODEL_NOT_FOUND` (404) ditambahkan; `MODEL_NOT_FOUND` juga dipakai untuk
+    alias `enabled=1` dengan `upstream_model` NULL/kosong (tidak pernah mengirim
+    alias sebagai model upstream). `x-router-account` = `String(id).slice(-4)`
+    tanpa zero-padding. Kandidat §20 di-`LIMIT 5`, dipakai maks 3 akun berbeda;
+    klaim `inflight` atomik (`UPDATE ... WHERE inflight < max_concurrency`).
+    401 → `POST providers.refresh_url` sekali per akun (sukses → simpan
+    `access_token` + retry akun sama; gagal → `fail_count++` + failover, baris
+    `requests` `status=401, err='refresh_failed'`); 429 → `cooldown_until` +15
+    menit; timeout/network/5xx → `fail_count++`; 4xx lain diteruskan langsung
+    tanpa failover; 2xx → `used_today++`, `used_total++`, `last_used=now`.
+    Streaming: chunk pertama dibaca sebelum sukses (failover masih boleh bila
+    belum ada byte), chunk diteruskan apa adanya via `ReadableStream`, error
+    setelah byte terkirim ditutup dengan `data: {"error":{"message":"upstream
+    stream error","attempts":N}}`; `used_today++` dicatat saat chunk pertama
+    diterima, baris `requests` saat stream selesai/error/cancel. Sticky:
+    `x-session-id` di-hash SHA-256, berlaku 10 menit, hanya dipakai bila akun
+    masih lolos kandidat §20. Mock: `Authorization: Bearer code:NNN[;delay=MS]`,
+    `stream:true` 5 chunk `@200ms` + `[DONE]`, `model` respons = model yang
+    diterima di body, `/refresh?code=NNN&token=NAME` (default 401). Bukti
+    `curl.exe -N` ada di `scripts/f08-stream-check.mjs` + `F08.md` §2d.

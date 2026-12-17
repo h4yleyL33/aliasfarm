@@ -16,7 +16,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BASE, HOST, PORT, IS_WIN, readApiKey } from './lib/env.mjs';
+import { BASE, HOST, PORT, IS_WIN, readApiKey, readDevVars } from './lib/env.mjs';
 import { openLocalDatabase } from './lib/d1.mjs';
 import { base32Decode, totp as referenceTotp, selfTest as rfcSelfTest } from './lib/rfc6238.mjs';
 
@@ -101,6 +101,13 @@ function purgeFixtures(label) {
         ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f07-%'],
         ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f07-%'],
         ['DELETE FROM providers WHERE slug LIKE ?', 'f07-%'],
+        ['DELETE FROM sticky WHERE provider_slug LIKE ?', 'f08-%'],
+        ['DELETE FROM requests WHERE provider_slug LIKE ?', 'f08-%'],
+        ['DELETE FROM events WHERE ref LIKE ?', 'f08-%'],
+        ['DELETE FROM model_map WHERE alias LIKE ?', 'f08-%'],
+        ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f08-%'],
+        ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f08-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f08-%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
@@ -157,6 +164,7 @@ async function waitForHealth(timeoutMs = 90_000) {
 // ---------- assertions ----------
 
 let API_KEY = '';
+let ROUTER_KEY = '';
 
 async function check(name, fn) {
   try {
@@ -408,6 +416,7 @@ try {
   const devVars = ensureDevVars();
   if (devVars.created) log.push('[smoke] .dev.vars dibuat dari .dev.vars.example\n');
   API_KEY = readApiKey(ROOT);
+  ROUTER_KEY = readDevVars(ROOT).ROUTER_KEY ?? '';
 
   purgeFixtures('pra-tes');
 
@@ -1805,7 +1814,9 @@ try {
       results.push(`${res.body.status}:${res.body.outcome}`);
     }
     const row = allSql('SELECT state, health, fail_count, probe_streak, cooling_at, cooldown_until FROM accounts WHERE id = ?', [state.f7.coolId])[0];
+    // probe_streak naik dulu ke 2 di tes 200 sebelumnya; 500 pertama harus mereset ke 0.
     expect(row?.state === 'cooling', `state harus cooling: ${JSON.stringify(row)}`);
+    expect(row?.probe_streak === 0, `probe_streak harus kembali 0 setelah 500: ${JSON.stringify(row)}`);
     expect(typeof row?.cooling_at === 'string' && typeof row?.cooldown_until === 'string', `cooling_at/cooldown_until kosong: ${JSON.stringify(row)}`);
     const ev = allSql("SELECT COUNT(*) AS n FROM events WHERE ref = ? AND kind = 'probe.cooling'", ['f07-cool@f07.test'])[0];
     expect(ev?.n === 1, `event probe.cooling harus 1, dapat ${ev?.n}`);
@@ -1828,13 +1839,19 @@ try {
 
   await check('F7 probe code=429 -> cooldown_until +15 menit, health tetap ok, fail_count tetap, event probe.throttled', async () => {
     runSql('UPDATE accounts SET fail_count = 2, health = ?, cooldown_until = NULL WHERE id = ?', ['ok', state.f7.throwId]);
+    const before429 = allSql('SELECT fail_count FROM accounts WHERE id = ?', [state.f7.throwId])[0];
+    const failCountBefore = before429?.fail_count;
     const res = await postJson(`/api/accounts/${state.f7.throwId}/probe`, {});
     expect(res.status === 200 && res.body?.status === 429 && res.body?.outcome === 'throttled', `probe 429: ${res.status} ${res.raw.slice(0, 200)}`);
     const row = allSql('SELECT health, fail_count, cooldown_until FROM accounts WHERE id = ?', [state.f7.throwId])[0];
+    const failCountAfter = row?.fail_count;
+    console.log(`[F7][PASS 98] fail_count_before=${failCountBefore} fail_count_after=${failCountAfter} (nilai awal 2 sengaja diset fixture di atas untuk membuktikan 429 tidak menaikkan fail_count; 0 pun valid, dipilih 2 agar kenaikan apa pun terlihat)`);
+    expect(failCountBefore === 2, `fail_count_before harus 2: ${failCountBefore}`);
+    expect(failCountBefore === failCountAfter, `fail_count berubah: before=${failCountBefore} after=${failCountAfter}`);
     expect(row?.health === 'ok' && row?.fail_count === 2 && typeof row?.cooldown_until === 'string', `baris 429: ${JSON.stringify(row)}`);
     const ev = allSql("SELECT COUNT(*) AS n FROM events WHERE ref = ? AND kind = 'probe.throttled'", ['f07-throw@f07.test'])[0];
     expect(ev?.n === 1, `event probe.throttled harus 1: ${ev?.n}`);
-    return `cooldown_until=${row.cooldown_until} health=${row.health} fail_count=${row.fail_count} event=${ev.n}`;
+    return `cooldown_until=${row.cooldown_until} health=${row.health} fail_count_before=${failCountBefore} fail_count_after=${failCountAfter} event=${ev.n}`;
   });
 
   await check('F7 probe code=401 -> refresh dipanggil tepat sekali, tetap 401 -> fail_count naik', async () => {
@@ -1920,6 +1937,398 @@ try {
     return `status=${res.status}`;
   });
 
+  await check('F7 probe akun state=created -> 409 ILLEGAL_TRANSITION', async () => {
+    const created = await postJson('/api/accounts', {
+      alias: 'f07-created@f07.test',
+      provider_slug: 'f07-ok',
+      email: 'f07-created@f07.test',
+      state: 'created',
+    });
+    expect(created.status === 201, `buat akun created: ${created.status} ${created.raw.slice(0, 200)}`);
+    const res = await postJson(`/api/accounts/${created.body.account.id}/probe`, {});
+    expect(res.status === 409 && res.body?.code === 'ILLEGAL_TRANSITION', `probe created harus 409 ILLEGAL_TRANSITION: ${res.status} ${res.raw.slice(0, 200)}`);
+    return `status=${res.status} code=${res.body.code} from=${res.body.detail?.from} to=${res.body.detail?.to}`;
+  });
+
+  await check('F7 probe provider health_url NULL -> 200 outcome=skipped, tanpa event probe.run', async () => {
+    const prov = await postJson('/api/providers', { slug: 'f07-nohealth', name: 'F07 NoHealth' });
+    expect(prov.status === 201, `provider f07-nohealth: ${prov.status} ${prov.raw.slice(0, 200)}`);
+    await enableMockAdapter('f07-nohealth');
+    const created = await postJson('/api/accounts', {
+      alias: 'f07-nohealth@f07.test',
+      provider_slug: 'f07-nohealth',
+      email: 'f07-nohealth@f07.test',
+      state: 'active',
+    });
+    expect(created.status === 201, `buat akun nohealth: ${created.status} ${created.raw.slice(0, 200)}`);
+    const id = created.body.account.id;
+    runSql('DELETE FROM events WHERE ref = ?', ['f07-nohealth@f07.test']);
+    const res = await postJson(`/api/accounts/${id}/probe`, {});
+    expect(res.status === 200 && res.body?.outcome === 'skipped' && res.body?.status === null, `probe skipped: ${res.status} ${res.raw.slice(0, 200)}`);
+    const row = allSql('SELECT health, fail_count, probe_streak, last_checked FROM accounts WHERE id = ?', [id])[0];
+    expect(row?.health === 'unknown' && row?.fail_count === 0 && row?.probe_streak === 0 && row?.last_checked === null, `baris skipped berubah: ${JSON.stringify(row)}`);
+    const ev = allSql("SELECT COUNT(*) AS n FROM events WHERE ref = ? AND kind = 'probe.run'", ['f07-nohealth@f07.test'])[0];
+    expect((ev?.n ?? -1) === 0, `event probe.run harus 0, dapat ${ev?.n}`);
+    return `outcome=${res.body.outcome} status=${res.body.status} probe_run_events=${ev?.n} health=${row.health}`;
+  });
+
+  await check('F7 refresh_url ada tapi balas 500 -> fail_count naik, probe_streak 0, outcome failed', async () => {
+    await patchJson('/api/providers/f07-401', { refresh_url: `${F6_MOCK_BASE}/refresh?code=500` });
+    runSql('UPDATE accounts SET fail_count = 0, health = ?, access_token = ?, refresh_token = ? WHERE id = ?', ['unknown', 'tok-b', 'ref-b', state.f7.authId]);
+    await fetch(`${F6_MOCK_BASE}/__stats?reset=1`);
+    const res = await postJson(`/api/accounts/${state.f7.authId}/probe`, {});
+    expect(res.status === 200 && res.body?.status === 401, `probe refresh 500: ${res.status} ${res.raw.slice(0, 200)}`);
+    const stats = await (await fetch(`${F6_MOCK_BASE}/__stats`)).json();
+    expect(stats.refresh_calls === 1, `refresh_calls harus 1: ${stats.refresh_calls}`);
+    const row = allSql('SELECT fail_count, probe_streak FROM accounts WHERE id = ?', [state.f7.authId])[0];
+    expect(row?.fail_count === 1 && row?.probe_streak === 0, `baris refresh 500: ${JSON.stringify(row)}`);
+    expect(res.body?.outcome === 'failed', `outcome harus failed: ${res.body?.outcome}`);
+    await patchJson('/api/providers/f07-401', { refresh_url: `${F6_MOCK_BASE}/refresh` });
+    return `outcome=${res.body.outcome} refresh_calls=${stats.refresh_calls} fail_count=${row.fail_count} probe_streak=${row.probe_streak}`;
+  });
+
+  // ================= Fase 8 â€” M13 router inti =================
+
+  const F8_PROVIDER = 'f08-r';
+  const F8_ALIAS = 'f08-r/m1';
+  const F8_UPSTREAM = 'up-model-1';
+  const f8 = {
+    settingsBefore: [],
+    ids: [],
+    tokens: ['code:200', 'code:200', 'code:200'],
+    used: [0, 0, 0],
+  };
+  const f8Reset = () => {
+    // Urutan kandidat deterministik: last_used naik menurut indeks akun.
+    for (let i = 0; i < f8.ids.length; i += 1) {
+      runSql(
+        `UPDATE accounts
+            SET state = 'active', health = 'ok', daily_quota = 100, max_concurrency = 2,
+                used_today = 0, used_total = 0, inflight = 0, cooldown_until = NULL,
+                fail_count = 0, access_token = ?, refresh_token = 'ref-f08',
+                last_used = ?
+          WHERE id = ?`,
+        [f8.tokens[i], `2026-01-01T00:0${i}:00Z`, f8.ids[i]],
+      );
+    }
+    runSql('DELETE FROM sticky WHERE provider_slug = ?', [F8_PROVIDER]);
+    runSql('DELETE FROM requests WHERE provider_slug = ?', [F8_PROVIDER]);
+  };
+  const f8SetToken = (index, token) => {
+    f8.tokens[index] = token;
+    runSql('UPDATE accounts SET access_token = ? WHERE id = ?', [token, f8.ids[index]]);
+  };
+  const f8SetRefresh = async (refreshUrl) => {
+    const res = await patchJson(`/api/providers/${F8_PROVIDER}`, { refresh_url: refreshUrl });
+    expect(res.status === 200, `PATCH refresh_url: ${res.status} ${res.raw.slice(0, 200)}`);
+  };
+  const f8Chat = async (payload, extra = {}, key = ROUTER_KEY) => {
+    const res = await fetch(`${BASE}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(key ? { authorization: `Bearer ${key}` } : {}),
+        ...extra,
+      },
+      body: JSON.stringify(payload),
+    });
+    const raw = await res.text();
+    return { status: res.status, raw, body: parseJson(raw), headers: res.headers };
+  };
+  const f8Body = (over = {}) => ({
+    model: F8_ALIAS,
+    messages: [{ role: 'user', content: 'halo' }],
+    ...over,
+  });
+  const f8AccountRow = (index) =>
+    allSql('SELECT used_today, used_total, fail_count, inflight, cooldown_until, access_token, last_used FROM accounts WHERE id = ?', [f8.ids[index]])[0];
+  const f8Requests = () =>
+    allSql('SELECT attempt, status, account_id, err, prompt_tokens, completion_tokens FROM requests WHERE provider_slug = ? ORDER BY rowid ASC', [F8_PROVIDER]);
+
+  await check('F8 fixture: provider f08-r + adapter bearer + model_map + 3 akun aktif', async () => {
+    const prov = await postJson('/api/providers', {
+      slug: F8_PROVIDER,
+      name: 'F08 Router',
+      refresh_url: `${F6_MOCK_BASE}/refresh?code=200&token=mock-refreshed-token`,
+    });
+    expect(prov.status === 201, `provider f08-r: ${prov.status} ${prov.raw.slice(0, 200)}`);
+    const adapter = await postJson('/api/adapters', {
+      provider_slug: F8_PROVIDER,
+      base_url: F6_MOCK_BASE,
+      auth_style: 'bearer',
+      extra_headers: { 'x-mock-ua': F6_MOCK_UA },
+      timeout_ms: 5000,
+    });
+    expect(adapter.status === 201, `adapter f08-r: ${adapter.status} ${adapter.raw.slice(0, 200)}`);
+    const tested = await postJson(`/api/adapters/${F8_PROVIDER}/test`, {});
+    expect(tested.status === 200 && tested.body?.status === 200, `test adapter f08-r: ${tested.raw.slice(0, 200)}`);
+    const enabled = await patchJson(`/api/adapters/${F8_PROVIDER}`, { enabled: true });
+    expect(enabled.status === 200, `enable adapter f08-r: ${enabled.status} ${enabled.raw.slice(0, 200)}`);
+    const map = await postJson('/api/model_map', {
+      alias: F8_ALIAS,
+      provider_slug: F8_PROVIDER,
+      upstream_model: F8_UPSTREAM,
+      tier: 'cheap',
+      cache_ttl: 0,
+    });
+    expect(map.status === 201, `model_map f08-r/m1: ${map.status} ${map.raw.slice(0, 200)}`);
+    for (let i = 0; i < 3; i += 1) {
+      const created = await postJson('/api/accounts', {
+        alias: `f08-a${i + 1}@f08.test`,
+        provider_slug: F8_PROVIDER,
+        email: `f08-a${i + 1}@f08.test`,
+        state: 'active',
+        health: 'ok',
+        daily_quota: 100,
+        max_concurrency: 2,
+      });
+      expect(created.status === 201, `akun f08-a${i + 1}: ${created.status} ${created.raw.slice(0, 200)}`);
+      f8.ids.push(created.body.account.id);
+    }
+    f8Reset();
+    f8.settingsBefore = allSql("SELECT key, value FROM settings WHERE key IN ('router_enabled','maintenance') ORDER BY key");
+    runSql("UPDATE settings SET value = '1' WHERE key = 'router_enabled'");
+    runSql("UPDATE settings SET value = '0' WHERE key = 'maintenance'");
+    return `provider=${F8_PROVIDER} alias=${F8_ALIAS} upstream=${F8_UPSTREAM} accounts=${f8.ids.join(',')}`;
+  });
+
+  await check('F8 auth: tanpa ROUTER_KEY -> 401; key salah -> 401; GET /v1/models tetap 200 tanpa auth', async () => {
+    const none = await f8Chat(f8Body(), {}, '');
+    expect(none.status === 401 && none.body?.code === 'UNAUTHORIZED', `tanpa key: ${none.status} ${none.raw.slice(0, 200)}`);
+    const wrong = await f8Chat(f8Body(), {}, 'salah');
+    expect(wrong.status === 401 && wrong.body?.code === 'UNAUTHORIZED', `key salah: ${wrong.status} ${wrong.raw.slice(0, 200)}`);
+    const models = await fetch(`${BASE}/v1/models`);
+    expect(models.status === 200, `GET /v1/models: ${models.status}`);
+    return `none=${none.status} wrong=${wrong.status} models=${models.status}`;
+  });
+
+  await check('F8 kill switch: router_enabled=0 -> 503 ROUTER_OFF; maintenance=1 -> 503 MAINTENANCE', async () => {
+    const before = allSql("SELECT key, value FROM settings WHERE key IN ('router_enabled','maintenance') ORDER BY key");
+    try {
+      runSql("UPDATE settings SET value = '0' WHERE key = 'router_enabled'");
+      const off = await f8Chat(f8Body());
+      expect(off.status === 503 && off.body?.code === 'ROUTER_OFF', `router_enabled=0: ${off.status} ${off.raw.slice(0, 200)}`);
+      runSql("UPDATE settings SET value = '1' WHERE key = 'router_enabled'");
+      runSql("UPDATE settings SET value = '1' WHERE key = 'maintenance'");
+      const maint = await f8Chat(f8Body());
+      expect(maint.status === 503 && maint.body?.code === 'MAINTENANCE', `maintenance=1: ${maint.status} ${maint.raw.slice(0, 200)}`);
+      return `off=${off.body.code} maint=${maint.body.code}`;
+    } finally {
+      for (const row of before) runSql('UPDATE settings SET value = ? WHERE key = ?', [row.value, row.key]);
+    }
+  });
+
+  await check('F8 validasi: model tak dikenal -> 404 MODEL_NOT_FOUND; messages kosong -> 422 VALIDATION', async () => {
+    const unknown = await f8Chat(f8Body({ model: 'f08-r/tidak-ada' }));
+    expect(unknown.status === 404 && unknown.body?.code === 'MODEL_NOT_FOUND', `unknown model: ${unknown.status} ${unknown.raw.slice(0, 200)}`);
+    const empty = await f8Chat(f8Body({ messages: [] }));
+    expect(empty.status === 422 && empty.body?.code === 'VALIDATION' && empty.body?.detail?.field === 'messages', `messages kosong: ${empty.status} ${empty.raw.slice(0, 200)}`);
+    const noModel = await f8Chat({ messages: [{ role: 'user', content: 'x' }] });
+    expect(noModel.status === 422 && noModel.body?.detail?.field === 'model', `tanpa model: ${noModel.status} ${noModel.raw.slice(0, 200)}`);
+    return `unknown=${unknown.status} empty=${empty.status} no_model=${noModel.status}`;
+  });
+
+  await check('F8 sukses akun1: 200, header x-router-*, model mock = upstream_model, used_today++, requests 1 baris', async () => {
+    f8Reset();
+    f8SetToken(0, 'code:200');
+    await f8SetRefresh(`${F6_MOCK_BASE}/refresh?code=200&token=mock-refreshed-token`);
+    await fetch(`${F6_MOCK_BASE}/__stats?reset=1`);
+    const res = await f8Chat(f8Body());
+    expect(res.status === 200, `chat sukses: ${res.status} ${res.raw.slice(0, 300)}`);
+    expect(res.headers.get('x-router-provider') === F8_PROVIDER, `x-router-provider: ${res.headers.get('x-router-provider')}`);
+    expect(res.headers.get('x-router-attempts') === '1', `x-router-attempts: ${res.headers.get('x-router-attempts')}`);
+    expect(res.headers.get('x-router-account') === String(f8.ids[0]).slice(-4), `x-router-account: ${res.headers.get('x-router-account')} vs ${String(f8.ids[0]).slice(-4)}`);
+    const mockModel = res.body?.model;
+    const stats = await (await fetch(`${F6_MOCK_BASE}/__stats`)).json();
+    expect(mockModel === F8_UPSTREAM && stats.last_chat_model === F8_UPSTREAM, `model rewrite gagal: resp=${mockModel} mock=${stats.last_chat_model}`);
+    const a = f8AccountRow(0);
+    expect(a.used_today === 1 && a.used_total === 1 && a.inflight === 0, `stats akun1: ${JSON.stringify(a)}`);
+    const reqs = f8Requests();
+    expect(reqs.length === 1 && reqs[0].attempt === 1 && reqs[0].status === 200 && reqs[0].account_id === f8.ids[0], `requests: ${JSON.stringify(reqs)}`);
+    return `status=${res.status} provider=${res.headers.get('x-router-provider')} attempts=${res.headers.get('x-router-attempts')} account=${res.headers.get('x-router-account')} model=${mockModel} used_today=${a.used_today} req_rows=${reqs.length}`;
+  });
+
+  await check('F8 akun1 code:500 -> 200 via akun2, attempts=2, fail_count akun1++, used_today hanya akun2', async () => {
+    f8Reset();
+    f8SetToken(0, 'code:500');
+    f8SetToken(1, 'code:200');
+    const res = await f8Chat(f8Body());
+    expect(res.status === 200, `failover 500: ${res.status} ${res.raw.slice(0, 300)}`);
+    expect(res.headers.get('x-router-attempts') === '2', `attempts harus 2: ${res.headers.get('x-router-attempts')}`);
+    expect(res.headers.get('x-router-account') === String(f8.ids[1]).slice(-4), `account harus akun2: ${res.headers.get('x-router-account')}`);
+    const a1 = f8AccountRow(0);
+    const a2 = f8AccountRow(1);
+    expect(a1.fail_count === 1 && a1.used_today === 0, `akun1: ${JSON.stringify(a1)}`);
+    expect(a2.used_today === 1 && a2.inflight === 0, `akun2: ${JSON.stringify(a2)}`);
+    const reqs = f8Requests();
+    expect(reqs.length === 2 && reqs[0].attempt === 1 && reqs[0].status === 500 && reqs[1].attempt === 2 && reqs[1].status === 200, `requests: ${JSON.stringify(reqs)}`);
+    return `status=${res.status} attempts=${res.headers.get('x-router-attempts')} account=${res.headers.get('x-router-account')} fail_count_a1=${a1.fail_count} used_a1=${a1.used_today} used_a2=${a2.used_today} req_rows=${reqs.length}`;
+  });
+
+  await check('F8 akun1 code:429 -> cooldown_until terisi, failover ke akun2 attempts=2', async () => {
+    f8Reset();
+    f8SetToken(0, 'code:429');
+    f8SetToken(1, 'code:200');
+    const res = await f8Chat(f8Body());
+    expect(res.status === 200 && res.headers.get('x-router-attempts') === '2', `429 failover: ${res.status} ${res.headers.get('x-router-attempts')} ${res.raw.slice(0, 200)}`);
+    const a1 = f8AccountRow(0);
+    expect(typeof a1.cooldown_until === 'string' && a1.used_today === 0, `cooldown akun1: ${JSON.stringify(a1)}`);
+    const reqs = f8Requests();
+    expect(reqs.length === 2 && reqs[0].status === 429 && reqs[1].status === 200, `requests: ${JSON.stringify(reqs)}`);
+    return `status=${res.status} attempts=${res.headers.get('x-router-attempts')} cooldown_until=${a1.cooldown_until} account=${res.headers.get('x-router-account')}`;
+  });
+
+  await check('F8 akun1 code:401 + refresh_url 200 -> refresh_calls=1, akun sama, attempts=1', async () => {
+    f8Reset();
+    f8SetToken(0, 'code:401');
+    f8SetToken(1, 'code:200');
+    await f8SetRefresh(`${F6_MOCK_BASE}/refresh?code=200&token=token-baru-f08`);
+    await fetch(`${F6_MOCK_BASE}/__stats?reset=1`);
+    const res = await f8Chat(f8Body());
+    expect(res.status === 200, `refresh sukses: ${res.status} ${res.raw.slice(0, 300)}`);
+    expect(res.headers.get('x-router-attempts') === '1', `attempts harus 1: ${res.headers.get('x-router-attempts')}`);
+    expect(res.headers.get('x-router-account') === String(f8.ids[0]).slice(-4), `harus akun1: ${res.headers.get('x-router-account')}`);
+    const stats = await (await fetch(`${F6_MOCK_BASE}/__stats`)).json();
+    expect(stats.refresh_calls === 1, `refresh_calls: ${stats.refresh_calls}`);
+    const a1 = f8AccountRow(0);
+    expect(a1.access_token === 'token-baru-f08' && a1.used_today === 1 && a1.fail_count === 0, `akun1 setelah refresh: ${JSON.stringify(a1)}`);
+    const reqs = f8Requests();
+    expect(reqs.length === 1 && reqs[0].attempt === 1 && reqs[0].status === 200, `requests: ${JSON.stringify(reqs)}`);
+    return `status=${res.status} attempts=${res.headers.get('x-router-attempts')} account=${res.headers.get('x-router-account')} refresh_calls=${stats.refresh_calls} token=${a1.access_token}`;
+  });
+
+  await check('F8 akun1 code:401 + refresh_url 500 -> fail_count naik, failover akun2 attempts=2', async () => {
+    f8Reset();
+    f8SetToken(0, 'code:401');
+    f8SetToken(1, 'code:200');
+    await f8SetRefresh(`${F6_MOCK_BASE}/refresh?code=500`);
+    await fetch(`${F6_MOCK_BASE}/__stats?reset=1`);
+    const res = await f8Chat(f8Body());
+    expect(res.status === 200, `refresh 500: ${res.status} ${res.raw.slice(0, 300)}`);
+    expect(res.headers.get('x-router-attempts') === '2', `attempts harus 2: ${res.headers.get('x-router-attempts')}`);
+    expect(res.headers.get('x-router-account') === String(f8.ids[1]).slice(-4), `harus akun2: ${res.headers.get('x-router-account')}`);
+    const stats = await (await fetch(`${F6_MOCK_BASE}/__stats`)).json();
+    expect(stats.refresh_calls === 1, `refresh_calls: ${stats.refresh_calls}`);
+    const a1 = f8AccountRow(0);
+    expect(a1.fail_count === 1 && a1.used_today === 0, `akun1: ${JSON.stringify(a1)}`);
+    const reqs = f8Requests();
+    expect(reqs.length === 2 && reqs[0].status === 401 && reqs[0].err === 'refresh_failed', `requests[0]: ${JSON.stringify(reqs)}`);
+    await f8SetRefresh(`${F6_MOCK_BASE}/refresh?code=200&token=mock-refreshed-token`);
+    return `status=${res.status} attempts=${res.headers.get('x-router-attempts')} account=${res.headers.get('x-router-account')} refresh_calls=${stats.refresh_calls} fail_count_a1=${a1.fail_count}`;
+  });
+
+  await check('F8 akun1 code:400 -> client 400, attempts=1, tanpa percobaan kedua', async () => {
+    f8Reset();
+    f8SetToken(0, 'code:400');
+    f8SetToken(1, 'code:200');
+    const res = await f8Chat(f8Body());
+    expect(res.status === 400, `400 langsung: ${res.status} ${res.raw.slice(0, 200)}`);
+    expect(res.headers.get('x-router-attempts') === '1', `attempts harus 1: ${res.headers.get('x-router-attempts')}`);
+    const reqs = f8Requests();
+    const a2 = f8AccountRow(1);
+    expect(reqs.length === 1 && reqs[0].status === 400 && a2.used_today === 0, `requests=${JSON.stringify(reqs)} a2=${JSON.stringify(a2)}`);
+    return `status=${res.status} attempts=${res.headers.get('x-router-attempts')} req_rows=${reqs.length} a2_used=${a2.used_today}`;
+  });
+
+  await check('F8 semua akun 429 -> 503 NO_ACCOUNT, Retry-After >= 30', async () => {
+    f8Reset();
+    for (let i = 0; i < 3; i += 1) f8SetToken(i, 'code:429');
+    const res = await f8Chat(f8Body());
+    expect(res.status === 503 && res.body?.code === 'NO_ACCOUNT', `semua 429: ${res.status} ${res.raw.slice(0, 200)}`);
+    const retryAfter = Number(res.headers.get('retry-after'));
+    expect(Number.isFinite(retryAfter) && retryAfter >= 30, `Retry-After: ${res.headers.get('retry-after')}`);
+    const reqs = f8Requests();
+    expect(reqs.length === 3 && reqs.every((r) => r.status === 429), `requests: ${JSON.stringify(reqs)}`);
+    return `status=${res.status} code=${res.body.code} retry_after=${retryAfter} req_rows=${reqs.length}`;
+  });
+
+  await check('F8 stream: chunk diteruskan bertahap (bukan satu blok), 5 chunk + [DONE], model = upstream_model', async () => {
+    f8Reset();
+    f8SetToken(0, 'code:200');
+    const started = Date.now();
+    const res = await fetch(`${BASE}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${ROUTER_KEY}` },
+      body: JSON.stringify(f8Body({ stream: true })),
+    });
+    expect(res.status === 200, `stream status: ${res.status}`);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    const arrivals = [];
+    let text = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+      if (value && value.byteLength > 0) {
+        // Hitung kedatangan tiap event SSE `data:` sebagai penanda progresif.
+        const events = (text.match(/^data: /gm) ?? []).length;
+        while (arrivals.length < events) arrivals.push(Date.now() - started);
+      }
+    }
+    const dataEvents = text.split('\n').filter((line) => line.startsWith('data: '));
+    const delta = arrivals[arrivals.length - 1] - arrivals[0];
+    expect(dataEvents.length === 6, `jumlah data event harus 6 (5 chunk + DONE): ${dataEvents.length}`);
+    expect(text.includes('data: [DONE]'), 'tanpa [DONE]');
+    expect(dataEvents[0].includes(F8_UPSTREAM), `chunk pertama bukan upstream_model: ${dataEvents[0].slice(0, 160)}`);
+    expect(delta >= 600, `chunk tampak dibuffer, span=${delta}ms arrivals=${arrivals.join(',')}`);
+    const a1 = f8AccountRow(0);
+    expect(a1.used_today === 1 && a1.inflight === 0, `akun1 setelah stream: ${JSON.stringify(a1)}`);
+    return `events=${dataEvents.length} span_ms=${delta} arrivals=${arrivals.join(',')} used_today=${a1.used_today} inflight=${a1.inflight}`;
+  });
+
+  await check('F8 sticky: dua request x-session-id sama -> x-router-account identik', async () => {
+    f8Reset();
+    f8SetToken(0, 'code:500');
+    f8SetToken(1, 'code:200');
+    f8SetToken(2, 'code:200');
+    const sessionId = 'f08-session-sticky-1';
+    const first = await f8Chat(f8Body(), { 'x-session-id': sessionId });
+    expect(first.status === 200 && first.headers.get('x-router-account') === String(f8.ids[1]).slice(-4), `pertama: ${first.status} ${first.headers.get('x-router-account')} ${first.raw.slice(0, 200)}`);
+    // Sekarang akun1 sehat lagi (urutan normal akan memilih akun1), sticky harus tetap ke akun2.
+    f8SetToken(0, 'code:200');
+    const second = await f8Chat(f8Body(), { 'x-session-id': sessionId });
+    expect(second.status === 200, `kedua: ${second.status} ${second.raw.slice(0, 200)}`);
+    expect(second.headers.get('x-router-account') === first.headers.get('x-router-account'), `tidak sticky: ${first.headers.get('x-router-account')} vs ${second.headers.get('x-router-account')}`);
+    expect(second.headers.get('x-router-attempts') === '1', `attempts kedua: ${second.headers.get('x-router-attempts')}`);
+    const rows = allSql('SELECT account_id, provider_slug, expires_at FROM sticky WHERE provider_slug = ?', [F8_PROVIDER]);
+    expect(rows.length === 1 && rows[0].account_id === f8.ids[1], `baris sticky: ${JSON.stringify(rows)}`);
+    return `first=${first.headers.get('x-router-account')} second=${second.headers.get('x-router-account')} sticky_rows=${rows.length} expires=${rows[0].expires_at}`;
+  });
+
+  await check('F8 timeout akun1 -> failover akun2, inflight semua akun kembali 0, fail_count naik', async () => {
+    f8Reset();
+    const t = await patchJson(`/api/adapters/${F8_PROVIDER}`, { timeout_ms: 1000 });
+    expect(t.status === 200, `PATCH timeout_ms: ${t.status} ${t.raw.slice(0, 200)}`);
+    f8SetToken(0, 'code:200;delay=3000');
+    f8SetToken(1, 'code:200');
+    const res = await f8Chat(f8Body());
+    await patchJson(`/api/adapters/${F8_PROVIDER}`, { timeout_ms: 5000 });
+    expect(res.status === 200 && res.headers.get('x-router-attempts') === '2', `timeout failover: ${res.status} ${res.headers.get('x-router-attempts')} ${res.raw.slice(0, 200)}`);
+    expect(res.headers.get('x-router-account') === String(f8.ids[1]).slice(-4), `harus akun2: ${res.headers.get('x-router-account')}`);
+    const a1 = f8AccountRow(0);
+    expect(a1.fail_count === 1, `fail_count akun1: ${JSON.stringify(a1)}`);
+    const inflight = allSql("SELECT COALESCE(SUM(inflight),0) AS n FROM accounts WHERE provider_slug = ?", [F8_PROVIDER])[0];
+    expect(inflight.n === 0, `inflight tidak nol setelah timeout: ${JSON.stringify(inflight)}`);
+    const reqs = f8Requests();
+    expect(reqs.length === 2 && reqs[0].status === null && reqs[0].err === 'timeout', `requests: ${JSON.stringify(reqs)}`);
+    return `status=${res.status} attempts=${res.headers.get('x-router-attempts')} account=${res.headers.get('x-router-account')} fail_count_a1=${a1.fail_count} inflight_sum=${inflight.n} req_err0=${reqs[0].err}`;
+  });
+
+  await check('F8 inflight: selama request berjalan akun1 inflight=1, selesai kembali 0', async () => {
+    f8Reset();
+    f8SetToken(0, 'code:200;delay=600');
+    const pending = f8Chat(f8Body());
+    await sleep(250);
+    const during = allSql('SELECT COALESCE(SUM(inflight),0) AS n FROM accounts WHERE provider_slug = ?', [F8_PROVIDER])[0];
+    const res = await pending;
+    const after = allSql('SELECT COALESCE(SUM(inflight),0) AS n FROM accounts WHERE provider_slug = ?', [F8_PROVIDER])[0];
+    expect(res.status === 200, `inflight request: ${res.status} ${res.raw.slice(0, 200)}`);
+    expect(during.n === 1 && after.n === 0, `inflight during=${during.n} after=${after.n}`);
+    for (const row of f8.settingsBefore) runSql('UPDATE settings SET value = ? WHERE key = ?', [row.value, row.key]);
+    return `inflight_during=${during.n} inflight_after=${after.n} settings_dipulihkan=true`;
+  });
+
   await check('F6 GET /api/adapters memuat last_test_at & last_test_status; envelope error konsisten (error boolean, message string)', async () => {
     const list = await getJson('/api/adapters');
     expect(list.status === 200, `GET adapters ${list.status}: ${list.raw.slice(0, 200)}`);
@@ -1999,7 +2408,7 @@ try {
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 
-console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7) =====');
+console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8) =====');
 for (const [index, result] of results.entries()) {
   console.log(`${result.ok ? 'PASS' : 'FAIL'} [${index + 1}] ${result.name}`);
   console.log(`     -> ${String(result.detail).split('\n')[0]}`);

@@ -18,11 +18,20 @@ Konsekuensi: seed Fase 1 menulis `NULL` untuk ketiga kolom itu dan
 mengembalikan 200 (PRD §19).
 
 Fase 7 (M9): probe memakai `providers.health_url`; bila `NULL` akun tidak
-ikut cron `*/15` dan `POST /api/accounts/:id/probe` menjawab 422
-`{field:"provider"}`. Refresh 401 memakai `providers.refresh_url` (POST
-`{refresh_token}`); bila `NULL`, tidak ada percobaan refresh dan 401
-langsung dihitung gagal (`fail_count++`, `probe_streak=0`). Smoke memakai
-mock `/health` + `/refresh` (counter `refresh_calls`) sebagai bukti alur.
+ikut cron `*/15` dan `POST /api/accounts/:id/probe` menjawab 200
+`{status:null, ms:0, outcome:"skipped"}` tanpa update DB/event (sebelumnya 422
+`{field:"provider"}`; diubah pada perbaikan putaran kedua, lihat `F08.md`).
+Refresh 401 memakai `providers.refresh_url` (POST `{refresh_token}`); bila
+`NULL`, tidak ada percobaan refresh dan 401 langsung dihitung gagal
+(`fail_count++`, `probe_streak=0`). Smoke memakai mock `/health` + `/refresh`
+(counter `refresh_calls`) sebagai bukti alur.
+
+Fase 8 (M13): router memakai `upstream_model` dari `model_map`; alias
+`enabled=1` dengan `upstream_model` NULL ditolak 404 `MODEL_NOT_FOUND` (tidak
+mengarang model id). `refresh_url` seed masih `NULL`; refresh 401 di router
+memakai mekanisme yang sama dengan probe (POST `{refresh_token}`), smoke mengisi
+`refresh_url` ke mock `/refresh?code=200&token=...` agar alur sukses dan gagal
+(500) terbukti. Model id upstream nyata tetap menunggu bukti (TODO §2).
 
 ## 2. Model id upstream (M12 `model_map`)
 
