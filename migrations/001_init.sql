@@ -1,10 +1,10 @@
--- aliasfarm v2.0 — migrasi 001: skema awal
--- Sumber kolom: PRD §7. Amandemen operator yang ikut di sini:
+﻿-- aliasfarm v2.0 â€” migrasi 001: skema awal
+-- Sumber kolom: PRD Â§7. Amandemen operator yang ikut di sini:
 --   A4  aliases.degraded
 --   A5  accounts.persona_id + UNIQUE parsial ux_accounts_persona
 --   A6  seluruh CHECK
---   §2  bentuk baris dlq (sama dengan payload Cloudflare Queues)
---   PLAN §5.9  accounts.session_pin (sticky x-session-id)
+--   Â§2  bentuk baris dlq (sama dengan payload Cloudflare Queues)
+--   PLAN Â§5.9  accounts.session_pin (sticky x-session-id)
 -- Tidak ada kolom lain di luar itu.
 
 -- ---------- 1. providers ----------
@@ -121,7 +121,7 @@ CREATE TABLE IF NOT EXISTS accounts (
   used_total        INTEGER NOT NULL DEFAULT 0,
   cooldown_until    TEXT,
   inflight          INTEGER NOT NULL DEFAULT 0,
-  session_pin       TEXT,                       -- PLAN §5.9
+  session_pin       TEXT,                       -- PLAN Â§5.9
   card_id           INTEGER,
   phone_id          INTEGER,
   created_at        TEXT NOT NULL DEFAULT (datetime('now')),
@@ -134,7 +134,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_accounts_persona
   ON accounts (provider_slug, persona_id)
   WHERE persona_id IS NOT NULL;
 
-CREATE INDEX IF NOT EXISTS ix_accounts_pick
+CREATE INDEX IF NOT EXISTS idx_accounts_pick
   ON accounts (provider_slug, state, health, used_today);
 CREATE INDEX IF NOT EXISTS ix_accounts_probe
   ON accounts (state, health, last_checked);
@@ -331,7 +331,7 @@ CREATE TABLE IF NOT EXISTS webhooks (
 );
 
 -- ---------- 20. dlq ----------
--- Bentuk baris = payload Cloudflare Queues, supaya bisa ditukar tanpa migrasi (keputusan §2).
+-- Bentuk baris = payload Cloudflare Queues, supaya bisa ditukar tanpa migrasi (keputusan Â§2).
 
 CREATE TABLE IF NOT EXISTS dlq (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -384,7 +384,7 @@ CREATE TABLE IF NOT EXISTS backups (
 );
 
 -- ---------- 24. events ----------
--- Append-only. Kolom tidak dirinci PRD §7; bentuk minimal yang dipakai M8/M15/SSE.
+-- Append-only. Kolom tidak dirinci PRD Â§7; bentuk minimal yang dipakai M8/M15/SSE.
 
 CREATE TABLE IF NOT EXISTS events (
   kind       TEXT NOT NULL,
@@ -404,7 +404,7 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 
 -- ---------- 26. migrations ----------
--- Tabel aplikasi. Berdampingan dengan d1_migrations milik wrangler (PLAN §4.3).
+-- Tabel aplikasi. Berdampingan dengan d1_migrations milik wrangler (PLAN Â§4.3).
 
 CREATE TABLE IF NOT EXISTS migrations (
   version    INTEGER PRIMARY KEY,

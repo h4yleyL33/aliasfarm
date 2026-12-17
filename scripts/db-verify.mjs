@@ -95,8 +95,22 @@ for (const table of appTables) {
 
 // Pra-Fase 6: index accounts wajib selamat dari rebuild 003.
 const accountIndexes = db.prepare('PRAGMA index_list(accounts)').all().map((row) => row.name);
-for (const required of ['ux_accounts_persona', 'idx_accounts_due']) {
+for (const required of ['ux_accounts_persona', 'idx_accounts_pick', 'idx_accounts_due', 'idx_accounts_token']) {
   line(`cek index accounts.${required} -> ${accountIndexes.includes(required) ? 'ADA' : fail(`index ${required}`, `hilang; ada: ${accountIndexes.join(',')}`)}`);
+}
+
+// Fase 7: kolom probing wajib ada di accounts.
+{
+  const cols = db.prepare('PRAGMA table_info(accounts)').all();
+  const byName = Object.fromEntries(cols.map((c) => [c.name, c]));
+  const coolingAt = byName.cooling_at;
+  const probeStreak = byName.probe_streak;
+  line(
+    `cek kolom accounts.cooling_at -> ${coolingAt && coolingAt.type === 'TEXT' && coolingAt.notnull === 0 ? 'ADA (TEXT nullable)' : fail('accounts.cooling_at', JSON.stringify(coolingAt ?? null))}`,
+  );
+  line(
+    `cek kolom accounts.probe_streak -> ${probeStreak && probeStreak.type === 'INTEGER' && probeStreak.notnull === 1 && String(probeStreak.dflt_value) === '0' ? 'ADA (INTEGER NOT NULL DEFAULT 0)' : fail('accounts.probe_streak', JSON.stringify(probeStreak ?? null))}`,
+  );
 }
 
 // ---------- D. seed idempoten ----------

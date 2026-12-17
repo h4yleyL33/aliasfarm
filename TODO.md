@@ -17,6 +17,13 @@ Konsekuensi: seed Fase 1 menulis `NULL` untuk ketiga kolom itu dan
 `adapters.enabled = 0`. Adapter tidak boleh `enabled` sebelum `POST /api/adapters/:slug/test`
 mengembalikan 200 (PRD §19).
 
+Fase 7 (M9): probe memakai `providers.health_url`; bila `NULL` akun tidak
+ikut cron `*/15` dan `POST /api/accounts/:id/probe` menjawab 422
+`{field:"provider"}`. Refresh 401 memakai `providers.refresh_url` (POST
+`{refresh_token}`); bila `NULL`, tidak ada percobaan refresh dan 401
+langsung dihitung gagal (`fail_count++`, `probe_streak=0`). Smoke memakai
+mock `/health` + `/refresh` (counter `refresh_calls`) sebagai bukti alur.
+
 ## 2. Model id upstream (M12 `model_map`)
 
 Belum ada satu pun model id yang bisa dipertanggungjawabkan. `model_map` dibiarkan

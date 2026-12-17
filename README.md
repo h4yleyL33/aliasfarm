@@ -11,7 +11,7 @@ Sumber kebenaran tunggal: PRD `aliasfarm v2.0`. Peta eksekusi: `PLAN.md` di dire
 
 ## Status
 
-Fase 0, 1, 2, 3, 4, 5, dan 6 selesai (lihat `docs/acceptance/F00.md`–`F05.md`).
+Fase 0–7 selesai (lihat `docs/acceptance/F00.md`–`F07.md`).
 Skema 26 tabel + seed ada; vault kriptografi hidup; admin API untuk
 `personas`, `providers`, `domains` (termasuk cek MX via DNS-over-HTTPS) sudah
 berjalan; pembuatan alias + rantai pemulihan (`POST /api/alias`,
@@ -31,6 +31,12 @@ hasil 200 `{status, ms, snippet}`), `enabled=1` hanya setelah tes 2xx (selain
 itu 409 `NEED_TEST`), `POST/GET /api/model_map` (alias `{provider}/{nama}`),
 dan `GET /v1/models` bebas kill switch yang hanya mengembalikan alias
 `enabled=1`. Mock provider smoke: `scripts/mock-provider.mjs` (port 8788).
+M9 probing & anomali (Fase 7) hidup: `POST /api/accounts/:id/probe`
+(`{status, ms, outcome}`), cron `*/15` memprobe akun `warm|active|cooling`
+yang provider-nya punya `health_url` + adapter enabled (maks 3 paralel per
+provider), transisi `cooling`/`recovered`/`dormant` dengan event & alert
+(`probe.cooling` warn, `probe.dormant` crit, `probe.latency` warn bila ≥ 20
+`requests` 1 jam dan p95 > 3× baseline 7 hari; Telegram menyusul Fase 15).
 Gateway `/v1` trafik masih stub: `router_enabled = 0`, `purge_enabled = 0`,
 `maintenance = 0` sejak awal. Semua error validasi kini 422 `VALIDATION`.
 
@@ -58,6 +64,7 @@ src/
   http/gateway.ts   # /v1/*   (Fase 6: GET /v1/models bebas kill switch; trafik lain 503 ROUTER_OFF / MAINTENANCE)
   modules/adapters.ts  # M12: CRUD adapter, validasi base_url/auth_style/auth_name/extra_headers/timeout_ms, testAdapter
   modules/model-map.ts # M12: model_map + alias enabled untuk /v1/models
+modules/probes.ts    # M9: probe akun, cron */15, cooling/recovered/dormant, alert latensi
   modules/accounts.ts  # tulis/baca akun, segel rahasia, transisi state, warmup, eligible, cron warmup
   modules/personas.ts  # CRUD persona + usage + proteksi hapus
   modules/providers.ts # CRUD provider + usage + proteksi hapus
@@ -201,3 +208,20 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
     `adapters.last_test_status` lewat `ALTER TABLE ... ADD COLUMN`); `GET /api/model_map`
     ditambahkan sebagai pelengkap `POST /api/model_map` (POST tidak punya cara membaca
     ulang). Alias wajib `{provider}/{nama}` dengan segmen provider = `provider_slug`.
+22. Perbaikan pasca-F6: index `ix_accounts_pick` (didefinisikan di
+    `001_init.sql` dan rebuild `003_accounts_warmup.sql`) di-rename menjadi
+    `idx_accounts_pick`; `003` menambah `idx_accounts_token ON accounts (token_expires_at)`;
+    `db-verify` mewajibkan keduanya (`PRAGMA index_list(accounts)`) dan EXPLAIN
+    §20 menjadi `SEARCH a USING INDEX idx_accounts_pick`. `PATCH /api/adapters/:slug`
+    mengosongkan `last_test_status` bila `base_url`/`auth_style`/`auth_name`/`extra_headers`
+    berubah (nilai berbeda), sehingga `enabled=1` sesudahnya (termasuk patch yang
+    sama) → 409 `NEED_TEST` sampai tes ulang. `GET /api/adapters/:slug` ditambahkan
+    sebagai pasangan DELETE (200 lalu 404).
+23. Fase 7 (M9) menambah `migrations/005_probes.sql` (`accounts.cooling_at`;
+    `probe_streak` sudah ada di 001/003), `src/modules/probes.ts`, rute
+    `POST /api/accounts/:id/probe`, dan `GET /health?code=&delay=` + `POST /refresh`
+    + `GET /__stats` di mock. Refresh 401 memakai `providers.refresh_url`
+    (POST `{refresh_token}`); seed masih `NULL` (TODO.md §1) sehingga tanpa
+    `refresh_url` 401 langsung dihitung gagal. Anomali latensi: baseline 7 hari
+    di luar 1 jam terakhir, p95 dihitung di Worker, dedupe satu alert aktif per
+    provider. `outcome` = `ok|recovered|throttled|misconfig|failed|cooling`.

@@ -7,6 +7,7 @@ import { api, v1 } from './http/router.js';
 import type { AppEnv } from './http/admin.js';
 import { handleInboundEmail } from './modules/mail.js';
 import { runWarmupCron } from './modules/accounts.js';
+import { runProbeCron } from './modules/probes.js';
 
 const app = new Hono<AppEnv>();
 
@@ -50,6 +51,10 @@ async function scheduled(controller: ScheduledController, env: Env): Promise<voi
   const result = await runWarmupCron(env.DB);
   if (result.warmed > 0 || result.activated > 0) {
     console.log('cron_warmup', JSON.stringify(result));
+  }
+  if (controller.cron === '*/15 * * * *') {
+    const probe = await runProbeCron(env);
+    console.log('cron_probe', JSON.stringify(probe));
   }
 }
 

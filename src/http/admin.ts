@@ -100,6 +100,7 @@ import {
   toPublicModelMap,
   type ModelTier,
 } from '../modules/model-map.js';
+import { probeAccountNow } from '../modules/probes.js';
 
 export type AppEnv = { Bindings: Env; Variables: { bodyBytes: Uint8Array } };
 
@@ -304,6 +305,13 @@ admin.patch('/accounts/:id', async (c) => {
   const account = await updateAccount(c.env.DB, id, patch);
   if (!account) throw new AppError('NOT_FOUND');
   return c.json({ account });
+});
+
+/** Fase 7 (M9): jalankan satu probe sekarang untuk akun ini. */
+admin.post('/accounts/:id/probe', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const result = await probeAccountNow(c.env, id);
+  return c.json(result);
 });
 
 /** Fase 5: satu-satunya rute manual transisi state (termasuk cooling/dormant). */
@@ -659,6 +667,14 @@ admin.post('/adapters', async (c) => {
     }
     throw error;
   }
+});
+
+admin.get('/adapters/:slug', async (c) => {
+  const slug = c.req.param('slug').toLowerCase();
+  if (!SLUG_RE.test(slug)) throw new AppError('VALIDATION', { field: 'slug' });
+  const row = await getAdapter(c.env.DB, slug);
+  if (!row) throw new AppError('NOT_FOUND');
+  return c.json({ adapter: toPublicAdapter(row) });
 });
 
 admin.patch('/adapters/:slug', async (c) => {

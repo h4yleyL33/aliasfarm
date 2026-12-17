@@ -94,6 +94,13 @@ function purgeFixtures(label) {
         ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f06-%'],
         ['DELETE FROM aliases WHERE provider_slug LIKE ?', 'f06-%'],
         ['DELETE FROM providers WHERE slug LIKE ?', 'f06-%'],
+        ['DELETE FROM requests WHERE provider_slug LIKE ?', 'f07-%'],
+        ['DELETE FROM alerts WHERE ref LIKE ?', 'f07-%'],
+        ['DELETE FROM events WHERE ref LIKE ?', 'f07-%'],
+        ['DELETE FROM model_map WHERE alias LIKE ?', 'f07-%'],
+        ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f07-%'],
+        ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f07-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f07-%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
@@ -364,7 +371,38 @@ const state = {
     adapterSlug: null,
     alias: null,
   },
+  f7: {
+    provider: 'f07-fixture',
+    parProvider: 'f07-par',
+    coolId: null,
+    okId: null,
+    throwId: null,
+    authId: null,
+    misId: null,
+    dormantId: null,
+    parIds: [],
+  },
 };
+
+async function setHealthCode(slug, code) {
+  const res = await patchJson(`/api/providers/${slug}`, { health_url: `${F6_MOCK_BASE}/health?code=${code}` });
+  expect(res.status === 200, `PATCH health_url ${slug} -> ${res.status} ${res.raw.slice(0, 200)}`);
+}
+
+async function enableMockAdapter(slug, baseUrl = F6_MOCK_BASE) {
+  const created = await postJson('/api/adapters', {
+    provider_slug: slug,
+    base_url: baseUrl,
+    auth_style: 'none',
+    extra_headers: { 'x-mock-ua': F6_MOCK_UA },
+    timeout_ms: 5000,
+  });
+  expect(created.status === 201, `buat adapter ${slug}: ${created.status} ${created.raw.slice(0, 200)}`);
+  const tested = await postJson(`/api/adapters/${slug}/test`, {});
+  expect(tested.status === 200 && tested.body?.status === 200, `test adapter ${slug}: ${tested.raw.slice(0, 200)}`);
+  const enabled = await patchJson(`/api/adapters/${slug}`, { enabled: true });
+  expect(enabled.status === 200, `enable adapter ${slug}: ${enabled.status} ${enabled.raw.slice(0, 200)}`);
+}
 
 try {
   const devVars = ensureDevVars();
@@ -1557,7 +1595,14 @@ try {
     expect(badUrl.status === 422 && badUrl.body?.detail?.field === 'base_url', `base_url http non-loopback salah: ${badUrl.status} ${badUrl.raw.slice(0, 200)}`);
     const badName = await postJson('/api/adapters', { ...base, auth_style: 'header', auth_name: '' });
     expect(badName.status === 422, `auth_name wajib header: ${badName.status} ${badName.raw.slice(0, 200)}`);
-    return `style=${badStyle.status} headers=${badHeaders.status} timeout=${badTimeout.status} url=${badUrl.status}`;
+    const many = Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`x-h${i}`, 'v']));
+    const tooMany = await postJson('/api/adapters', { ...base, extra_headers: JSON.stringify(many) });
+    expect(tooMany.status === 422 && tooMany.body?.detail?.field === 'extra_headers', `21 extra_headers harus 422: ${tooMany.status} ${tooMany.raw.slice(0, 200)}`);
+    const twenty = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`x-h${i}`, 'v']));
+    const okMany = await postJson('/api/adapters', { ...base, provider_slug: 'f06-twenty', extra_headers: JSON.stringify(twenty) });
+    // provider f06-twenty belum ada -> 422 provider_slug; yang diuji 20 pasangan lolos validasi extra_headers
+    expect(okMany.status === 422 && okMany.body?.detail?.field === 'provider_slug', `20 pasangan harus lolos validasi extra_headers: ${okMany.status} ${okMany.raw.slice(0, 200)}`);
+    return `style=${badStyle.status} headers=${badHeaders.status} timeout=${badTimeout.status} url=${badUrl.status} 21pair=${tooMany.status}`;
   });
 
   await check('F6 adapter: enabled=1 tanpa test -> 409 NEED_TEST; test tanpa UA -> 401; extra_headers benar -> test 200; enabled=1 -> 200', async () => {
@@ -1598,7 +1643,38 @@ try {
     expect(enabled.status === 200 && enabled.body?.adapter?.enabled === true, `enabled=1 gagal: ${enabled.status} ${enabled.raw.slice(0, 200)}`);
     const row2 = allSql("SELECT last_test_at, last_test_status, enabled FROM adapters WHERE provider_slug = 'f06-mock'")[0];
     expect(row2?.last_test_status === 200 && row2?.enabled === 1, `baris akhir salah: ${JSON.stringify(row2)}`);
-    return `test1=${t1.body.status} test2=${t2.body.status} enabled=1 ms2=${t2.body.ms} snippet2=${String(t2.body.snippet).slice(0, 40)}`;
+
+    // Perbaikan pasca-F6: perubahan base_url/auth_style/auth_name/extra_headers
+    // mengosongkan last_test_status; enabled=1 berikutnya wajib tes ulang.
+    const changed = await patchJson('/api/adapters/f06-mock', { extra_headers: { 'x-mock-ua': F6_MOCK_UA, 'x-extra': '1' } });
+    expect(changed.status === 200, `PATCH extra_headers ubah gagal: ${changed.status} ${changed.raw.slice(0, 200)}`);
+    expect(changed.body?.adapter?.last_test_status === null, `last_test_status harus NULL setelah kredensial berubah: ${changed.raw.slice(0, 200)}`);
+    const needAgain = await patchJson('/api/adapters/f06-mock', { enabled: true });
+    expect(needAgain.status === 409 && needAgain.body?.code === 'NEED_TEST', `enabled=1 setelah perubahan harus 409 NEED_TEST: ${needAgain.status} ${needAgain.raw.slice(0, 200)}`);
+    const t3 = await postJson('/api/adapters/f06-mock/test', {});
+    expect(t3.status === 200 && t3.body?.status === 200, `tes ulang harus 200: ${t3.raw.slice(0, 240)}`);
+    const reEnabled = await patchJson('/api/adapters/f06-mock', { enabled: true });
+    expect(reEnabled.status === 200 && reEnabled.body?.adapter?.enabled === true, `enabled ulang gagal: ${reEnabled.status} ${reEnabled.raw.slice(0, 200)}`);
+    const snippetBytes = Buffer.byteLength(String(t3.body.snippet), 'utf8');
+    expect(snippetBytes <= 200, `snippet > 200 byte: ${snippetBytes}`);
+    return `test1=${t1.body.status} test2=${t2.body.status} enabled=1 ms2=${t2.body.ms} after_patch=null need=409 retest=${t3.body.status} snippet_bytes=${snippetBytes}`;
+  });
+
+  await check('F6 DELETE /api/adapters/:slug -> 200 lalu GET -> 404', async () => {
+    const prov = await postJson('/api/providers', { slug: 'f06-del', name: 'F06 Delete' });
+    expect(prov.status === 201, `provider f06-del gagal: ${prov.status} ${prov.raw.slice(0, 200)}`);
+    const created = await postJson('/api/adapters', {
+      provider_slug: 'f06-del',
+      base_url: F6_MOCK_BASE,
+      auth_style: 'none',
+      timeout_ms: 5000,
+    });
+    expect(created.status === 201, `adapter f06-del gagal: ${created.status} ${created.raw.slice(0, 200)}`);
+    const del = await deleteJson('/api/adapters/f06-del');
+    expect(del.status === 200 && del.body?.deleted === true, `DELETE harus 200: ${del.status} ${del.raw.slice(0, 200)}`);
+    const after = await getJson('/api/adapters/f06-del');
+    expect(after.status === 404 && after.body?.code === 'NOT_FOUND', `GET setelah DELETE harus 404: ${after.status} ${after.raw.slice(0, 200)}`);
+    return `delete=${del.status} get_after=${after.status}`;
   });
 
   await check('F6 POST /api/model_map: 201, duplikat 409, tier invalid 422, alias salah 422', async () => {
@@ -1662,6 +1738,186 @@ try {
     const after = allSql("SELECT key, value FROM settings WHERE key IN ('router_enabled','purge_enabled','maintenance') ORDER BY key");
     expect(JSON.stringify(after) === JSON.stringify(before), `settings berubah: ${JSON.stringify(after)}`);
     return `status=${res.status} ids=${ids.join(',')} router_enabled=${flag.router_enabled}`;
+  });
+
+  // ================= Fase 7 — M9 probing & anomali =================
+
+  const f7Providers = ['f07-ok', 'f07-cool', 'f07-429', 'f07-401', 'f07-403', 'f07-dorm', 'f07-par'];
+  const f7Account = async (provider, suffix, state = 'active') => {
+    const created = await postJson('/api/accounts', {
+      alias: `f07-${suffix}@f07.test`,
+      provider_slug: provider,
+      email: `f07-${suffix}@f07.test`,
+      state,
+    });
+    expect(created.status === 201, `buat akun f07-${suffix}: ${created.status} ${created.raw.slice(0, 200)}`);
+    return created.body.account.id;
+  };
+
+  await check('F7 fixture: 7 provider + adapter enabled + akun uji siap', async () => {
+    const defs = [
+      ['f07-ok', '/health?code=200', null],
+      ['f07-cool', '/health?code=500', null],
+      ['f07-429', '/health?code=429', null],
+      ['f07-401', '/health?code=401', `${F6_MOCK_BASE}/refresh`],
+      ['f07-403', '/health?code=403', null],
+      ['f07-dorm', '/health?code=403', null],
+      ['f07-par', '/health?delay=400', null],
+    ];
+    for (const [slug, path, refreshUrl] of defs) {
+      const prov = await postJson('/api/providers', {
+        slug,
+        name: `F07 ${slug}`,
+        health_url: `${F6_MOCK_BASE}${path}`,
+        ...(refreshUrl ? { refresh_url: refreshUrl } : {}),
+      });
+      expect(prov.status === 201, `provider ${slug}: ${prov.status} ${prov.raw.slice(0, 200)}`);
+      await enableMockAdapter(slug);
+    }
+    state.f7.okId = await f7Account('f07-ok', 'ok');
+    state.f7.coolId = await f7Account('f07-cool', 'cool');
+    state.f7.throwId = await f7Account('f07-429', 'throw');
+    state.f7.authId = await f7Account('f07-401', 'auth');
+    state.f7.misId = await f7Account('f07-403', 'mis');
+    state.f7.dormantId = await f7Account('f07-dorm', 'dorm');
+    for (let i = 0; i < 5; i += 1) state.f7.parIds.push(await f7Account('f07-par', `par${i}`));
+    return `providers=${f7Providers.length} akun=${2 + Object.keys(state.f7).length - 1}`;
+  });
+
+  await check('F7 POST /api/accounts/:id/probe code=200 -> health=ok, probe_streak naik, last_checked terisi', async () => {
+    const p1 = await postJson(`/api/accounts/${state.f7.okId}/probe`, {});
+    expect(p1.status === 200 && p1.body?.status === 200 && typeof p1.body?.ms === 'number', `probe1: ${p1.status} ${p1.raw.slice(0, 200)}`);
+    expect(p1.body?.outcome === 'ok', `outcome1: ${p1.raw.slice(0, 200)}`);
+    const p2 = await postJson(`/api/accounts/${state.f7.okId}/probe`, {});
+    expect(p2.status === 200 && p2.body?.outcome === 'ok', `probe2: ${p2.raw.slice(0, 200)}`);
+    const row = allSql('SELECT health, fail_count, probe_streak, last_checked FROM accounts WHERE id = ?', [state.f7.okId])[0];
+    expect(row?.health === 'ok' && row?.fail_count === 0 && row?.probe_streak === 2 && typeof row?.last_checked === 'string', `baris setelah 200: ${JSON.stringify(row)}`);
+    return `p1=${p1.body.status}/${p1.body.outcome} p2=${p2.body.status}/${p2.body.outcome} health=${row.health} streak=${row.probe_streak}`;
+  });
+
+  await check('F7 3x probe code=500 -> cooling, cooling_at & cooldown_until terisi, event probe.cooling, 1 alert warn', async () => {
+    runSql('DELETE FROM alerts WHERE ref = ?', ['f07-cool@f07.test']);
+    runSql("DELETE FROM events WHERE ref = ? AND kind = 'probe.cooling'", ['f07-cool@f07.test']);
+    const results = [];
+    for (let i = 0; i < 3; i += 1) {
+      const res = await postJson(`/api/accounts/${state.f7.coolId}/probe`, {});
+      expect(res.status === 200, `probe500 #${i + 1}: ${res.status} ${res.raw.slice(0, 200)}`);
+      results.push(`${res.body.status}:${res.body.outcome}`);
+    }
+    const row = allSql('SELECT state, health, fail_count, probe_streak, cooling_at, cooldown_until FROM accounts WHERE id = ?', [state.f7.coolId])[0];
+    expect(row?.state === 'cooling', `state harus cooling: ${JSON.stringify(row)}`);
+    expect(typeof row?.cooling_at === 'string' && typeof row?.cooldown_until === 'string', `cooling_at/cooldown_until kosong: ${JSON.stringify(row)}`);
+    const ev = allSql("SELECT COUNT(*) AS n FROM events WHERE ref = ? AND kind = 'probe.cooling'", ['f07-cool@f07.test'])[0];
+    expect(ev?.n === 1, `event probe.cooling harus 1, dapat ${ev?.n}`);
+    const alerts = allSql("SELECT kind, severity FROM alerts WHERE ref = ? AND kind = 'probe.cooling'", ['f07-cool@f07.test']);
+    expect(alerts.length === 1 && alerts[0].severity === 'warn', `alert cooling harus 1 warn: ${JSON.stringify(alerts)}`);
+    return `${results.join(',')} state=${row.state} cooling_at=${row.cooling_at} cooldown_until=${row.cooldown_until} alerts=${alerts.length}`;
+  });
+
+  await check('F7 probe 200 saat cooling -> active, cooling_at NULL, event probe.recovered', async () => {
+    await setHealthCode('f07-cool', 200);
+    const res = await postJson(`/api/accounts/${state.f7.coolId}/probe`, {});
+    expect(res.status === 200 && res.body?.status === 200, `probe recovery: ${res.status} ${res.raw.slice(0, 200)}`);
+    expect(res.body?.outcome === 'recovered', `outcome recovery: ${res.raw.slice(0, 200)}`);
+    const row = allSql('SELECT state, health, cooling_at, fail_count, probe_streak FROM accounts WHERE id = ?', [state.f7.coolId])[0];
+    expect(row?.state === 'active' && row?.cooling_at === null && row?.health === 'ok' && row?.fail_count === 0, `baris recovery: ${JSON.stringify(row)}`);
+    const ev = allSql("SELECT COUNT(*) AS n FROM events WHERE ref = ? AND kind = 'probe.recovered'", ['f07-cool@f07.test'])[0];
+    expect(ev?.n === 1, `event probe.recovered harus 1: ${ev?.n}`);
+    return `outcome=${res.body.outcome} state=${row.state} cooling_at=${row.cooling_at} streak=${row.probe_streak}`;
+  });
+
+  await check('F7 probe code=429 -> cooldown_until +15 menit, health tetap ok, fail_count tetap, event probe.throttled', async () => {
+    runSql('UPDATE accounts SET fail_count = 2, health = ?, cooldown_until = NULL WHERE id = ?', ['ok', state.f7.throwId]);
+    const res = await postJson(`/api/accounts/${state.f7.throwId}/probe`, {});
+    expect(res.status === 200 && res.body?.status === 429 && res.body?.outcome === 'throttled', `probe 429: ${res.status} ${res.raw.slice(0, 200)}`);
+    const row = allSql('SELECT health, fail_count, cooldown_until FROM accounts WHERE id = ?', [state.f7.throwId])[0];
+    expect(row?.health === 'ok' && row?.fail_count === 2 && typeof row?.cooldown_until === 'string', `baris 429: ${JSON.stringify(row)}`);
+    const ev = allSql("SELECT COUNT(*) AS n FROM events WHERE ref = ? AND kind = 'probe.throttled'", ['f07-throw@f07.test'])[0];
+    expect(ev?.n === 1, `event probe.throttled harus 1: ${ev?.n}`);
+    return `cooldown_until=${row.cooldown_until} health=${row.health} fail_count=${row.fail_count} event=${ev.n}`;
+  });
+
+  await check('F7 probe code=401 -> refresh dipanggil tepat sekali, tetap 401 -> fail_count naik', async () => {
+    runSql('UPDATE accounts SET fail_count = 0, health = ?, access_token = ?, refresh_token = ? WHERE id = ?', ['unknown', 'tok-a', 'ref-a', state.f7.authId]);
+    await fetch(`${F6_MOCK_BASE}/__stats?reset=1`);
+    const res = await postJson(`/api/accounts/${state.f7.authId}/probe`, {});
+    expect(res.status === 200 && res.body?.status === 401, `probe 401: ${res.status} ${res.raw.slice(0, 200)}`);
+    const stats = await (await fetch(`${F6_MOCK_BASE}/__stats`)).json();
+    expect(stats.refresh_calls === 1, `refresh harus dipanggil 1x, dapat ${stats.refresh_calls}`);
+    const row = allSql('SELECT fail_count, probe_streak, state FROM accounts WHERE id = ?', [state.f7.authId])[0];
+    expect(row?.fail_count === 1 && row?.probe_streak === 0 && row?.state === 'active', `baris 401: ${JSON.stringify(row)}`);
+    return `status=${res.body.status} outcome=${res.body.outcome} refresh_calls=${stats.refresh_calls} fail_count=${row.fail_count}`;
+  });
+
+  await check('F7 probe code=403 -> health=unknown, event probe.misconfig, tidak cooling', async () => {
+    runSql('UPDATE accounts SET health = ?, fail_count = 0 WHERE id = ?', ['ok', state.f7.misId]);
+    const res = await postJson(`/api/accounts/${state.f7.misId}/probe`, {});
+    expect(res.status === 200 && res.body?.status === 403 && res.body?.outcome === 'misconfig', `probe 403: ${res.status} ${res.raw.slice(0, 200)}`);
+    const row = allSql('SELECT state, health, fail_count FROM accounts WHERE id = ?', [state.f7.misId])[0];
+    expect(row?.health === 'unknown' && row?.state === 'active' && row?.fail_count === 0, `baris 403: ${JSON.stringify(row)}`);
+    const ev = allSql("SELECT COUNT(*) AS n FROM events WHERE ref = ? AND kind = 'probe.misconfig'", ['f07-mis@f07.test'])[0];
+    expect(ev?.n === 1, `event probe.misconfig harus 1: ${ev?.n}`);
+    return `outcome=${res.body.outcome} health=${row.health} state=${row.state} event=${ev.n}`;
+  });
+
+  await check('F7 cooling_at = now-8 hari -> cron -> dormant, event probe.dormant, alert crit', async () => {
+    const moved = await transition(state.f7.dormantId, 'cooling', 'smoke_f07');
+    expect(moved.status === 200, `transisi ke cooling: ${moved.status} ${moved.raw.slice(0, 200)}`);
+    runSql("UPDATE accounts SET cooling_at = datetime('now', '-8 days'), cooldown_until = datetime('now', '-8 days') WHERE id = ?", [state.f7.dormantId]);
+    runSql('DELETE FROM alerts WHERE ref = ?', ['f07-dorm@f07.test']);
+    const cron = await runCron('*/15 * * * *');
+    expect(cron.status === 200, `cron */15: ${cron.status} ${cron.raw.slice(0, 200)}`);
+    const row = allSql('SELECT state, cooling_at FROM accounts WHERE id = ?', [state.f7.dormantId])[0];
+    expect(row?.state === 'dormant', `state harus dormant: ${JSON.stringify(row)}`);
+    const ev = allSql("SELECT COUNT(*) AS n FROM events WHERE ref = ? AND kind = 'probe.dormant'", ['f07-dorm@f07.test'])[0];
+    expect(ev?.n === 1, `event probe.dormant harus 1: ${ev?.n}`);
+    const alerts = allSql("SELECT kind, severity FROM alerts WHERE ref = ? AND kind = 'probe.dormant'", ['f07-dorm@f07.test']);
+    expect(alerts.length === 1 && alerts[0].severity === 'crit', `alert dormant harus 1 crit: ${JSON.stringify(alerts)}`);
+    return `state=${row.state} event=${ev.n} alert=${alerts[0]?.severity}`;
+  });
+
+  await check('F7 5 probe paralel lewat cron -> max inflight health per provider <= 3', async () => {
+    await fetch(`${F6_MOCK_BASE}/__stats?reset=1`);
+    const cron = await runCron('*/15 * * * *');
+    expect(cron.status === 200, `cron paralel: ${cron.status} ${cron.raw.slice(0, 200)}`);
+    const stats = await (await fetch(`${F6_MOCK_BASE}/__stats`)).json();
+    expect(stats.max_health_inflight <= 3 && stats.max_health_inflight >= 1, `max inflight ${stats.max_health_inflight} harus <= 3`);
+    const rows = allSql("SELECT probe_streak FROM accounts WHERE provider_slug = 'f07-par' ORDER BY id");
+    expect(rows.length === 5 && rows.every((r) => r.probe_streak >= 1), `5 akun par harus terprobe: ${JSON.stringify(rows)}`);
+    return `health_calls=${stats.health_calls} max_inflight=${stats.max_health_inflight} akun_par=${rows.length}`;
+  });
+
+  await check('F7 anomali latensi: >= 20 request 1 jam, p95 > 3x baseline -> 1 alert probe.latency; kosong -> tanpa error', async () => {
+    // Provider f07-ok: baseline 7 hari (p95 = 100ms) + 20 request terbaru (p95 = 1000ms).
+    for (let i = 0; i < 10; i += 1) {
+      runSql(
+        "INSERT INTO requests (provider_slug, attempt, status, latency_ms, ts) VALUES ('f07-ok', 1, 200, ?, datetime('now', '-2 days'))",
+        [100],
+      );
+      runSql(
+        "INSERT INTO requests (provider_slug, attempt, status, latency_ms, ts) VALUES ('f07-ok', 1, 200, ?, datetime('now', '-10 minutes'))",
+        [1000],
+      );
+      runSql(
+        "INSERT INTO requests (provider_slug, attempt, status, latency_ms, ts) VALUES ('f07-ok', 1, 200, ?, datetime('now', '-10 minutes'))",
+        [1000],
+      );
+    }
+    runSql("DELETE FROM alerts WHERE dedupe_key = 'probe.latency' AND ref = 'f07-ok'");
+    const cron = await runCron('*/15 * * * *');
+    expect(cron.status === 200, `cron latensi: ${cron.status} ${cron.raw.slice(0, 200)}`);
+    const alerts = allSql("SELECT kind, severity, dedupe_key, ref, body FROM alerts WHERE dedupe_key = 'probe.latency' AND ref = 'f07-ok'");
+    expect(alerts.length === 1 && alerts[0].severity === 'warn', `alert latensi: ${JSON.stringify(alerts)}`);
+    const body = JSON.parse(alerts[0].body);
+    expect(body.p95_ms_1h === 1000 && body.p95_ms_baseline === 100, `body latensi: ${alerts[0].body}`);
+    // Tanpa requests untuk provider lain -> cron tetap sukses (dibuktikan status 200 di atas).
+    return `alert=${alerts.length} severity=${alerts[0].severity} dedupe=${alerts[0].dedupe_key} p95_1h=${body.p95_ms_1h} p95_base=${body.p95_ms_baseline}`;
+  });
+
+  await check('F7 POST /api/accounts/:id/probe akun tak ada -> 404', async () => {
+    const res = await postJson('/api/accounts/999999/probe', {});
+    expect(res.status === 404 && res.body?.code === 'NOT_FOUND', `probe akun hilang: ${res.status} ${res.raw.slice(0, 200)}`);
+    return `status=${res.status}`;
   });
 
   await check('F6 GET /api/adapters memuat last_test_at & last_test_status; envelope error konsisten (error boolean, message string)', async () => {
@@ -1743,7 +1999,7 @@ try {
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 
-console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6) =====');
+console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7) =====');
 for (const [index, result] of results.entries()) {
   console.log(`${result.ok ? 'PASS' : 'FAIL'} [${index + 1}] ${result.name}`);
   console.log(`     -> ${String(result.detail).split('\n')[0]}`);

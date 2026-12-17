@@ -234,8 +234,18 @@ export async function updateAdapter(
     throw new AppError('VALIDATION', { field: 'auth_name' });
   }
 
+  // Perubahan kredensial/endpoint membatalkan hasil tes lama: last_test_status
+  // dikosongkan sehingga adapter wajib dites ulang sebelum enabled=1.
+  const credentialFields = ['base_url', 'auth_style', 'auth_name', 'extra_headers'] as const;
+  let credentialsChanged = false;
+  for (const field of credentialFields) {
+    if (!(field in patch)) continue;
+    const incoming = (patch[field] ?? null) as string | null;
+    if ((existing[field] ?? null) !== incoming) credentialsChanged = true;
+  }
+
   if (patch.enabled === true) {
-    const status = existing.last_test_status;
+    const status = credentialsChanged ? null : existing.last_test_status;
     const ok = typeof status === 'number' && status >= 200 && status < 300;
     if (!ok) throw new AppError('NEED_TEST', { last_test_status: status });
   }
@@ -249,6 +259,7 @@ export async function updateAdapter(
     if (typeof value === 'boolean') values.push(value ? 1 : 0);
     else values.push(value ?? null);
   }
+  if (credentialsChanged) assignments.push('last_test_status = NULL');
   if (assignments.length > 0) {
     await db
       .prepare(`UPDATE adapters SET ${assignments.join(', ')} WHERE provider_slug = ?`)

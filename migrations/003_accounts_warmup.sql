@@ -1,4 +1,4 @@
--- Fase 5 (M8): warmup_day boleh > 7 (cron warm->active saat warmup_day > 7)
+﻿-- Fase 5 (M8): warmup_day boleh > 7 (cron warm->active saat warmup_day > 7)
 -- dan daily_quota boleh NULL (NULL berarti kuota efektif 0 / tidak eligible).
 -- SQLite tidak bisa mengubah CHECK / NOT NULL lewat ALTER TABLE, jadi tabel
 -- dibangun ulang lalu data disalin. Tidak ada FK yang mengarah ke accounts.
@@ -70,7 +70,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_accounts_persona
   ON accounts (provider_slug, persona_id)
   WHERE persona_id IS NOT NULL;
 
-CREATE INDEX IF NOT EXISTS ix_accounts_pick
+CREATE INDEX IF NOT EXISTS idx_accounts_pick
   ON accounts (provider_slug, state, health, used_today);
 CREATE INDEX IF NOT EXISTS ix_accounts_probe
   ON accounts (state, health, last_checked);
@@ -78,3 +78,5 @@ CREATE INDEX IF NOT EXISTS ix_accounts_provider ON accounts (provider_slug, stat
 CREATE INDEX IF NOT EXISTS ix_accounts_cooldown ON accounts (cooldown_until);
 -- Pra-Fase 6: index antrean "due" (lifecycle/warmup berikutnya per state).
 CREATE INDEX IF NOT EXISTS idx_accounts_due ON accounts (state, warmup_day, last_checked);
+-- Pra-Fase 7: antrean token yang akan kedaluwarsa.
+CREATE INDEX IF NOT EXISTS idx_accounts_token ON accounts (token_expires_at);
