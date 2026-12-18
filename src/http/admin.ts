@@ -131,6 +131,7 @@ import { closeIncident, createIncident, listIncidents } from '../modules/inciden
 import {
   DEFAULT_COOLDOWN_MINUTES,
   MAX_COOLDOWN_MINUTES,
+  MIN_COOLDOWN_MINUTES,
   assignAssets,
   createCard,
   createPhone,
@@ -149,6 +150,7 @@ import {
   type CardInput,
   type PhoneInput,
 } from '../modules/assets.js';
+import { addCredit, burnReport, creditHistory, lowCreditReport } from '../modules/credits.js';
 import {
   COHORT_CSV_HEADER,
   COST_CSV_HEADER,
@@ -1347,7 +1349,7 @@ function parseCardCreate(body: Json): CardInput {
   const exp_year = requireInt(body, 'exp_year', { min: new Date().getUTCFullYear(), max: 2200 });
   const max_uses = optionalIntOrNull(body, 'max_uses', { min: 1, max: 1_000_000 }) ?? null;
   const cooldown_minutes =
-    optionalInt(body, 'cooldown_minutes', { min: 0, max: MAX_COOLDOWN_MINUTES }) ?? DEFAULT_COOLDOWN_MINUTES;
+    optionalInt(body, 'cooldown_minutes', { min: MIN_COOLDOWN_MINUTES, max: MAX_COOLDOWN_MINUTES }) ?? DEFAULT_COOLDOWN_MINUTES;
   const notes = optionalString(body, 'notes', { max: 500 }) ?? null;
   return { label, last4, bin, exp_month, exp_year, max_uses, cooldown_minutes, notes };
 }
@@ -1374,7 +1376,7 @@ function parseCardPatch(body: Json): Partial<CardInput> {
   }
   if ('max_uses' in body) patch.max_uses = optionalIntOrNull(body, 'max_uses', { min: 1, max: 1_000_000 }) ?? null;
   if ('cooldown_minutes' in body) {
-    patch.cooldown_minutes = requireInt(body, 'cooldown_minutes', { min: 0, max: MAX_COOLDOWN_MINUTES });
+    patch.cooldown_minutes = requireInt(body, 'cooldown_minutes', { min: MIN_COOLDOWN_MINUTES, max: MAX_COOLDOWN_MINUTES });
   }
   if ('notes' in body) patch.notes = optionalString(body, 'notes', { max: 500 }) ?? null;
   return patch;
@@ -1387,7 +1389,7 @@ function parsePhoneCreate(body: Json): PhoneInput {
   const provider = optionalString(body, 'provider', { max: 40 }) ?? null;
   const max_uses = optionalIntOrNull(body, 'max_uses', { min: 1, max: 1_000_000 }) ?? null;
   const cooldown_minutes =
-    optionalInt(body, 'cooldown_minutes', { min: 0, max: MAX_COOLDOWN_MINUTES }) ?? DEFAULT_COOLDOWN_MINUTES;
+    optionalInt(body, 'cooldown_minutes', { min: MIN_COOLDOWN_MINUTES, max: MAX_COOLDOWN_MINUTES }) ?? DEFAULT_COOLDOWN_MINUTES;
   return { label, e164, provider, max_uses, cooldown_minutes };
 }
 
@@ -1402,7 +1404,7 @@ function parsePhonePatch(body: Json): Partial<PhoneInput> {
   if ('provider' in body) patch.provider = optionalString(body, 'provider', { max: 40 }) ?? null;
   if ('max_uses' in body) patch.max_uses = optionalIntOrNull(body, 'max_uses', { min: 1, max: 1_000_000 }) ?? null;
   if ('cooldown_minutes' in body) {
-    patch.cooldown_minutes = requireInt(body, 'cooldown_minutes', { min: 0, max: MAX_COOLDOWN_MINUTES });
+    patch.cooldown_minutes = requireInt(body, 'cooldown_minutes', { min: MIN_COOLDOWN_MINUTES, max: MAX_COOLDOWN_MINUTES });
   }
   return patch;
 }
@@ -1486,6 +1488,32 @@ admin.post('/accounts/:id/assign', async (c) => {
   if (cardId === undefined && phoneId === undefined) throw new AppError('VALIDATION', { field: 'body' });
   const result = await assignAssets(c.env.DB, id, { card_id: cardId, phone_id: phoneId });
   return c.json(result);
+});
+
+// ---------- M7: ledger kredit (Fase 19) ----------
+
+admin.post('/accounts/:id/credits', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const body = readJsonObject(c.get('bodyBytes'));
+  const delta = requireInt(body, 'delta', { min: -1_000_000_000, max: 1_000_000_000 });
+  const reason = requireString(body, 'reason', { min: 1, max: 120 });
+  const result = await addCredit(c.env.DB, id, delta, reason);
+  return c.json(result);
+});
+
+admin.get('/accounts/:id/credits', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  return c.json(await creditHistory(c.env.DB, id));
+});
+
+admin.get('/accounts/:id/burn', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  return c.json(await burnReport(c.env.DB, id));
+});
+
+admin.get('/report/low', async (c) => {
+  const accounts = await lowCreditReport(c.env.DB);
+  return c.json({ accounts, count: accounts.length });
 });
 
 // ---------- M17: laporan (Fase 17) ----------

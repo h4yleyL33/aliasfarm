@@ -326,8 +326,9 @@ Fase 18 (M6 kartu & telepon):
 - `src/modules/assets.ts` + rute admin (Bearer `API_KEY`):
   - `POST /api/cards {label, last4, bin?, exp_month, exp_year, max_uses?,
     cooldown_minutes?, notes?}` — `last4` tepat 4 digit, `exp_month` 1..12,
-    `exp_year` >= tahun berjalan (UTC), `cooldown_minutes` 0..10080 (default
-    60); field gagal → `422 VALIDATION` dengan `detail.field`.
+    `exp_year` >= tahun berjalan (UTC), `cooldown_minutes` 1..10080 (default
+    60; 0 dan 10081 ditolak); field gagal → `422 VALIDATION` dengan
+    `detail.field`.
   - `GET /api/cards` → `{cards, count}` dengan `usable` (boolean) dan
     `reason` (`expired`/`exhausted`/`cooldown`/null); `PATCH /api/cards/:id`,
     `DELETE /api/cards/:id` (akun yang memakai kartu di-reset `card_id=NULL`).
@@ -335,13 +336,38 @@ Fase 18 (M6 kartu & telepon):
     — `e164` wajib format `+<kode><nomor>` (`^\+[1-9]\d{6,14}$`); `GET
     /api/phones`, `PATCH /api/phones/:id`, `DELETE /api/phones/:id` (reset
     `phone_id=NULL`).
-  - `POST /api/accounts/:id/assign {card_id?, phone_id?}` — menaikkan `uses`
-    dan menyetel `cooldown_until = now + cooldown_minutes`, mengisi
-    `accounts.card_id`/`phone_id`; menolak `409 ASSET_EXHAUSTED` bila kartu
-    kedaluwarsa, `uses >= max_uses`, atau masih cooldown.
+  - Migrasi `016_asset_assign_count.sql` mengganti nama `uses` menjadi
+    `assign_count` di `cards` dan `phones` (dipakai semua rute/response).
+  - `POST /api/accounts/:id/assign {card_id?, phone_id?}` — menaikkan
+    `assign_count` dan menyetel `cooldown_until = now + cooldown_minutes`,
+    mengisi `accounts.card_id`/`phone_id` (boleh keduanya sekaligus);
+    `card_id`/`phone_id` yang tidak ada → `404 NOT_FOUND`; kartu kedaluwarsa
+    → `409 ASSET_EXPIRED` (terpisah); `assign_count >= max_uses` atau masih
+    cooldown → `409 ASSET_EXHAUSTED`.
   - `GET /api/accounts/:id/assign` → `{account_id, cards, phones}` saran yang
-    `usable`, urut `uses` paling sedikit lalu `id`; kartu kedaluwarsa tidak
-    pernah masuk.
+    `usable`, urut `assign_count` paling sedikit lalu `id`; kartu kedaluwarsa
+    tidak pernah masuk.
+
+Fase 19 (M7 ledger kredit):
+
+- Migrasi `017_credits_m19.sql`: `accounts.credit_balance INTEGER NOT NULL
+  DEFAULT 0`; `credits_ledger` dibangun ulang dengan `id INTEGER PRIMARY KEY
+  AUTOINCREMENT` + kolom `account_id, delta, reason, balance_after,
+  created_at` dan indeks `account_id` (`ix_credits_ledger_account_id`).
+- `src/modules/credits.ts` + rute admin (Bearer `API_KEY`):
+  - `POST /api/accounts/:id/credits {delta, reason}` — menghitung saldo baru,
+    menulis satu entri ledger + memperbarui `accounts.credit_balance`; hasil
+    < 0 ditolak `409 INSUFFICIENT_CREDIT` tanpa entri baru kecuali
+    `reason = "adjust"`.
+  - `GET /api/accounts/:id/credits` → `{account_id, credit_balance, entries,
+    count}` riwayat urut `id`.
+  - `GET /api/accounts/:id/burn` → laju 7 hari: `total_delta_negatif` (jumlah
+    delta negatif), `rate_per_day = |total|/7`, `days_until_zero` (null bila
+    laju 0; 0 bila saldo <= 0).
+  - `GET /api/report/low` → akun `credit_balance = 0` dengan provider
+    `trial_kind = 'throwaway'` (durable tidak ikut).
+- Kode error baru `INSUFFICIENT_CREDIT` (409) dan `ASSET_EXPIRED` (409).
+  Bukti di `docs/acceptance/F19.md`.
 
 ## Perintah
 
@@ -378,7 +404,8 @@ src/
   modules/backup.ts    # M18: backup inc/full + manifest sha256, export/import JSON, retensi, drill
   modules/metrics.ts   # M17: rollup metrik 1h/1d (p50/p95 nearest-rank non-cached), retensi requests/metrics
   modules/reports.ts   # M17: laporan cohort & biaya token, ekspor CSV tanpa BOM
-  modules/assets.ts    # M6: kartu & telepon, status usable, saran, assign uses/cooldown
+  modules/assets.ts    # M6: kartu & telepon, status usable, saran, assign assign_count/cooldown
+  modules/credits.ts   # M7: ledger kredit, burn 7 hari, report low throwaway
   modules/probes.ts    # M9: probe akun, cron */15, cooling/recovered/dormant, alert latensi
   modules/accounts.ts  # tulis/baca akun, segel rahasia, transisi state, warmup, eligible, cron warmup
   modules/personas.ts  # CRUD persona + usage + proteksi hapus
@@ -721,3 +748,14 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
     (default 60), `409 ASSET_EXHAUSTED` untuk habis/cooldown/kedaluwarsa;
     (e) hapus kartu/telepon me-reset `card_id`/`phone_id` akun ke NULL;
     (f) migrasi 015. Bukti di `docs/acceptance/F18.md`.
+36. Penutupan Fase 18 + Fase 19 (M7 ledger kredit): (a) kartu kedaluwarsa →
+    `409 ASSET_EXPIRED`, terpisah dari `ASSET_EXHAUSTED`; (b) `uses` diganti
+    `assign_count` (migrasi 016); (c) `cooldown_minutes` valid 1..10080;
+    (d) assign `card_id` tak ada → 404, assign kartu+telepon sekaligus 200,
+    DELETE kartu di 2 akun me-reset keduanya; (e) migrasi 017 menambah
+    `accounts.credit_balance` + `credits_ledger.id` AUTOINCREMENT + indeks
+    `account_id`; (f) mutasi kredit menolak saldo negatif dengan
+    `409 INSUFFICIENT_CREDIT` kecuali `reason=adjust`, `credit_balance`
+    selalu = `balance_after` entri terakhir; (g) `/burn` memakai total delta
+    negatif 7 hari; `/api/report/low` hanya throwaway saldo 0. Bukti di
+    `docs/acceptance/F19.md`.

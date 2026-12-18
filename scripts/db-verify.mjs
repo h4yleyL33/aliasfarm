@@ -227,6 +227,42 @@ for (const required of ['ux_accounts_persona', 'idx_accounts_pick', 'idx_account
   );
 }
 
+// Fase 19: ledger kredit (id + kolom + indeks account_id) & accounts.credit_balance.
+{
+  const cols = db.prepare('PRAGMA table_info(credits_ledger)').all();
+  const names = cols.map((c) => c.name);
+  const pk = cols.filter((c) => c.pk > 0).map((c) => c.name);
+  const required = ['id', 'account_id', 'delta', 'reason', 'balance_after', 'created_at'];
+  const idx = db
+    .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='credits_ledger'")
+    .all()
+    .map((r) => r.name);
+  const shapeOk = required.every((n) => names.includes(n)) && pk.length === 1 && pk[0] === 'id';
+  const idxOk = idx.includes('ix_credits_ledger_account_id');
+  line(
+    `cek tabel credits_ledger (F19) -> ${
+      shapeOk && idxOk
+        ? `ADA (PK=${pk.join(',')}, id/account_id/delta/reason/balance_after/created_at + indeks account_id)`
+        : fail('credits_ledger', JSON.stringify(cols) + ' idx=' + JSON.stringify(idx))
+    }`,
+  );
+  const accCols = db.prepare('PRAGMA table_info(accounts)').all().map((c) => c.name);
+  line(
+    `cek accounts.credit_balance (F19) -> ${
+      accCols.includes('credit_balance') ? 'ADA' : fail('accounts.credit_balance', JSON.stringify(accCols))
+    }`,
+  );
+  const cardCols = db.prepare('PRAGMA table_info(cards)').all().map((c) => c.name);
+  const phoneCols = db.prepare('PRAGMA table_info(phones)').all().map((c) => c.name);
+  line(
+    `cek assign_count cards/phones (F18) -> ${
+      cardCols.includes('assign_count') && phoneCols.includes('assign_count') && !cardCols.includes('uses') && !phoneCols.includes('uses')
+        ? 'ADA (uses sudah diganti assign_count)'
+        : fail('assign_count', JSON.stringify({ cardCols, phoneCols }))
+    }`,
+  );
+}
+
 // ---------- D. seed idempoten ----------
 
 line('');

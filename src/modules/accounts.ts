@@ -64,6 +64,7 @@ export interface AccountDbRow {
   used_today: number;
   used_total: number;
   cooldown_until: string | null;
+  credit_balance: number;
   created_at: string;
   inflight?: number;
   last_used?: string | null;
@@ -86,6 +87,7 @@ export interface PublicAccount {
   used_today: number;
   used_total: number;
   cooldown_until: string | null;
+  credit_balance: number;
   created_at: string;
   has_password: boolean;
   has_totp: boolean;
@@ -119,6 +121,7 @@ const SAFE_COLUMN_LIST = [
   'used_today',
   'used_total',
   'cooldown_until',
+  'credit_balance',
   'created_at',
 ];
 const SAFE_COLUMNS = SAFE_COLUMN_LIST.join(', ');
@@ -139,6 +142,7 @@ export function toPublicAccount(row: AccountDbRow): PublicAccount {
     used_today: row.used_today,
     used_total: row.used_total,
     cooldown_until: row.cooldown_until,
+    credit_balance: row.credit_balance ?? 0,
     created_at: row.created_at,
     has_password: row.password_ct !== null && row.password_iv !== null,
     has_totp: row.totp_secret_ct !== null && row.totp_secret_iv !== null,

@@ -180,6 +180,11 @@ function purgeFixtures(label) {
         ['DELETE FROM cards WHERE label LIKE ?', 'f18-%'],
         ['DELETE FROM phones WHERE label LIKE ?', 'f18-%'],
         ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f18-%'],
+        // Fase 19: ledger kredit fixtures.
+        ['DELETE FROM credits_ledger WHERE account_id IN (SELECT id FROM accounts WHERE alias LIKE ?)', 'f19-%'],
+        ['DELETE FROM accounts WHERE alias LIKE ?', 'f19-%'],
+        ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f19-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f19-%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
@@ -5232,33 +5237,46 @@ try {
     );
     return allSql("SELECT id FROM accounts WHERE alias = 'f18-acc@f18.test'")[0]?.id;
   })();
+  const f18Acc2Id = (() => {
+    runSql(
+      `INSERT INTO accounts (alias, provider_slug, email, state)
+       VALUES ('f18-acc2@f18.test', 'f18-p', 'f18-acc2@example.com', 'active')`,
+    );
+    return allSql("SELECT id FROM accounts WHERE alias = 'f18-acc2@f18.test'")[0]?.id;
+  })();
 
-  await check('F18 validasi: last4 bukan 4 digit, exp_month 13, e164 salah -> 422 field masing-masing', async () => {
+  await check('F18 validasi: last4 bukan 4 digit, exp_month 13, e164 salah, cooldown 0/10081 -> 422 field masing-masing', async () => {
     const badLast4 = await postJson('/api/cards', { label: 'f18-bad', last4: '12', exp_month: 12, exp_year: f18Year });
     const badLast4b = await postJson('/api/cards', { label: 'f18-bad', last4: '12a4', exp_month: 12, exp_year: f18Year });
     const badMonth = await postJson('/api/cards', { label: 'f18-bad', last4: '4242', exp_month: 13, exp_year: f18Year });
     const badExpYear = await postJson('/api/cards', { label: 'f18-bad', last4: '4242', exp_month: 12, exp_year: f18Year - 1 });
     const badPhone = await postJson('/api/phones', { label: 'f18-bad', e164: '0812345678' });
     const badPhone2 = await postJson('/api/phones', { label: 'f18-bad', e164: '+0123456789' });
+    const badCool0 = await postJson('/api/cards', { label: 'f18-bad', last4: '4242', exp_month: 12, exp_year: f18Year, cooldown_minutes: 0 });
+    const badCoolMax = await postJson('/api/cards', { label: 'f18-bad', last4: '4242', exp_month: 12, exp_year: f18Year, cooldown_minutes: 10081 });
+    const badPhoneCool = await postJson('/api/phones', { label: 'f18-bad', e164: '+628123456789', cooldown_minutes: 0 });
     expect(badLast4.status === 422 && badLast4.body?.code === 'VALIDATION' && badLast4.body?.detail?.field === 'last4', `last4 pendek: ${badLast4.status} ${badLast4.raw.slice(0, 160)}`);
     expect(badLast4b.status === 422 && badLast4b.body?.detail?.field === 'last4', `last4 non-digit: ${badLast4b.status} ${badLast4b.raw.slice(0, 160)}`);
     expect(badMonth.status === 422 && badMonth.body?.detail?.field === 'exp_month', `exp_month 13: ${badMonth.status} ${badMonth.raw.slice(0, 160)}`);
     expect(badExpYear.status === 422 && badExpYear.body?.detail?.field === 'exp_year', `exp_year lampau: ${badExpYear.status} ${badExpYear.raw.slice(0, 160)}`);
     expect(badPhone.status === 422 && badPhone.body?.detail?.field === 'e164', `e164 salah: ${badPhone.status} ${badPhone.raw.slice(0, 160)}`);
     expect(badPhone2.status === 422 && badPhone2.body?.detail?.field === 'e164', `e164 +0: ${badPhone2.status} ${badPhone2.raw.slice(0, 160)}`);
-    return `last4="12"->${badLast4.status}/${badLast4.body?.detail?.field} last4="12a4"->${badLast4b.status}/${badLast4b.body?.detail?.field} exp_month=13->${badMonth.status}/${badMonth.body?.detail?.field} exp_year=${f18Year - 1}->${badExpYear.status}/${badExpYear.body?.detail?.field} e164="0812345678"->${badPhone.status}/${badPhone.body?.detail?.field} e164="+0123456789"->${badPhone2.status}/${badPhone2.body?.detail?.field}`;
+    expect(badCool0.status === 422 && badCool0.body?.detail?.field === 'cooldown_minutes', `cooldown 0: ${badCool0.status} ${badCool0.raw.slice(0, 160)}`);
+    expect(badCoolMax.status === 422 && badCoolMax.body?.detail?.field === 'cooldown_minutes', `cooldown 10081: ${badCoolMax.status} ${badCoolMax.raw.slice(0, 160)}`);
+    expect(badPhoneCool.status === 422 && badPhoneCool.body?.detail?.field === 'cooldown_minutes', `cooldown phone 0: ${badPhoneCool.status} ${badPhoneCool.raw.slice(0, 160)}`);
+    return `last4="12"->${badLast4.status}/${badLast4.body?.detail?.field} last4="12a4"->${badLast4b.status}/${badLast4b.body?.detail?.field} exp_month=13->${badMonth.status}/${badMonth.body?.detail?.field} exp_year=${f18Year - 1}->${badExpYear.status}/${badExpYear.body?.detail?.field} e164="0812345678"->${badPhone.status}/${badPhone.body?.detail?.field} e164="+0123456789"->${badPhone2.status}/${badPhone2.body?.detail?.field} cooldown=0->${badCool0.status}/${badCool0.body?.detail?.field} cooldown=10081->${badCoolMax.status}/${badCoolMax.body?.detail?.field} phone_cooldown=0->${badPhoneCool.status}/${badPhoneCool.body?.detail?.field}`;
   });
 
   const f18ExpiredId = (() => {
     runSql("DELETE FROM cards WHERE label = 'f18-expired'");
     runSql(
-      `INSERT INTO cards (label, last4, exp_month, exp_year, max_uses, uses, cooldown_minutes, cooldown_until)
+      `INSERT INTO cards (label, last4, exp_month, exp_year, max_uses, assign_count, cooldown_minutes, cooldown_until)
        VALUES ('f18-expired', '1111', 1, 2020, NULL, 0, 60, NULL)`,
     );
     return allSql("SELECT id FROM cards WHERE label = 'f18-expired'")[0]?.id;
   })();
 
-  await check('F18 kartu kedaluwarsa -> usable=false (reason expired), tidak pernah disarankan', async () => {
+  await check('F18 kartu kedaluwarsa -> usable=false (reason expired), tidak disarankan, assign 409 ASSET_EXPIRED', async () => {
     const list = await getJson('/api/cards');
     expect(list.status === 200 && Array.isArray(list.body?.cards), `list cards: ${list.status}`);
     const card = list.body.cards.find((c) => c.id === f18ExpiredId);
@@ -5267,21 +5285,23 @@ try {
     expect(saran.status === 200 && Array.isArray(saran.body?.cards), `saran: ${saran.status}`);
     expect(!saran.body.cards.some((c) => c.id === f18ExpiredId), `kartu kedaluwarsa masih disarankan: ${JSON.stringify(saran.body.cards.map((c) => c.id))}`);
     const assign = await postJson(`/api/accounts/${f18AccId}/assign`, { card_id: f18ExpiredId });
-    expect(assign.status === 409 && assign.body?.code === 'ASSET_EXHAUSTED', `assign kartu kedaluwarsa: ${assign.status} ${assign.raw.slice(0, 160)}`);
+    expect(assign.status === 409 && assign.body?.code === 'ASSET_EXPIRED', `assign kartu kedaluwarsa: ${assign.status} ${assign.raw.slice(0, 160)}`);
     return `card_id=${card.id} usable=${card.usable} reason=${card.reason} disarankan=false assign=${assign.status}/${assign.body?.code}`;
   });
 
-  await check('F18 max_uses=1: assign pertama 200, kedua 409 ASSET_EXHAUSTED', async () => {
-    const created = await postJson('/api/cards', { label: 'f18-max1', last4: '2222', exp_month: 12, exp_year: f18Year + 1, max_uses: 1, cooldown_minutes: 0 });
+  await check('F18 max_uses=1: assign pertama 200, kedua 409 ASSET_EXHAUSTED; assign card_id tidak ada -> 404', async () => {
+    const created = await postJson('/api/cards', { label: 'f18-max1', last4: '2222', exp_month: 12, exp_year: f18Year + 1, max_uses: 1, cooldown_minutes: 1 });
     expect(created.status === 201, `buat kartu max1: ${created.status} ${created.raw.slice(0, 200)}`);
     const cardId = created.body.card.id;
     const first = await postJson(`/api/accounts/${f18AccId}/assign`, { card_id: cardId });
     expect(first.status === 200, `assign pertama: ${first.status} ${first.raw.slice(0, 200)}`);
     const second = await postJson(`/api/accounts/${f18AccId}/assign`, { card_id: cardId });
     expect(second.status === 409 && second.body?.code === 'ASSET_EXHAUSTED', `assign kedua: ${second.status} ${second.raw.slice(0, 200)}`);
-    const uses = allSql('SELECT uses, max_uses FROM cards WHERE id = ?', [cardId])[0];
-    expect(uses.uses === 1 && uses.max_uses === 1, `uses kartu: ${JSON.stringify(uses)}`);
-    return `card_id=${cardId} assign1=${first.status} assign2=${second.status}/${second.body?.code} uses=${uses.uses}/${uses.max_uses}`;
+    const row = allSql('SELECT assign_count, max_uses FROM cards WHERE id = ?', [cardId])[0];
+    expect(row.assign_count === 1 && row.max_uses === 1, `assign_count kartu: ${JSON.stringify(row)}`);
+    const missing = await postJson(`/api/accounts/${f18AccId}/assign`, { card_id: 999999 });
+    expect(missing.status === 404 && missing.body?.code === 'NOT_FOUND' && missing.body?.detail?.field === 'card_id', `assign card_id tidak ada: ${missing.status} ${missing.raw.slice(0, 160)}`);
+    return `card_id=${cardId} assign1=${first.status} assign2=${second.status}/${second.body?.code} assign_count=${row.assign_count}/${row.max_uses} card_tidak_ada=${missing.status}/${missing.body?.code}/${missing.body?.detail?.field}`;
   });
 
   await check('F18 cooldown: assign lalu assign lagi kartu sama -> 409, setelah cooldown dimundurkan -> 200', async () => {
@@ -5292,16 +5312,16 @@ try {
     expect(first.status === 200, `assign cooldown pertama: ${first.status} ${first.raw.slice(0, 200)}`);
     const second = await postJson(`/api/accounts/${f18AccId}/assign`, { card_id: cardId });
     expect(second.status === 409 && second.body?.code === 'ASSET_EXHAUSTED' && second.body?.detail?.reason === 'cooldown', `assign saat cooldown: ${second.status} ${second.raw.slice(0, 200)}`);
-    const cool = allSql('SELECT uses, cooldown_until FROM cards WHERE id = ?', [cardId])[0];
+    const cool = allSql('SELECT assign_count, cooldown_until FROM cards WHERE id = ?', [cardId])[0];
     runSql("UPDATE cards SET cooldown_until = datetime('now', '-1 minutes') WHERE id = ?", [cardId]);
     const third = await postJson(`/api/accounts/${f18AccId}/assign`, { card_id: cardId });
     expect(third.status === 200, `assign setelah cooldown: ${third.status} ${third.raw.slice(0, 200)}`);
-    const after = allSql('SELECT uses FROM cards WHERE id = ?', [cardId])[0];
-    expect(after.uses === 2, `uses setelah assign ketiga: ${JSON.stringify(after)}`);
-    return `card_id=${cardId} assign1=${first.status} assign2=${second.status}/${second.body?.code}/reason=${second.body?.detail?.reason} cooldown_until=${cool.cooldown_until} dimundurkan->assign3=${third.status} uses=${after.uses}`;
+    const after = allSql('SELECT assign_count FROM cards WHERE id = ?', [cardId])[0];
+    expect(after.assign_count === 2, `assign_count setelah assign ketiga: ${JSON.stringify(after)}`);
+    return `card_id=${cardId} assign1=${first.status} assign2=${second.status}/${second.body?.code}/reason=${second.body?.detail?.reason} cooldown_until=${cool.cooldown_until} dimundurkan->assign3=${third.status} assign_count=${after.assign_count}`;
   });
 
-  await check('F18 saran kartu usable diurutkan dari uses paling sedikit (telepon juga)', async () => {
+  await check('F18 saran kartu usable diurutkan dari assign_count paling sedikit (telepon juga)', async () => {
     runSql("DELETE FROM cards WHERE label LIKE 'f18-sug-%'");
     runSql("DELETE FROM phones WHERE label LIKE 'f18-sug-%'");
     const createdIds = [];
@@ -5310,29 +5330,29 @@ try {
       expect(res.status === 201, `buat kartu saran: ${res.status} ${res.raw.slice(0, 200)}`);
       createdIds.push(res.body.card.id);
     }
-    runSql('UPDATE cards SET uses = 5 WHERE id = ?', [createdIds[0]]);
-    runSql('UPDATE cards SET uses = 1 WHERE id = ?', [createdIds[1]]);
-    runSql('UPDATE cards SET uses = 0 WHERE id = ?', [createdIds[2]]);
+    runSql('UPDATE cards SET assign_count = 5 WHERE id = ?', [createdIds[0]]);
+    runSql('UPDATE cards SET assign_count = 1 WHERE id = ?', [createdIds[1]]);
+    runSql('UPDATE cards SET assign_count = 0 WHERE id = ?', [createdIds[2]]);
     const phoneA = await postJson('/api/phones', { label: 'f18-sug-pa', e164: '+628111111111', provider: 'sms', cooldown_minutes: 30 });
     const phoneB = await postJson('/api/phones', { label: 'f18-sug-pb', e164: '+628222222222', provider: 'sms' });
     expect(phoneA.status === 201 && phoneB.status === 201, `buat telepon saran: ${phoneA.status}/${phoneB.status}`);
-    runSql('UPDATE phones SET uses = 4 WHERE id = ?', [phoneA.body.phone.id]);
-    runSql('UPDATE phones SET uses = 1 WHERE id = ?', [phoneB.body.phone.id]);
+    runSql('UPDATE phones SET assign_count = 4 WHERE id = ?', [phoneA.body.phone.id]);
+    runSql('UPDATE phones SET assign_count = 1 WHERE id = ?', [phoneB.body.phone.id]);
     const saran = await getJson(`/api/accounts/${f18AccId}/assign`);
     expect(saran.status === 200, `saran f18: ${saran.status}`);
     const ourCards = saran.body.cards.filter((c) => createdIds.includes(c.id));
     const ourPhones = saran.body.phones.filter((p) => [phoneA.body.phone.id, phoneB.body.phone.id].includes(p.id));
-    const cardUses = ourCards.map((c) => c.uses);
-    const phoneUses = ourPhones.map((p) => p.uses);
-    expect(cardUses.length === 3 && cardUses[0] <= cardUses[1] && cardUses[1] <= cardUses[2] && cardUses[0] === 0, `urutan saran kartu salah: ${JSON.stringify(ourCards.map((c) => ({ id: c.id, uses: c.uses })))}`);
-    expect(phoneUses.length === 2 && phoneUses[0] <= phoneUses[1], `urutan saran telepon salah: ${JSON.stringify(ourPhones.map((p) => ({ id: p.id, uses: p.uses })))}`);
+    const cardCounts = ourCards.map((c) => c.assign_count);
+    const phoneCounts = ourPhones.map((p) => p.assign_count);
+    expect(cardCounts.length === 3 && cardCounts[0] <= cardCounts[1] && cardCounts[1] <= cardCounts[2] && cardCounts[0] === 0, `urutan saran kartu salah: ${JSON.stringify(ourCards.map((c) => ({ id: c.id, assign_count: c.assign_count })))}`);
+    expect(phoneCounts.length === 2 && phoneCounts[0] <= phoneCounts[1], `urutan saran telepon salah: ${JSON.stringify(ourPhones.map((p) => ({ id: p.id, assign_count: p.assign_count })))}`);
     expect(saran.body.cards.every((c) => c.usable === true), 'saran memuat kartu tidak usable');
-    return `saran_kartu(first3)=${ourCards.slice(0, 3).map((c) => `${c.id}:uses${c.uses}`).join(',')} semua_usable=${saran.body.cards.every((c) => c.usable)} saran_telepon=${ourPhones.map((p) => `${p.id}:uses${p.uses}`).join(',')}`;
+    return `saran_kartu(first3)=${ourCards.slice(0, 3).map((c) => `${c.id}:assign${c.assign_count}`).join(',')} semua_usable=${saran.body.cards.every((c) => c.usable)} saran_telepon=${ourPhones.map((p) => `${p.id}:assign${p.assign_count}`).join(',')}`;
   });
 
-  await check('F18 PATCH/GET + assign telepon mengisi accounts.phone_id; DELETE kartu & telepon terpasang -> 200, akun NULL', async () => {
-    const card = await postJson('/api/cards', { label: 'f18-del', last4: '5555', exp_month: 12, exp_year: f18Year + 1, cooldown_minutes: 0 });
-    const phone = await postJson('/api/phones', { label: 'f18-del', e164: '+628333333333', cooldown_minutes: 0 });
+  await check('F18 PATCH/GET + assign kartu+telepon sekaligus 200; DELETE kartu & telepon terpasang -> 200, akun NULL', async () => {
+    const card = await postJson('/api/cards', { label: 'f18-del', last4: '5555', exp_month: 12, exp_year: f18Year + 1, cooldown_minutes: 1 });
+    const phone = await postJson('/api/phones', { label: 'f18-del', e164: '+628333333333', cooldown_minutes: 1 });
     expect(card.status === 201 && phone.status === 201, `buat kartu/telepon hapus: ${card.status}/${phone.status}`);
     const patchCard = await patchJson(`/api/cards/${card.body.card.id}`, { label: 'f18-del-patched', notes: 'diubah' });
     expect(patchCard.status === 200 && patchCard.body?.card?.label === 'f18-del-patched' && patchCard.body?.card?.notes === 'diubah', `PATCH kartu: ${patchCard.status} ${patchCard.raw.slice(0, 200)}`);
@@ -5352,7 +5372,117 @@ try {
     expect(delPhone.status === 200 && delPhone.body?.deleted === true, `DELETE telepon: ${delPhone.status} ${delPhone.raw.slice(0, 160)}`);
     const afterPhone = allSql('SELECT card_id, phone_id FROM accounts WHERE id = ?', [f18AccId])[0];
     expect(afterPhone.card_id === null && afterPhone.phone_id === null, `akun setelah DELETE telepon: ${JSON.stringify(afterPhone)}`);
-    return `PATCH_kartu=${patchCard.status} PATCH_telepon=${patchPhone.status} GET_telepon=200 assign=${assign.status} akun(card_id=${acc.card_id},phone_id=${acc.phone_id}) DELETE_kartu=${delCard.status} akun.card_id=${afterCard.card_id} DELETE_telepon=${delPhone.status} akun.phone_id=${afterPhone.phone_id}`;
+    return `PATCH_kartu=${patchCard.status} PATCH_telepon=${patchPhone.status} GET_telepon=200 assign_kartu+telepon=${assign.status} akun(card_id=${acc.card_id},phone_id=${acc.phone_id}) DELETE_kartu=${delCard.status} akun.card_id=${afterCard.card_id} DELETE_telepon=${delPhone.status} akun.phone_id=${afterPhone.phone_id}`;
+  });
+
+  await check('F18 DELETE kartu terpasang di 2 akun -> 200, keduanya card_id NULL', async () => {
+    const card = await postJson('/api/cards', { label: 'f18-multi', last4: '6666', exp_month: 12, exp_year: f18Year + 1, cooldown_minutes: 1 });
+    expect(card.status === 201, `buat kartu multi: ${card.status} ${card.raw.slice(0, 200)}`);
+    const cardId = card.body.card.id;
+    const first = await postJson(`/api/accounts/${f18AccId}/assign`, { card_id: cardId });
+    expect(first.status === 200, `assign multi akun1: ${first.status} ${first.raw.slice(0, 200)}`);
+    runSql("UPDATE cards SET cooldown_until = datetime('now', '-1 minutes') WHERE id = ?", [cardId]);
+    const second = await postJson(`/api/accounts/${f18Acc2Id}/assign`, { card_id: cardId });
+    expect(second.status === 200, `assign multi akun2: ${second.status} ${second.raw.slice(0, 200)}`);
+    const before = allSql('SELECT id, card_id FROM accounts WHERE id IN (?, ?) ORDER BY id', [f18AccId, f18Acc2Id]);
+    expect(before.every((a) => a.card_id === cardId), `dua akun sebelum DELETE: ${JSON.stringify(before)}`);
+    const del = await deleteJson(`/api/cards/${cardId}`);
+    expect(del.status === 200 && del.body?.deleted === true, `DELETE kartu multi: ${del.status} ${del.raw.slice(0, 160)}`);
+    const after = allSql('SELECT id, card_id FROM accounts WHERE id IN (?, ?) ORDER BY id', [f18AccId, f18Acc2Id]);
+    expect(after.every((a) => a.card_id === null), `dua akun setelah DELETE: ${JSON.stringify(after)}`);
+    return `card_id=${cardId} assign1=${first.status} assign2=${second.status} sebelum=${before.map((a) => `${a.id}:${a.card_id}`).join(',')} DELETE=${del.status} sesudah=${after.map((a) => `${a.id}:${a.card_id}`).join(',')} assign_count=${allSql('SELECT assign_count FROM cards WHERE id = ?', [cardId])[0]?.assign_count ?? 'deleted'}`;
+  });
+
+  // ================= Fase 19 — M7 ledger kredit =================
+
+  const f19Acc = (alias, provider = 'f19-p', extra = '') => {
+    runSql('DELETE FROM credits_ledger WHERE account_id IN (SELECT id FROM accounts WHERE alias = ?)', [alias]);
+    runSql('DELETE FROM accounts WHERE alias = ?', [alias]);
+    runSql(
+      `INSERT INTO accounts (alias, provider_slug, email, state${extra ? ', credit_balance' : ''})
+       VALUES (?, ?, ?, 'active'${extra ? ', ?' : ''})`,
+      extra ? [alias, provider, `${alias}@example.com`, Number(extra)] : [alias, provider, `${alias}@example.com`],
+    );
+    return allSql('SELECT id FROM accounts WHERE alias = ?', [alias])[0]?.id;
+  };
+
+  await check('F19 +100 lalu -30 -> saldo 70, dua entri, balance_after 100 lalu 70', async () => {
+    const id = f19Acc('f19-a@f19.test');
+    const plus = await postJson(`/api/accounts/${id}/credits`, { delta: 100, reason: 'topup' });
+    expect(plus.status === 200 && plus.body?.credit_balance === 100 && plus.body?.entry?.balance_after === 100, `mutasi +100: ${plus.status} ${plus.raw.slice(0, 200)}`);
+    const minus = await postJson(`/api/accounts/${id}/credits`, { delta: -30, reason: 'usage' });
+    expect(minus.status === 200 && minus.body?.credit_balance === 70 && minus.body?.entry?.balance_after === 70, `mutasi -30: ${minus.status} ${minus.raw.slice(0, 200)}`);
+    const hist = await getJson(`/api/accounts/${id}/credits`);
+    expect(hist.status === 200 && hist.body?.credit_balance === 70, `riwayat kredit: ${hist.status} ${hist.raw.slice(0, 200)}`);
+    const entries = hist.body?.entries ?? [];
+    expect(entries.length === 2 && entries[0].balance_after === 100 && entries[1].balance_after === 70, `entri kredit: ${JSON.stringify(entries)}`);
+    expect(entries[0].delta === 100 && entries[1].delta === -30, `delta kredit: ${JSON.stringify(entries)}`);
+    return `account_id=${id} +100->saldo=${plus.body.credit_balance} -30->saldo=${minus.body.credit_balance} entries=${entries.length} balance_after=[${entries.map((e) => e.balance_after).join(',')}]`;
+  });
+
+  await check('F19 -80 dari 70 -> 409 INSUFFICIENT_CREDIT tanpa entri baru; reason=adjust -80 -> 200 saldo -10', async () => {
+    const id = allSql("SELECT id FROM accounts WHERE alias = 'f19-a@f19.test'")[0]?.id;
+    const before = await getJson(`/api/accounts/${id}/credits`);
+    const blocked = await postJson(`/api/accounts/${id}/credits`, { delta: -80, reason: 'usage' });
+    expect(blocked.status === 409 && blocked.body?.code === 'INSUFFICIENT_CREDIT', `-80 dari 70: ${blocked.status} ${blocked.raw.slice(0, 200)}`);
+    const afterBlocked = await getJson(`/api/accounts/${id}/credits`);
+    expect(afterBlocked.body?.count === before.body?.count && afterBlocked.body?.credit_balance === 70, `entri bertambah saat ditolak: ${afterBlocked.raw.slice(0, 200)}`);
+    const adjust = await postJson(`/api/accounts/${id}/credits`, { delta: -80, reason: 'adjust' });
+    expect(adjust.status === 200 && adjust.body?.credit_balance === -10 && adjust.body?.entry?.balance_after === -10, `adjust -80: ${adjust.status} ${adjust.raw.slice(0, 200)}`);
+    const hist = await getJson(`/api/accounts/${id}/credits`);
+    expect(hist.body?.count === 3 && hist.body?.credit_balance === -10, `riwayat setelah adjust: ${hist.raw.slice(0, 200)}`);
+    return `blocked=${blocked.status}/${blocked.body?.code} entri_sebelum=${before.body?.count} entri_setelah_ditolak=${afterBlocked.body?.count} adjust=${adjust.status} saldo=${adjust.body?.credit_balance} entries=${hist.body?.count}`;
+  });
+
+  await check('F19 burn: 3 entri negatif total -21 dalam 7 hari -> laju 3/hari, proyeksi 4 hari', async () => {
+    const id = f19Acc('f19-b@f19.test');
+    const topup = await postJson(`/api/accounts/${id}/credits`, { delta: 33, reason: 'topup' });
+    expect(topup.status === 200, `topup burn: ${topup.status}`);
+    for (let i = 0; i < 3; i++) {
+      const burn = await postJson(`/api/accounts/${id}/credits`, { delta: -7, reason: 'usage' });
+      expect(burn.status === 200, `burn -7 #${i + 1}: ${burn.status} ${burn.raw.slice(0, 160)}`);
+    }
+    const report = await getJson(`/api/accounts/${id}/burn`);
+    expect(report.status === 200, `burn report: ${report.status} ${report.raw.slice(0, 200)}`);
+    expect(report.body?.total_delta_negatif === -21, `total negatif: ${JSON.stringify(report.body)}`);
+    expect(report.body?.rate_per_day === 3 && report.body?.days_until_zero === 4, `laju/proyeksi: ${JSON.stringify(report.body)}`);
+    expect(report.body?.credit_balance === 12, `saldo burn: ${JSON.stringify(report.body)}`);
+    return `account_id=${id} total_delta_negatif=${report.body.total_delta_negatif} rate_per_day=${report.body.rate_per_day} saldo=${report.body.credit_balance} days_until_zero=${report.body.days_until_zero} window=${report.body.window_days}`;
+  });
+
+  await check('F19 konsistensi: saldo == balance_after terakhir setelah 5 operasi', async () => {
+    const id = f19Acc('f19-c@f19.test');
+    const ops = [100, -30, -20, 5, -10];
+    let expected = 0;
+    for (const delta of ops) {
+      const res = await postJson(`/api/accounts/${id}/credits`, { delta, reason: delta < 0 ? 'usage' : 'topup' });
+      expected += delta;
+      expect(res.status === 200 && res.body?.credit_balance === expected, `operasi delta=${delta}: ${res.status} ${res.raw.slice(0, 160)}`);
+    }
+    const hist = await getJson(`/api/accounts/${id}/credits`);
+    const entries = hist.body?.entries ?? [];
+    const acc = allSql('SELECT credit_balance FROM accounts WHERE id = ?', [id])[0];
+    const last = entries[entries.length - 1];
+    expect(entries.length === 5 && last?.balance_after === expected && acc.credit_balance === expected && hist.body?.credit_balance === expected, `konsistensi gagal: ${JSON.stringify({ entries, acc, expected })}`);
+    return `ops=${ops.join(',')} expected=${expected} account.credit_balance=${acc.credit_balance} last.balance_after=${last?.balance_after} entries=${entries.length} konsisten=true`;
+  });
+
+  await check('F19 report low: saldo 0 + throwaway muncul; durable dan yang bersaldo tidak', async () => {
+    runSql("DELETE FROM providers WHERE slug IN ('f19-throw', 'f19-dur')");
+    runSql("INSERT INTO providers (slug, name, trial_kind) VALUES ('f19-throw', 'F19 Throwaway', 'throwaway')");
+    runSql("INSERT INTO providers (slug, name, trial_kind) VALUES ('f19-dur', 'F19 Durable', 'durable')");
+    const idThrow = f19Acc('f19-low-throw@f19.test', 'f19-throw', '0');
+    const idDur = f19Acc('f19-low-dur@f19.test', 'f19-dur', '0');
+    const idRich = f19Acc('f19-low-rich@f19.test', 'f19-throw', '50');
+    const res = await getJson('/api/report/low');
+    expect(res.status === 200 && Array.isArray(res.body?.accounts), `report low: ${res.status} ${res.raw.slice(0, 200)}`);
+    const ids = res.body.accounts.map((a) => a.id);
+    expect(ids.includes(idThrow), `throwaway saldo 0 tidak muncul: ${JSON.stringify(ids)}`);
+    expect(!ids.includes(idDur), `durable ikut muncul: ${JSON.stringify(ids)}`);
+    expect(!ids.includes(idRich), `throwaway bersaldo ikut muncul: ${JSON.stringify(ids)}`);
+    const row = res.body.accounts.find((a) => a.id === idThrow);
+    expect(row.trial_kind === 'throwaway' && row.credit_balance === 0, `baris low: ${JSON.stringify(row)}`);
+    return `throw_id=${idThrow} muncul=true dur_id=${idDur} muncul=false rich_id=${idRich} muncul=false count=${res.body.count} baris(throw)={id:${row.id},provider:${row.provider_slug},saldo:${row.credit_balance},trial:${row.trial_kind}}`;
   });
 
   stopMock(mockChild);

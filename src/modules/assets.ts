@@ -1,12 +1,13 @@
 /**
  * Fase 18 — M6: kartu & telepon (asset pembayaran/verifikasi).
- * Status usable dihitung saat baca: tidak kedaluwarsa (kartu), uses < max_uses,
- * dan cooldown_until sudah lewat. Assign menaikkan uses + menyetel cooldown.
+ * Status usable dihitung saat baca: tidak kedaluwarsa (kartu), assign_count < max_uses,
+ * dan cooldown_until sudah lewat. Assign menaikkan assign_count + menyetel cooldown.
  */
 import { AppError } from '../lib/errors.js';
 
 export const DEFAULT_COOLDOWN_MINUTES = 60;
 export const MAX_COOLDOWN_MINUTES = 10_080;
+export const MIN_COOLDOWN_MINUTES = 1;
 
 export interface CardRow {
   id: number;
@@ -16,7 +17,7 @@ export interface CardRow {
   exp_month: number | null;
   exp_year: number | null;
   max_uses: number | null;
-  uses: number;
+  assign_count: number;
   cooldown_minutes: number;
   cooldown_until: string | null;
   notes: string | null;
@@ -28,7 +29,7 @@ export interface PhoneRow {
   e164: string;
   provider: string | null;
   max_uses: number | null;
-  uses: number;
+  assign_count: number;
   cooldown_minutes: number;
   cooldown_until: string | null;
 }
@@ -46,8 +47,8 @@ export interface PublicPhone extends PhoneRow {
 }
 
 const CARD_COLUMNS =
-  'id, label, last4, bin, exp_month, exp_year, max_uses, uses, cooldown_minutes, cooldown_until, notes';
-const PHONE_COLUMNS = 'id, label, e164, provider, max_uses, uses, cooldown_minutes, cooldown_until';
+  'id, label, last4, bin, exp_month, exp_year, max_uses, assign_count, cooldown_minutes, cooldown_until, notes';
+const PHONE_COLUMNS = 'id, label, e164, provider, max_uses, assign_count, cooldown_minutes, cooldown_until';
 
 /** Cap waktu SQLite UTC `YYYY-MM-DD HH:MM:SS`. */
 function sqlNow(at = new Date()): string {
@@ -58,8 +59,8 @@ function isCooling(cooldownUntil: string | null, nowIso: string): boolean {
   return cooldownUntil !== null && cooldownUntil > nowIso;
 }
 
-function isExhausted(row: { max_uses: number | null; uses: number }): boolean {
-  return row.max_uses !== null && row.uses >= row.max_uses;
+function isExhausted(row: { max_uses: number | null; assign_count: number }): boolean {
+  return row.max_uses !== null && row.assign_count >= row.max_uses;
 }
 
 function isExpired(expYear: number | null, expMonth: number | null, at: Date): boolean {
@@ -110,7 +111,7 @@ export interface CardInput {
 export async function createCard(db: D1Database, input: CardInput): Promise<CardRow> {
   const row = await db
     .prepare(
-      `INSERT INTO cards (label, last4, bin, exp_month, exp_year, max_uses, uses, cooldown_minutes, cooldown_until, notes)
+      `INSERT INTO cards (label, last4, bin, exp_month, exp_year, max_uses, assign_count, cooldown_minutes, cooldown_until, notes)
        VALUES (?, ?, ?, ?, ?, ?, 0, ?, NULL, ?)
        RETURNING ${CARD_COLUMNS}`,
     )
@@ -147,7 +148,7 @@ export async function updateCard(db: D1Database, id: number, patch: Partial<Card
   return row ?? null;
 }
 
-/** Hapus kartu; akun yang memakai kartu ini di-reset card_id = NULL. */
+/** Hapus kartu; semua akun yang memakai kartu ini di-reset card_id = NULL. */
 export async function deleteCard(db: D1Database, id: number): Promise<boolean> {
   const existing = await getCard(db, id);
   if (!existing) return false;
@@ -177,7 +178,7 @@ export interface PhoneInput {
 export async function createPhone(db: D1Database, input: PhoneInput): Promise<PhoneRow> {
   const row = await db
     .prepare(
-      `INSERT INTO phones (label, e164, provider, max_uses, uses, cooldown_minutes, cooldown_until)
+      `INSERT INTO phones (label, e164, provider, max_uses, assign_count, cooldown_minutes, cooldown_until)
        VALUES (?, ?, ?, ?, 0, ?, NULL)
        RETURNING ${PHONE_COLUMNS}`,
     )
@@ -205,7 +206,7 @@ export async function updatePhone(db: D1Database, id: number, patch: Partial<Pho
   return row ?? null;
 }
 
-/** Hapus telepon; akun yang memakai telepon ini di-reset phone_id = NULL. */
+/** Hapus telepon; semua akun yang memakai telepon ini di-reset phone_id = NULL. */
 export async function deletePhone(db: D1Database, id: number): Promise<boolean> {
   const existing = await getPhone(db, id);
   if (!existing) return false;
@@ -214,22 +215,22 @@ export async function deletePhone(db: D1Database, id: number): Promise<boolean> 
   return Number(res.meta.changes ?? 0) > 0;
 }
 
-/** Saran kartu usable, urut uses paling sedikit lalu id. */
+/** Saran kartu usable, urut assign_count paling sedikit lalu id. */
 export async function suggestCards(db: D1Database, at = new Date()): Promise<PublicCard[]> {
   const rows = await listCards(db);
   return rows
     .map((row) => toPublicCard(row, at))
     .filter((row) => row.usable)
-    .sort((a, b) => a.uses - b.uses || a.id - b.id);
+    .sort((a, b) => a.assign_count - b.assign_count || a.id - b.id);
 }
 
-/** Saran telepon usable, urut uses paling sedikit lalu id. */
+/** Saran telepon usable, urut assign_count paling sedikit lalu id. */
 export async function suggestPhones(db: D1Database, at = new Date()): Promise<PublicPhone[]> {
   const rows = await listPhones(db);
   return rows
     .map((row) => toPublicPhone(row, at))
     .filter((row) => row.usable)
-    .sort((a, b) => a.uses - b.uses || a.id - b.id);
+    .sort((a, b) => a.assign_count - b.assign_count || a.id - b.id);
 }
 
 export interface AssignInput {
@@ -246,8 +247,9 @@ export interface AssignResult {
 }
 
 /**
- * Pemakaian aset: naikkan uses + setel cooldown_until = now + cooldown_minutes.
- * 409 ASSET_EXHAUSTED bila uses >= max_uses, masih cooldown, atau kartu kedaluwarsa.
+ * Pemakaian aset: naikkan assign_count + setel cooldown_until = now + cooldown_minutes.
+ * 409 ASSET_EXPIRED bila kartu kedaluwarsa; 409 ASSET_EXHAUSTED bila
+ * assign_count >= max_uses atau masih cooldown.
  */
 export async function assignAssets(db: D1Database, accountId: number, input: AssignInput, at = new Date()): Promise<AssignResult> {
   const account = await db.prepare('SELECT id, card_id, phone_id FROM accounts WHERE id = ?').bind(accountId).first<{
@@ -264,13 +266,21 @@ export async function assignAssets(db: D1Database, accountId: number, input: Ass
     cardRow = await getCard(db, input.card_id);
     if (!cardRow) throw new AppError('NOT_FOUND', { field: 'card_id' });
     const pub = toPublicCard(cardRow, at);
-    if (!pub.usable) throw new AppError('ASSET_EXHAUSTED', { asset: 'card', id: cardRow.id, reason: pub.reason });
+    if (!pub.usable) {
+      throw new AppError(pub.reason === 'expired' ? 'ASSET_EXPIRED' : 'ASSET_EXHAUSTED', {
+        asset: 'card',
+        id: cardRow.id,
+        reason: pub.reason,
+      });
+    }
   }
   if (input.phone_id !== undefined) {
     phoneRow = await getPhone(db, input.phone_id);
     if (!phoneRow) throw new AppError('NOT_FOUND', { field: 'phone_id' });
     const pub = toPublicPhone(phoneRow, at);
-    if (!pub.usable) throw new AppError('ASSET_EXHAUSTED', { asset: 'phone', id: phoneRow.id, reason: pub.reason });
+    if (!pub.usable) {
+      throw new AppError('ASSET_EXHAUSTED', { asset: 'phone', id: phoneRow.id, reason: pub.reason });
+    }
   }
 
   let updatedCard: PublicCard | null = null;
@@ -282,7 +292,7 @@ export async function assignAssets(db: D1Database, accountId: number, input: Ass
     const row = await db
       .prepare(
         `UPDATE cards
-            SET uses = uses + 1,
+            SET assign_count = assign_count + 1,
                 cooldown_until = datetime('now', '+' || cooldown_minutes || ' minutes')
           WHERE id = ?
           RETURNING ${CARD_COLUMNS}`,
@@ -298,7 +308,7 @@ export async function assignAssets(db: D1Database, accountId: number, input: Ass
     const row = await db
       .prepare(
         `UPDATE phones
-            SET uses = uses + 1,
+            SET assign_count = assign_count + 1,
                 cooldown_until = datetime('now', '+' || cooldown_minutes || ' minutes')
           WHERE id = ?
           RETURNING ${PHONE_COLUMNS}`,
