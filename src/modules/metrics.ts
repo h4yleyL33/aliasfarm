@@ -23,6 +23,7 @@ interface RequestRow {
   status: number | null;
   latency_ms: number | null;
   err: string | null;
+  cached: number | null;
   prompt_tokens: number | null;
   completion_tokens: number | null;
 }
@@ -30,6 +31,7 @@ interface RequestRow {
 interface RollupGroup {
   requests: number;
   errors: number;
+  cached: number;
   tokens: number;
   latencies: number[];
 }
@@ -61,7 +63,7 @@ async function rollupHour(env: Env, bucketStart: string): Promise<number> {
     .bind(bucketStart)
     .run();
   const { results } = await env.DB.prepare(
-    `SELECT provider_slug, status, latency_ms, err, prompt_tokens, completion_tokens
+    `SELECT provider_slug, status, latency_ms, err, cached, prompt_tokens, completion_tokens
        FROM requests
       WHERE provider_slug IS NOT NULL AND ts >= ? AND ts < ?`,
   )
@@ -74,14 +76,17 @@ async function rollupHour(env: Env, bucketStart: string): Promise<number> {
     if (!slug) continue;
     let group = groups.get(slug);
     if (!group) {
-      group = { requests: 0, errors: 0, tokens: 0, latencies: [] };
+      group = { requests: 0, errors: 0, cached: 0, tokens: 0, latencies: [] };
       groups.set(slug, group);
     }
     group.requests += 1;
     const isError = row.status === null || row.status >= 400 || (row.err !== null && row.err !== '');
     if (isError) group.errors += 1;
+    const isCached = Number(row.cached ?? 0) === 1;
+    if (isCached) group.cached += 1;
     group.tokens += Number(row.prompt_tokens ?? 0) + Number(row.completion_tokens ?? 0);
-    if (typeof row.latency_ms === 'number') group.latencies.push(row.latency_ms);
+    // p50/p95 hanya dari request non-cached (cached=0).
+    if (!isCached && typeof row.latency_ms === 'number') group.latencies.push(row.latency_ms);
   }
 
   for (const [slug, group] of groups) {
@@ -89,16 +94,17 @@ async function rollupHour(env: Env, bucketStart: string): Promise<number> {
     const p50 = percentileNearestRank(group.latencies, 50);
     const p95 = percentileNearestRank(group.latencies, 95);
     await env.DB.prepare(
-      `INSERT INTO metrics_rollup (bucket, bucket_start, provider_slug, requests, errors, p50, p95, tokens)
-       VALUES ('1h', ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO metrics_rollup (bucket, bucket_start, provider_slug, requests, errors, cached, p50, p95, tokens)
+       VALUES ('1h', ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(bucket, bucket_start, provider_slug) DO UPDATE SET
          requests = excluded.requests,
          errors = excluded.errors,
+         cached = excluded.cached,
          p50 = excluded.p50,
          p95 = excluded.p95,
          tokens = excluded.tokens`,
     )
-      .bind(bucketStart, slug, group.requests, group.errors, p50, p95, group.tokens)
+      .bind(bucketStart, slug, group.requests, group.errors, group.cached, p50, p95, group.tokens)
       .run();
   }
   return groups.size;
@@ -127,6 +133,7 @@ interface DailyGroupRow {
   provider_slug: string;
   requests: number;
   errors: number;
+  cached: number;
   tokens: number;
 }
 
@@ -145,7 +152,7 @@ export interface DailyRollupResult {
 export async function runMetricsDailyCron(env: Env): Promise<DailyRollupResult> {
   const { results } = await env.DB.prepare(
     `SELECT substr(bucket_start, 1, 10) AS day, provider_slug,
-            SUM(requests) AS requests, SUM(errors) AS errors, SUM(tokens) AS tokens
+            SUM(requests) AS requests, SUM(errors) AS errors, SUM(cached) AS cached, SUM(tokens) AS tokens
        FROM metrics_rollup
       WHERE bucket = '1h'
         AND datetime(bucket_start) >= datetime('now', ?)
@@ -170,6 +177,7 @@ export async function runMetricsDailyCron(env: Env): Promise<DailyRollupResult> 
       `SELECT provider_slug, latency_ms
          FROM requests
         WHERE provider_slug IS NOT NULL AND latency_ms IS NOT NULL
+          AND COALESCE(cached, 0) = 0
           AND ts >= ? AND ts < ?`,
     )
       .bind(dayStart, dayEnd)
@@ -187,11 +195,12 @@ export async function runMetricsDailyCron(env: Env): Promise<DailyRollupResult> 
     for (const row of rows) {
       const latencies = (latenciesByProvider.get(row.provider_slug) ?? []).sort((a, b) => a - b);
       await env.DB.prepare(
-        `INSERT INTO metrics_rollup (bucket, bucket_start, provider_slug, requests, errors, p50, p95, tokens)
-         VALUES ('1d', ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO metrics_rollup (bucket, bucket_start, provider_slug, requests, errors, cached, p50, p95, tokens)
+         VALUES ('1d', ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(bucket, bucket_start, provider_slug) DO UPDATE SET
            requests = excluded.requests,
            errors = excluded.errors,
+           cached = excluded.cached,
            p50 = excluded.p50,
            p95 = excluded.p95,
            tokens = excluded.tokens`,
@@ -201,6 +210,7 @@ export async function runMetricsDailyCron(env: Env): Promise<DailyRollupResult> 
           row.provider_slug,
           Number(row.requests ?? 0),
           Number(row.errors ?? 0),
+          Number(row.cached ?? 0),
           percentileNearestRank(latencies, 50),
           percentileNearestRank(latencies, 95),
           Number(row.tokens ?? 0),

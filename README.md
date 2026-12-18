@@ -293,14 +293,18 @@ Fase 17 (M17 metrik & laporan):
 - `src/modules/metrics.ts`: cron tiap jam `0 * * * *` menjalankan
   `runMetricsHourlyCron` — menghitung ulang bucket `1h` (jam sebelumnya dan
   jam berjalan, format `YYYY-MM-DD HH:00:00` UTC) dari `requests`: `requests`,
-  `errors` (status `NULL`/`>=400` atau `err` terisi), `tokens`
-  (`prompt_tokens + completion_tokens`), `p50`/`p95` nearest-rank atas
-  `latency_ms` (bukan rata-rata). Idempoten: hapus bucket lalu upsert
-  (`ON CONFLICT DO UPDATE`), bukan menambah.
+  `errors` (status `NULL`/`>=400` atau `err` terisi), `cached` (jumlah
+  request `cached=1`), `tokens` (`prompt_tokens + completion_tokens`),
+  `p50`/`p95` nearest-rank atas `latency_ms` **hanya dari request
+  `cached=0`** (bukan rata-rata; request cached tetap dihitung di
+  `requests`/`tokens`). Idempoten: hapus bucket lalu upsert
+  (`ON CONFLICT DO UPDATE`), bukan menambah. Kolom `cached` ditambahkan
+  migrasi `015_assets_m18.sql` (`INTEGER NOT NULL DEFAULT 0`).
 - Cron harian `0 0 * * *` menjalankan `runMetricsDailyCron`: menggabungkan
   bucket `1h` 31 hari terakhir menjadi bucket `1d` (`bucket_start=YYYY-MM-DD`;
-  p50/p95 harian dari `requests` mentah hari itu), lalu retensi: `requests`
-  > 30 hari dan `metrics_rollup` > 400 hari dipangkas.
+  `cached` dijumlahkan; p50/p95 harian dari `requests` mentah non-cached hari
+  itu), lalu retensi: `requests` > 30 hari dan `metrics_rollup` > 400 hari
+  dipangkas.
 - `src/modules/reports.ts` + rute admin (Bearer `API_KEY`):
   - `GET /api/report/cohort` → per provider: `accounts`, `median_days`,
     `p25_days`, `p75_days` (persentil linear; hari bertahan =
@@ -313,6 +317,31 @@ Fase 17 (M17 metrik & laporan):
     `provider_slug,accounts,median_days,p25_days,p75_days` atau
     `provider_slug,days,total_tokens`, tanpa BOM; `type` lain → `422
     VALIDATION`.
+
+Fase 18 (M6 kartu & telepon):
+
+- Migrasi `015_assets_m18.sql`: `cards.cooldown_minutes` dan
+  `phones.cooldown_minutes` (`INTEGER NOT NULL DEFAULT 60`) plus
+  `metrics_rollup.cached` (`INTEGER NOT NULL DEFAULT 0`).
+- `src/modules/assets.ts` + rute admin (Bearer `API_KEY`):
+  - `POST /api/cards {label, last4, bin?, exp_month, exp_year, max_uses?,
+    cooldown_minutes?, notes?}` — `last4` tepat 4 digit, `exp_month` 1..12,
+    `exp_year` >= tahun berjalan (UTC), `cooldown_minutes` 0..10080 (default
+    60); field gagal → `422 VALIDATION` dengan `detail.field`.
+  - `GET /api/cards` → `{cards, count}` dengan `usable` (boolean) dan
+    `reason` (`expired`/`exhausted`/`cooldown`/null); `PATCH /api/cards/:id`,
+    `DELETE /api/cards/:id` (akun yang memakai kartu di-reset `card_id=NULL`).
+  - `POST /api/phones {label, e164, provider?, max_uses?, cooldown_minutes?}`
+    — `e164` wajib format `+<kode><nomor>` (`^\+[1-9]\d{6,14}$`); `GET
+    /api/phones`, `PATCH /api/phones/:id`, `DELETE /api/phones/:id` (reset
+    `phone_id=NULL`).
+  - `POST /api/accounts/:id/assign {card_id?, phone_id?}` — menaikkan `uses`
+    dan menyetel `cooldown_until = now + cooldown_minutes`, mengisi
+    `accounts.card_id`/`phone_id`; menolak `409 ASSET_EXHAUSTED` bila kartu
+    kedaluwarsa, `uses >= max_uses`, atau masih cooldown.
+  - `GET /api/accounts/:id/assign` → `{account_id, cards, phones}` saran yang
+    `usable`, urut `uses` paling sedikit lalu `id`; kartu kedaluwarsa tidak
+    pernah masuk.
 
 ## Perintah
 
@@ -347,8 +376,9 @@ src/
   modules/model-map.ts # M12: model_map + alias enabled untuk /v1/models
   modules/purge.ts     # M11: kandidat purge, dry-run, arsip R2 + sha256, tombstone, cron 03:30
   modules/backup.ts    # M18: backup inc/full + manifest sha256, export/import JSON, retensi, drill
-  modules/metrics.ts   # M17: rollup metrik 1h/1d (p50/p95 nearest-rank), retensi requests/metrics
+  modules/metrics.ts   # M17: rollup metrik 1h/1d (p50/p95 nearest-rank non-cached), retensi requests/metrics
   modules/reports.ts   # M17: laporan cohort & biaya token, ekspor CSV tanpa BOM
+  modules/assets.ts    # M6: kartu & telepon, status usable, saran, assign uses/cooldown
   modules/probes.ts    # M9: probe akun, cron */15, cooling/recovered/dormant, alert latensi
   modules/accounts.ts  # tulis/baca akun, segel rahasia, transisi state, warmup, eligible, cron warmup
   modules/personas.ts  # CRUD persona + usage + proteksi hapus
@@ -681,3 +711,13 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
     serta CSV header tetap tanpa BOM; cron jam/hari memakai slot
     `0 * * * *`/`0 0 * * *` yang sudah ada. Bukti di
     `docs/acceptance/F17.md`.
+35. Perbaikan Fase 17 + Fase 18 (M6 kartu & telepon): (a) p50/p95 rollup
+    hanya dari `requests.cached=0`, `requests`/`tokens` tetap menghitung
+    semua, bucket menyimpan `cached`; (b) fixture cohort memakai hari penuh
+    (created -10 hari, dormant -3 hari) dan mencetak nilai mentah +
+    selisihnya; (c) status `usable` dihitung saat baca (`expired` → 
+    `exhausted` → `cooldown`), kartu kedaluwarsa tak pernah disarankan;
+    (d) assign menaikkan `uses` + `cooldown_until = now + cooldown_minutes`
+    (default 60), `409 ASSET_EXHAUSTED` untuk habis/cooldown/kedaluwarsa;
+    (e) hapus kartu/telepon me-reset `card_id`/`phone_id` akun ke NULL;
+    (f) migrasi 015. Bukti di `docs/acceptance/F18.md`.

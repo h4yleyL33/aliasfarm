@@ -129,6 +129,27 @@ import {
 } from '../modules/alerts.js';
 import { closeIncident, createIncident, listIncidents } from '../modules/incidents.js';
 import {
+  DEFAULT_COOLDOWN_MINUTES,
+  MAX_COOLDOWN_MINUTES,
+  assignAssets,
+  createCard,
+  createPhone,
+  deleteCard,
+  deletePhone,
+  getCard,
+  getPhone,
+  listCards,
+  listPhones,
+  suggestCards,
+  suggestPhones,
+  toPublicCard,
+  toPublicPhone,
+  updateCard,
+  updatePhone,
+  type CardInput,
+  type PhoneInput,
+} from '../modules/assets.js';
+import {
   COHORT_CSV_HEADER,
   COST_CSV_HEADER,
   COST_DEFAULT_DAYS,
@@ -1303,6 +1324,169 @@ dashboard.post('/adapters', (c) => adaptersCreateHandler(c));
 dashboard.patch('/adapters/:slug', (c) => adaptersPatchHandler(c));
 
 dashboard.post('/adapters/:slug/test', (c) => adaptersTestHandler(c));
+
+// ---------- M6: kartu & telepon (Fase 18) ----------
+
+const LAST4_RE = /^\d{4}$/;
+const BIN_RE = /^\d{1,8}$/;
+const E164_RE = /^\+[1-9]\d{6,14}$/;
+
+function parseCardCreate(body: Json): CardInput {
+  const label = requireString(body, 'label', { min: 1, max: 80 });
+  const last4 = requireString(body, 'last4', { min: 4, max: 4 });
+  if (!LAST4_RE.test(last4)) throw new AppError('VALIDATION', { field: 'last4' });
+  let bin: string | null = null;
+  if ('bin' in body) {
+    const value = optionalString(body, 'bin', { max: 8 });
+    if (value !== null && value !== undefined) {
+      if (!BIN_RE.test(value)) throw new AppError('VALIDATION', { field: 'bin' });
+      bin = value;
+    }
+  }
+  const exp_month = requireInt(body, 'exp_month', { min: 1, max: 12 });
+  const exp_year = requireInt(body, 'exp_year', { min: new Date().getUTCFullYear(), max: 2200 });
+  const max_uses = optionalIntOrNull(body, 'max_uses', { min: 1, max: 1_000_000 }) ?? null;
+  const cooldown_minutes =
+    optionalInt(body, 'cooldown_minutes', { min: 0, max: MAX_COOLDOWN_MINUTES }) ?? DEFAULT_COOLDOWN_MINUTES;
+  const notes = optionalString(body, 'notes', { max: 500 }) ?? null;
+  return { label, last4, bin, exp_month, exp_year, max_uses, cooldown_minutes, notes };
+}
+
+function parseCardPatch(body: Json): Partial<CardInput> {
+  const patch: Partial<CardInput> = {};
+  if ('label' in body) patch.label = requireString(body, 'label', { min: 1, max: 80 });
+  if ('last4' in body) {
+    const last4 = requireString(body, 'last4', { min: 4, max: 4 });
+    if (!LAST4_RE.test(last4)) throw new AppError('VALIDATION', { field: 'last4' });
+    patch.last4 = last4;
+  }
+  if ('bin' in body) {
+    const value = optionalString(body, 'bin', { max: 8 });
+    if (value === null || value === undefined) patch.bin = null;
+    else {
+      if (!BIN_RE.test(value)) throw new AppError('VALIDATION', { field: 'bin' });
+      patch.bin = value;
+    }
+  }
+  if ('exp_month' in body) patch.exp_month = requireInt(body, 'exp_month', { min: 1, max: 12 });
+  if ('exp_year' in body) {
+    patch.exp_year = requireInt(body, 'exp_year', { min: new Date().getUTCFullYear(), max: 2200 });
+  }
+  if ('max_uses' in body) patch.max_uses = optionalIntOrNull(body, 'max_uses', { min: 1, max: 1_000_000 }) ?? null;
+  if ('cooldown_minutes' in body) {
+    patch.cooldown_minutes = requireInt(body, 'cooldown_minutes', { min: 0, max: MAX_COOLDOWN_MINUTES });
+  }
+  if ('notes' in body) patch.notes = optionalString(body, 'notes', { max: 500 }) ?? null;
+  return patch;
+}
+
+function parsePhoneCreate(body: Json): PhoneInput {
+  const label = requireString(body, 'label', { min: 1, max: 80 });
+  const e164 = requireString(body, 'e164', { min: 8, max: 16 });
+  if (!E164_RE.test(e164)) throw new AppError('VALIDATION', { field: 'e164' });
+  const provider = optionalString(body, 'provider', { max: 40 }) ?? null;
+  const max_uses = optionalIntOrNull(body, 'max_uses', { min: 1, max: 1_000_000 }) ?? null;
+  const cooldown_minutes =
+    optionalInt(body, 'cooldown_minutes', { min: 0, max: MAX_COOLDOWN_MINUTES }) ?? DEFAULT_COOLDOWN_MINUTES;
+  return { label, e164, provider, max_uses, cooldown_minutes };
+}
+
+function parsePhonePatch(body: Json): Partial<PhoneInput> {
+  const patch: Partial<PhoneInput> = {};
+  if ('label' in body) patch.label = requireString(body, 'label', { min: 1, max: 80 });
+  if ('e164' in body) {
+    const e164 = requireString(body, 'e164', { min: 8, max: 16 });
+    if (!E164_RE.test(e164)) throw new AppError('VALIDATION', { field: 'e164' });
+    patch.e164 = e164;
+  }
+  if ('provider' in body) patch.provider = optionalString(body, 'provider', { max: 40 }) ?? null;
+  if ('max_uses' in body) patch.max_uses = optionalIntOrNull(body, 'max_uses', { min: 1, max: 1_000_000 }) ?? null;
+  if ('cooldown_minutes' in body) {
+    patch.cooldown_minutes = requireInt(body, 'cooldown_minutes', { min: 0, max: MAX_COOLDOWN_MINUTES });
+  }
+  return patch;
+}
+
+admin.get('/cards', async (c) => {
+  const rows = await listCards(c.env.DB);
+  const cards = rows.map((row) => toPublicCard(row));
+  return c.json({ cards, count: cards.length });
+});
+
+admin.post('/cards', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const row = await createCard(c.env.DB, parseCardCreate(body));
+  return c.json({ card: toPublicCard(row) }, 201 as ContentfulStatusCode);
+});
+
+admin.patch('/cards/:id', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const body = readJsonObject(c.get('bodyBytes'));
+  const patch = parseCardPatch(body);
+  if (Object.keys(patch).length === 0) throw new AppError('VALIDATION', { field: 'body' });
+  const existing = await getCard(c.env.DB, id);
+  if (!existing) throw new AppError('NOT_FOUND');
+  const row = await updateCard(c.env.DB, id, patch);
+  if (!row) throw new AppError('NOT_FOUND');
+  return c.json({ card: toPublicCard(row) });
+});
+
+admin.delete('/cards/:id', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const deleted = await deleteCard(c.env.DB, id);
+  if (!deleted) throw new AppError('NOT_FOUND');
+  return c.json({ deleted: true, id });
+});
+
+admin.get('/phones', async (c) => {
+  const rows = await listPhones(c.env.DB);
+  const phones = rows.map((row) => toPublicPhone(row));
+  return c.json({ phones, count: phones.length });
+});
+
+admin.post('/phones', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const row = await createPhone(c.env.DB, parsePhoneCreate(body));
+  return c.json({ phone: toPublicPhone(row) }, 201 as ContentfulStatusCode);
+});
+
+admin.patch('/phones/:id', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const body = readJsonObject(c.get('bodyBytes'));
+  const patch = parsePhonePatch(body);
+  if (Object.keys(patch).length === 0) throw new AppError('VALIDATION', { field: 'body' });
+  const existing = await getPhone(c.env.DB, id);
+  if (!existing) throw new AppError('NOT_FOUND');
+  const row = await updatePhone(c.env.DB, id, patch);
+  if (!row) throw new AppError('NOT_FOUND');
+  return c.json({ phone: toPublicPhone(row) });
+});
+
+admin.delete('/phones/:id', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const deleted = await deletePhone(c.env.DB, id);
+  if (!deleted) throw new AppError('NOT_FOUND');
+  return c.json({ deleted: true, id });
+});
+
+admin.get('/accounts/:id/assign', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const account = await getAccount(c.env.DB, id);
+  if (!account) throw new AppError('NOT_FOUND');
+  const cards = await suggestCards(c.env.DB);
+  const phones = await suggestPhones(c.env.DB);
+  return c.json({ account_id: id, cards, phones });
+});
+
+admin.post('/accounts/:id/assign', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const body = readJsonObject(c.get('bodyBytes'));
+  const cardId = 'card_id' in body && body.card_id !== null ? requireInt(body, 'card_id', { min: 1 }) : undefined;
+  const phoneId = 'phone_id' in body && body.phone_id !== null ? requireInt(body, 'phone_id', { min: 1 }) : undefined;
+  if (cardId === undefined && phoneId === undefined) throw new AppError('VALIDATION', { field: 'body' });
+  const result = await assignAssets(c.env.DB, id, { card_id: cardId, phone_id: phoneId });
+  return c.json(result);
+});
 
 // ---------- M17: laporan (Fase 17) ----------
 
