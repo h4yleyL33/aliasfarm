@@ -16,6 +16,7 @@ import type { Env } from '../env.js';
 import { generateBackupCodes, generatePassword, generateTotpSecret, totpVerify } from '../lib/crypto.js';
 import { assertPersonaExists } from './personas.js';
 import { assertProviderExists } from './providers.js';
+import { enqueueRescue } from './rescue.js';
 
 export const ACCOUNT_STATES = [
   'created',
@@ -393,6 +394,9 @@ export async function transitionAccount(
     to: target,
     reason: reason ?? null,
   });
+  if (target === 'cooling' || target === 'dormant') {
+    await enqueueRescue(db, id, target);
+  }
   const row = await getAccount(db, id);
   if (!row) throw new AppError('INTERNAL', 'account');
   return { account: toPublicAccount(row), from, to: target };

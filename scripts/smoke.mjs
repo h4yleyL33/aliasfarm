@@ -185,6 +185,15 @@ function purgeFixtures(label) {
         ['DELETE FROM accounts WHERE alias LIKE ?', 'f19-%'],
         ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f19-%'],
         ['DELETE FROM providers WHERE slug LIKE ?', 'f19-%'],
+        // Fase 20: rescue queue fixtures.
+        ['DELETE FROM rescue_queue WHERE account_id IN (SELECT id FROM accounts WHERE alias LIKE ?)', 'f20-%'],
+        ['DELETE FROM rescue_queue WHERE account_id IN (SELECT id FROM accounts WHERE provider_slug LIKE ?)', 'f20-%'],
+        ['DELETE FROM alerts WHERE ref LIKE ?', 'f20-%'],
+        ['DELETE FROM alerts WHERE dedupe_key LIKE ?', 'rescue.stale:%'],
+        ['DELETE FROM events WHERE ref LIKE ?', 'f20-%'],
+        ['DELETE FROM accounts WHERE alias LIKE ?', 'f20-%'],
+        ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f20-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f20-%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
@@ -5483,6 +5492,215 @@ try {
     const row = res.body.accounts.find((a) => a.id === idThrow);
     expect(row.trial_kind === 'throwaway' && row.credit_balance === 0, `baris low: ${JSON.stringify(row)}`);
     return `throw_id=${idThrow} muncul=true dur_id=${idDur} muncul=false rich_id=${idRich} muncul=false count=${res.body.count} baris(throw)={id:${row.id},provider:${row.provider_slug},saldo:${row.credit_balance},trial:${row.trial_kind}}`;
+  });
+
+  // ================= Fase 19 closure (tutup celah F19) =================
+
+  await check('F19 closure (1) days_until_zero null saat saldo <= 0 maupun laju 0', async () => {
+    const negId = allSql("SELECT id FROM accounts WHERE alias = 'f19-a@f19.test'")[0]?.id;
+    const negBurn = await getJson(`/api/accounts/${negId}/burn`);
+    expect(
+      negBurn.status === 200 && negBurn.body?.credit_balance === -10 && negBurn.body?.rate_per_day > 0 && negBurn.body?.days_until_zero === null,
+      `burn saldo negatif: ${negBurn.raw.slice(0, 240)}`,
+    );
+    const zeroId = f19Acc('f19-zero@f19.test');
+    const top = await postJson(`/api/accounts/${zeroId}/credits`, { delta: 50, reason: 'topup' });
+    expect(top.status === 200, `topup: ${top.status}`);
+    const zeroBurn = await getJson(`/api/accounts/${zeroId}/burn`);
+    expect(
+      zeroBurn.status === 200 && zeroBurn.body?.credit_balance === 50 && zeroBurn.body?.rate_per_day === 0 && zeroBurn.body?.days_until_zero === null,
+      `burn laju nol: ${zeroBurn.raw.slice(0, 240)}`,
+    );
+    return `saldo_negatif=${negBurn.body.credit_balance} laju=${negBurn.body.rate_per_day} days=${negBurn.body.days_until_zero} saldo_positif=${zeroBurn.body.credit_balance} laju=${zeroBurn.body.rate_per_day} days=${zeroBurn.body.days_until_zero}`;
+  });
+
+  await check('F19 closure (1/5) burn hanya menghitung 7 hari: entri 8 hari lalu diabaikan', async () => {
+    const id = f19Acc('f19-old@f19.test');
+    const top = await postJson(`/api/accounts/${id}/credits`, { delta: 100, reason: 'topup' });
+    expect(top.status === 200, `topup: ${top.status}`);
+    runSql(
+      "INSERT INTO credits_ledger (account_id, delta, reason, balance_after, created_at) VALUES (?, -50, 'usage', 50, datetime('now', '-8 days'))",
+      [id],
+    );
+    const before = await getJson(`/api/accounts/${id}/burn`);
+    expect(
+      before.status === 200 && before.body?.total_delta_negatif === 0 && before.body?.rate_per_day === 0 && before.body?.days_until_zero === null,
+      `burn dengan entri 8 hari: ${before.raw.slice(0, 240)}`,
+    );
+    const recent = await postJson(`/api/accounts/${id}/credits`, { delta: -5, reason: 'usage' });
+    expect(recent.status === 200, `recent -5: ${recent.status}`);
+    const after = await getJson(`/api/accounts/${id}/burn`);
+    const expectedDays = Math.ceil(95 / (5 / 7));
+    expect(
+      after.status === 200 && after.body?.total_delta_negatif === -5 && after.body?.days_until_zero === expectedDays,
+      `burn setelah entri terkini: ${after.raw.slice(0, 240)}`,
+    );
+    return `hanya_lama: total=${before.body.total_delta_negatif} laju=${before.body.rate_per_day} days=${before.body.days_until_zero}; dengan_terkini: total=${after.body.total_delta_negatif} saldo=${after.body.credit_balance} laju=${after.body.rate_per_day} days=${after.body.days_until_zero} expected=${expectedDays}`;
+  });
+
+  await check('F19 closure (2) delta 0 / bukan bilangan bulat dan reason kosong / >64 karakter -> 422', async () => {
+    const id = allSql("SELECT id FROM accounts WHERE alias = 'f19-zero@f19.test'")[0]?.id;
+    const before = await getJson(`/api/accounts/${id}/credits`);
+    const cases = [
+      [{ delta: 0, reason: 'topup' }, 'delta'],
+      [{ delta: 1.5, reason: 'topup' }, 'delta'],
+      [{ delta: '5', reason: 'topup' }, 'delta'],
+      [{ delta: 5, reason: '' }, 'reason'],
+      [{ delta: 5, reason: 'x'.repeat(65) }, 'reason'],
+    ];
+    const observed = [];
+    for (const [payload, field] of cases) {
+      const res = await postJson(`/api/accounts/${id}/credits`, payload);
+      expect(
+        res.status === 422 && res.body?.code === 'VALIDATION' && res.body?.detail?.field === field,
+        `payload=${JSON.stringify(payload)} -> ${res.status} ${res.raw.slice(0, 180)}`,
+      );
+      observed.push(`${res.status}:${res.body?.detail?.field}`);
+    }
+    const after = await getJson(`/api/accounts/${id}/credits`);
+    expect(after.body?.count === before.body?.count && after.body?.credit_balance === before.body?.credit_balance, `state berubah: ${after.raw.slice(0, 200)}`);
+    return `kasus=${cases.length} hasil=[${observed.join(',')}] entri=${after.body?.count} saldo=${after.body?.credit_balance}`;
+  });
+
+  await check('F19 closure (3) GET /api/accounts/:id/credits mengembalikan entri terurut + saldo', async () => {
+    const id = allSql("SELECT id FROM accounts WHERE alias = 'f19-c@f19.test'")[0]?.id;
+    const hist = await getJson(`/api/accounts/${id}/credits`);
+    const entries = hist.body?.entries ?? [];
+    const deltas = entries.map((e) => e.delta);
+    const ids = entries.map((e) => e.id);
+    const ordered = ids.every((v, i) => i === 0 || v > ids[i - 1]);
+    expect(hist.status === 200 && hist.body?.credit_balance === 45, `history: ${hist.raw.slice(0, 200)}`);
+    expect(
+      entries.length === 5 && ordered && JSON.stringify(deltas) === JSON.stringify([100, -30, -20, 5, -10]) && entries[4].balance_after === hist.body.credit_balance,
+      `entri tidak terurut/konsisten: ${JSON.stringify({ ids, deltas, balance: hist.body?.credit_balance })}`,
+    );
+    return `account_id=${id} saldo=${hist.body.credit_balance} count=${hist.body.count} ids=[${ids.join(',')}] deltas=[${deltas.join(',')}] terurut=true`;
+  });
+
+  await check('F19 closure (4) atomik: 10 request paralel +1 dari saldo 0 -> saldo 10, balance_after unik 1..10', async () => {
+    const id = f19Acc('f19-par@f19.test');
+    const results = await Promise.all(
+      Array.from({ length: 10 }, () => postJson(`/api/accounts/${id}/credits`, { delta: 1, reason: 'topup' })),
+    );
+    const statuses = results.map((r) => r.status);
+    expect(statuses.every((s) => s === 200), `status paralel: ${statuses.join(',')} body0=${results[0]?.raw?.slice(0, 200)}`);
+    const hist = await getJson(`/api/accounts/${id}/credits`);
+    const entries = hist.body?.entries ?? [];
+    const ledgers = entries.map((e) => e.balance_after).sort((a, b) => a - b);
+    const responses = results.map((r) => r.body?.entry?.balance_after).sort((a, b) => a - b);
+    const acc = allSql('SELECT credit_balance FROM accounts WHERE id = ?', [id])[0];
+    const expected = '1,2,3,4,5,6,7,8,9,10';
+    expect(
+      hist.status === 200 && hist.body?.credit_balance === 10 && hist.body?.count === 10 && ledgers.join(',') === expected && acc?.credit_balance === 10,
+      `state akhir: ${JSON.stringify({ balance: hist.body?.credit_balance, count: hist.body?.count, ledgers, acc })}`,
+    );
+    expect(responses.join(',') === expected, `respons balance_after tidak unik 1..10: ${responses.join(',')}`);
+    return `paralel=10 status=200${statuses.filter((s) => s === 200).length === 10 ? '' : '?'} saldo=${hist.body.credit_balance} count=${hist.body.count} balance_after=[${ledgers.join(',')}] unik=true account.credit_balance=${acc.credit_balance}`;
+  });
+
+  // ================= Fase 20 — M10 rescue queue =================
+
+  const f20Acc = (alias, state = 'active') => {
+    runSql('DELETE FROM rescue_queue WHERE account_id IN (SELECT id FROM accounts WHERE alias = ?)', [alias]);
+    runSql('DELETE FROM accounts WHERE alias = ?', [alias]);
+    runSql(
+      'INSERT INTO accounts (alias, provider_slug, email, state) VALUES (?, ?, ?, ?)',
+      [alias, 'f20-p', `${alias}@example.com`, state],
+    );
+    return allSql('SELECT id FROM accounts WHERE alias = ? ORDER BY id DESC LIMIT 1', [alias])[0]?.id;
+  };
+
+  await check('F20 akun cooling -> item pending dengan checklist cooling', async () => {
+    const id = f20Acc('f20-a@f20.test', 'active');
+    const tr = await postJson(`/api/accounts/${id}/transition`, { to: 'cooling', reason: 'uji-rescue' });
+    expect(tr.status === 200 && tr.body?.to === 'cooling', `transisi cooling: ${tr.status} ${tr.raw.slice(0, 200)}`);
+    const list = await getJson('/api/rescue?state=pending');
+    expect(list.status === 200 && Array.isArray(list.body?.items), `list rescue: ${list.status} ${list.raw.slice(0, 200)}`);
+    const item = list.body.items.find((x) => x.account_id === id);
+    const expectedChecklist = ['cek email terbaru', 'login manual', 'isi TOTP', 'catat hasil'];
+    expect(
+      item && item.reason === 'cooling' && item.state === 'pending' && JSON.stringify(item.checklist) === JSON.stringify(expectedChecklist),
+      `item cooling: ${JSON.stringify(item)}`,
+    );
+    return `account_id=${id} rescue_id=${item.id} reason=${item.reason} state=${item.state} checklist=${JSON.stringify(item.checklist)}`;
+  });
+
+  await check('F20 enqueue ganda -> tetap satu item terbuka per akun', async () => {
+    const id = allSql("SELECT id FROM accounts WHERE alias = 'f20-a@f20.test'")[0]?.id;
+    const back = await postJson(`/api/accounts/${id}/transition`, { to: 'active', reason: 'uji-duplikat' });
+    expect(back.status === 200, `kembali active: ${back.status} ${back.raw.slice(0, 160)}`);
+    const again = await postJson(`/api/accounts/${id}/transition`, { to: 'cooling', reason: 'uji-duplikat' });
+    expect(again.status === 200, `cooling lagi: ${again.status} ${again.raw.slice(0, 160)}`);
+    const rows = allSql('SELECT id, state FROM rescue_queue WHERE account_id = ? ORDER BY id', [id]);
+    const list = await getJson('/api/rescue');
+    const open = (list.body?.items ?? []).filter((x) => x.account_id === id);
+    expect(rows.length === 1 && open.length === 1 && open[0].state === 'pending', `duplikat: rows=${JSON.stringify(rows)} open=${JSON.stringify(open)}`);
+    return `account_id=${id} baris_db=${rows.length} item_terbuka=${open.length} rescue_id=${open[0].id}`;
+  });
+
+  await check('F20 PATCH working lalu done -> akun active, fail_count 0, cooling_at NULL, event rescue.done, closed_at terisi', async () => {
+    const id = allSql("SELECT id FROM accounts WHERE alias = 'f20-a@f20.test'")[0]?.id;
+    const rid = allSql("SELECT id FROM rescue_queue WHERE account_id = ? AND state IN ('pending','working')", [id])[0]?.id;
+    runSql("UPDATE accounts SET fail_count = 3, cooling_at = datetime('now') WHERE id = ?", [id]);
+    const work = await patchJson(`/api/rescue/${rid}`, { state: 'working', checklist: ['cek manual', 'selesai'] });
+    expect(work.status === 200 && work.body?.item?.state === 'working' && JSON.stringify(work.body.item.checklist) === JSON.stringify(['cek manual', 'selesai']), `working: ${work.status} ${work.raw.slice(0, 200)}`);
+    const done = await patchJson(`/api/rescue/${rid}`, { state: 'done' });
+    expect(done.status === 200 && done.body?.item?.state === 'done' && !!done.body?.item?.closed_at, `done: ${done.status} ${done.raw.slice(0, 200)}`);
+    const acc = allSql('SELECT state, fail_count, cooling_at FROM accounts WHERE id = ?', [id])[0];
+    expect(acc?.state === 'active' && acc?.fail_count === 0 && acc?.cooling_at === null, `akun setelah done: ${JSON.stringify(acc)}`);
+    const events = allSql("SELECT kind, ref FROM events WHERE kind = 'rescue.done' AND ref = 'f20-a@f20.test'");
+    expect(events.length === 1, `event rescue.done: ${JSON.stringify(events)}`);
+    return `rescue_id=${rid} working=${work.body.item.state} done=${done.body.item.state} closed_at=${done.body.item.closed_at} akun=${acc.state}/fail=${acc.fail_count}/cooling_at=${acc.cooling_at} event=${events[0].kind}`;
+  });
+
+  await check('F20 abandoned -> akun tetap dormant, event rescue.abandoned, closed_at terisi', async () => {
+    const id = f20Acc('f20-b@f20.test', 'cooling');
+    const tr = await postJson(`/api/accounts/${id}/transition`, { to: 'dormant', reason: 'uji-abandon' });
+    expect(tr.status === 200 && tr.body?.to === 'dormant', `transisi dormant: ${tr.status} ${tr.raw.slice(0, 200)}`);
+    const list = await getJson('/api/rescue?state=pending');
+    const item = (list.body?.items ?? []).find((x) => x.account_id === id);
+    const expectedChecklist = ['cek apakah akun masih ada', 'reset password bila bisa', 'login ulang', 'catat hasil'];
+    expect(item && item.reason === 'dormant' && JSON.stringify(item.checklist) === JSON.stringify(expectedChecklist), `item dormant: ${JSON.stringify(item)}`);
+    const ab = await patchJson(`/api/rescue/${item.id}`, { state: 'abandoned' });
+    expect(ab.status === 200 && ab.body?.item?.state === 'abandoned' && !!ab.body?.item?.closed_at, `abandoned: ${ab.status} ${ab.raw.slice(0, 200)}`);
+    const acc = allSql('SELECT state FROM accounts WHERE id = ?', [id])[0];
+    expect(acc?.state === 'dormant', `state akun setelah abandoned: ${JSON.stringify(acc)}`);
+    const events = allSql("SELECT kind FROM events WHERE kind = 'rescue.abandoned' AND ref = 'f20-b@f20.test'");
+    expect(events.length === 1, `event rescue.abandoned: ${JSON.stringify(events)}`);
+    return `rescue_id=${item.id} reason=${item.reason} state=${ab.body.item.state} closed_at=${ab.body.item.closed_at} akun=${acc.state} event=${events[0].kind}`;
+  });
+
+  await check('F20 item pending 15 hari -> 1 alert warn rescue.stale, cron ulang tidak menambah', async () => {
+    const id = f20Acc('f20-c@f20.test', 'cooling');
+    const tr = await postJson(`/api/accounts/${id}/transition`, { to: 'dormant', reason: 'uji-stale' });
+    expect(tr.status === 200, `transisi stale: ${tr.status} ${tr.raw.slice(0, 160)}`);
+    const rid = allSql("SELECT id FROM rescue_queue WHERE account_id = ? AND state IN ('pending','working')", [id])[0]?.id;
+    runSql("UPDATE rescue_queue SET created_at = datetime('now', '-15 days') WHERE id = ?", [rid]);
+    const cron1 = await runCron('*/15 * * * *');
+    expect(cron1.status === 200, `cron1 stale: ${cron1.status} ${cron1.raw.slice(0, 200)}`);
+    const alerts1 = allSql("SELECT id, severity FROM alerts WHERE kind = 'rescue.stale' AND ref = 'f20-c@f20.test'");
+    expect(alerts1.length === 1 && alerts1[0].severity === 'warn', `alert stale pertama: ${JSON.stringify(alerts1)}`);
+    const cron2 = await runCron('*/15 * * * *');
+    expect(cron2.status === 200, `cron2 stale: ${cron2.status}`);
+    const alerts2 = allSql("SELECT id, severity FROM alerts WHERE kind = 'rescue.stale' AND ref = 'f20-c@f20.test'");
+    expect(alerts2.length === 1, `alert stale berulang: ${JSON.stringify(alerts2)}`);
+    return `rescue_id=${rid} umur=-15hari cron1=${cron1.status} alerts=${alerts1.length}/${alerts1[0].severity} cron2=${cron2.status} alerts_setelah_cron2=${alerts2.length}`;
+  });
+
+  await check('F20 dashboard menampilkan panel rescue + item dan tombol Ambil/Selesai', async () => {
+    const id = f20Acc('f20-d@f20.test', 'active');
+    const tr = await postJson(`/api/accounts/${id}/transition`, { to: 'cooling', reason: 'uji-dashboard' });
+    expect(tr.status === 200, `transisi dashboard: ${tr.status} ${tr.raw.slice(0, 160)}`);
+    const monRes = await fetch(`${BASE}/monitor`, { headers: { cookie: f12.sessionPair } });
+    const html = await monRes.text();
+    expect(monRes.status === 200, `/monitor: ${monRes.status}`);
+    expect(html.includes('Antrean rescue') && html.includes('id="rescue"') && html.includes('Ambil') && html.includes('Selesai'), 'panel/tombol rescue tidak ditemukan di HTML');
+    const viaDash = await f12Get('/api/dashboard/rescue');
+    const item = (viaDash.body?.items ?? []).find((x) => x.account_id === id);
+    expect(viaDash.status === 200 && !!item && item.state === 'pending', `dashboard rescue API: ${viaDash.status} ${viaDash.raw.slice(0, 200)}`);
+    const patchDash = await f12Mutate(`/api/dashboard/rescue/${item.id}`, 'PATCH', { state: 'working' });
+    expect(patchDash.status === 200 && patchDash.body?.item?.state === 'working', `dashboard PATCH: ${patchDash.status} ${patchDash.raw.slice(0, 200)}`);
+    return `account_id=${id} rescue_id=${item.id} html_panel=true tombol=Ambil,Selesai dashboard_api=${viaDash.status} patch=${patchDash.status}/${patchDash.body.item.state}`;
   });
 
   stopMock(mockChild);

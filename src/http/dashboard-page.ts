@@ -122,6 +122,14 @@ export function monitorPageHtml(): string {
 </section>
 
 <section>
+  <h2>Antrean rescue</h2>
+  <table>
+    <thead><tr><th>ID</th><th>Akun</th><th>Alasan</th><th>State</th><th>Checklist</th><th>Aksi</th></tr></thead>
+    <tbody id="rescue"></tbody>
+  </table>
+</section>
+
+<section>
   <h2>Kuota &amp; cooldown per akun</h2>
   <table>
     <thead><tr><th>ID</th><th>Alias</th><th>Provider</th><th>State</th><th>Kuota</th><th>Cooldown</th><th>Rahasia</th></tr></thead>
@@ -210,7 +218,7 @@ export function monitorPageHtml(): string {
   function fmtMs(v) { return v === null || v === undefined ? '—' : v + ' ms'; }
   function fmtPct(v) { return (Math.round(v * 10000) / 100) + '%'; }
 
-  var state = { overview: null, accounts: [], models: [], adapters: [], cooldownTimer: null, reveal: {} };
+  var state = { overview: null, accounts: [], rescue: [], models: [], adapters: [], cooldownTimer: null, reveal: {} };
 
   function renderFlags(flags) {
     ['router_enabled', 'purge_enabled', 'maintenance'].forEach(function (key) {
@@ -328,6 +336,45 @@ export function monitorPageHtml(): string {
     });
   }
 
+  function renderRescue() {
+    var body = document.getElementById('rescue');
+    if (!body) return;
+    body.textContent = '';
+    if (!state.rescue.length) {
+      var empty = el('tr');
+      empty.appendChild(el('td', { colspan: '6', class: 'muted' }, 'Tidak ada antrean rescue'));
+      body.appendChild(empty);
+      return;
+    }
+    state.rescue.forEach(function (r) {
+      var tr = el('tr');
+      tr.appendChild(el('td', null, String(r.id)));
+      tr.appendChild(el('td', { class: 'mono' }, (r.alias || ('#' + r.account_id)) + (r.provider_slug ? ' / ' + r.provider_slug : '')));
+      tr.appendChild(el('td', null, r.reason));
+      tr.appendChild(el('td', null, r.state));
+      tr.appendChild(el('td', { class: 'mono' }, (r.checklist || []).join(' | ')));
+      var tdA = el('td'); var wrap = el('div', { class: 'row-actions' });
+      if (r.state === 'pending') {
+        var ambil = el('button', { type: 'button', class: 'ghost' }, 'Ambil');
+        ambil.addEventListener('click', function () {
+          api('/api/dashboard/rescue/' + r.id, { method: 'PATCH', body: { state: 'working' } })
+            .then(refresh).catch(function (e) { alert('Gagal ambil rescue: ' + e.message); });
+        });
+        wrap.appendChild(ambil);
+      }
+      if (r.state === 'pending' || r.state === 'working') {
+        var selesai = el('button', { type: 'button' }, 'Selesai');
+        selesai.addEventListener('click', function () {
+          api('/api/dashboard/rescue/' + r.id, { method: 'PATCH', body: { state: 'done' } })
+            .then(refresh).catch(function (e) { alert('Gagal selesai rescue: ' + e.message); });
+        });
+        wrap.appendChild(selesai);
+      }
+      tdA.appendChild(wrap); tr.appendChild(tdA);
+      body.appendChild(tr);
+    });
+  }
+
   function renderModels() {
     var body = document.getElementById('model-map');
     body.textContent = '';
@@ -389,13 +436,15 @@ export function monitorPageHtml(): string {
       api('/api/dashboard/overview'),
       api('/api/dashboard/accounts'),
       api('/api/dashboard/model_map'),
-      api('/api/dashboard/adapters')
+      api('/api/dashboard/adapters'),
+      api('/api/dashboard/rescue')
     ]).then(function (res) {
       renderOverview(res[0]);
       state.accounts = res[1].accounts || [];
       state.models = res[2].models || [];
       state.adapters = res[3].adapters || [];
-      renderAccounts(); renderModels(); renderAdapters(); tickCountdowns();
+      state.rescue = res[4].items || [];
+      renderAccounts(); renderRescue(); renderModels(); renderAdapters(); tickCountdowns();
     }).catch(function (e) {
       if (String(e.message).indexOf('401') === 0) window.location.href = '/login';
     });

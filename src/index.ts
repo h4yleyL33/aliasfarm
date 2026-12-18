@@ -17,6 +17,7 @@ import { runBackupCron } from './modules/backup.js';
 import { runDomainHealthCron } from './modules/domains.js';
 import { runAlertCron } from './modules/alerts.js';
 import { runMetricsDailyCron, runMetricsHourlyCron } from './modules/metrics.js';
+import { checkStaleRescue } from './modules/rescue.js';
 
 const app = new Hono<AppEnv>();
 
@@ -87,6 +88,9 @@ async function scheduled(controller: ScheduledController, env: Env): Promise<voi
   if (controller.cron === '*/15 * * * *') {
     const probe = await runProbeCron(env);
     console.log('cron_probe', JSON.stringify(probe));
+    // M10: item rescue terbuka > 14 hari -> alert warn rescue.stale sekali.
+    const stale = await checkStaleRescue(env);
+    if (stale > 0) console.log('cron_rescue_stale', JSON.stringify({ alerts: stale }));
   }
   if (controller.cron === '0 */6 * * *') {
     // M2/Fase 15: cek MX lewat DoH tiap 6 jam; transisi tulis domain.mx_ok/mx_fail.

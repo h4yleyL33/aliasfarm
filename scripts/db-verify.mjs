@@ -261,6 +261,30 @@ for (const required of ['ux_accounts_persona', 'idx_accounts_pick', 'idx_account
         : fail('assign_count', JSON.stringify({ cardCols, phoneCols }))
     }`,
   );
+  // Fase 20: rescue_queue (PK id, closed_at, satu item terbuka per akun).
+  const rescueCols = db.prepare('PRAGMA table_info(rescue_queue)').all();
+  const rescueNames = rescueCols.map((c) => c.name);
+  const rescuePk = rescueCols.filter((c) => c.pk > 0).map((c) => c.name);
+  const rescueIdx = db
+    .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='rescue_queue'")
+    .all()
+    .map((r) => r.name);
+  const rescueRequired = ['id', 'account_id', 'reason', 'state', 'checklist', 'created_at', 'closed_at'];
+  const rescueShapeOk =
+    rescueRequired.every((n) => rescueNames.includes(n)) &&
+    rescuePk.length === 1 &&
+    rescuePk[0] === 'id';
+  const rescueIdxOk =
+    rescueIdx.includes('ix_rescue_state') &&
+    rescueIdx.includes('ix_rescue_account') &&
+    rescueIdx.includes('ux_rescue_open_account');
+  line(
+    `cek tabel rescue_queue (F20) -> ${
+      rescueShapeOk && rescueIdxOk
+        ? `ADA (PK=${rescuePk.join(',')}, id/account_id/reason/state/checklist/created_at/closed_at + indeks open per akun)`
+        : fail('rescue_queue', JSON.stringify(rescueCols) + ' idx=' + JSON.stringify(rescueIdx))
+    }`,
+  );
 }
 
 // ---------- D. seed idempoten ----------

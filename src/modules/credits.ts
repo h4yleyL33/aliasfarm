@@ -39,28 +39,74 @@ async function getBalance(db: D1Database, accountId: number): Promise<number> {
   return Number(row.credit_balance ?? 0);
 }
 
+/**
+ * Mutasi atomik: baca saldo + insert entri + update saldo dijalankan dalam
+ * satu `db.batch`. INSERT ... SELECT menghitung `balance_after` dari saldo
+ * terkini dan menolak saldo negatif (kecuali `reason='adjust'`) tanpa menulis
+ * apa pun; UPDATE menyinkronkan `accounts.credit_balance` dari entri barusan.
+ */
 export async function addCredit(
   db: D1Database,
   accountId: number,
   delta: number,
   reason: string,
 ): Promise<CreditMutationResult> {
-  const current = await getBalance(db, accountId);
-  const next = current + delta;
-  if (next < 0 && reason !== 'adjust') {
-    throw new AppError('INSUFFICIENT_CREDIT', { credit_balance: current, delta });
+  if (!Number.isInteger(delta) || delta === 0) {
+    throw new AppError('VALIDATION', { field: 'delta' });
   }
-  const entry = await db
+  const insert = db
     .prepare(
       `INSERT INTO credits_ledger (account_id, delta, reason, balance_after)
-       VALUES (?, ?, ?, ?)
-       RETURNING id, account_id, delta, reason, balance_after, created_at`,
+       SELECT id, ?1, ?2, credit_balance + ?1
+         FROM accounts
+        WHERE id = ?3
+          AND (?1 > 0 OR ?2 = 'adjust' OR credit_balance + ?1 >= 0)`,
     )
-    .bind(accountId, delta, reason, next)
-    .first<CreditEntry>();
-  if (!entry) throw new AppError('INTERNAL');
-  await db.prepare('UPDATE accounts SET credit_balance = ? WHERE id = ?').bind(next, accountId).run();
-  return { account_id: accountId, credit_balance: next, entry };
+    .bind(delta, reason, accountId);
+  const sync = db
+    .prepare(
+      `UPDATE accounts
+          SET credit_balance = COALESCE((
+            SELECT balance_after FROM credits_ledger
+             WHERE account_id = ?1
+             ORDER BY id DESC LIMIT 1
+          ), credit_balance)
+        WHERE id = ?1`,
+    )
+    .bind(accountId);
+  const pick = db
+    .prepare(
+      `SELECT id, account_id, delta, reason, balance_after, created_at
+         FROM credits_ledger
+        WHERE id = last_insert_rowid() AND account_id = ?`,
+    )
+    .bind(accountId);
+  const results = await db.batch([insert, sync, pick]);
+  const changed = Number(results[0]?.meta?.changes ?? 0);
+  if (changed === 0) {
+    const current = await db
+      .prepare('SELECT credit_balance FROM accounts WHERE id = ?')
+      .bind(accountId)
+      .first<{ credit_balance: number }>();
+    if (!current) throw new AppError('NOT_FOUND');
+    throw new AppError('INSUFFICIENT_CREDIT', {
+      credit_balance: Number(current.credit_balance ?? 0),
+      delta,
+    });
+  }
+  const entry = ((results[2]?.results ?? [])[0] as unknown as CreditEntry | undefined) ?? null;
+  if (!entry) {
+    const last = await db
+      .prepare(
+        `SELECT id, account_id, delta, reason, balance_after, created_at
+           FROM credits_ledger WHERE account_id = ? ORDER BY id DESC LIMIT 1`,
+      )
+      .bind(accountId)
+      .first<CreditEntry>();
+    if (!last) throw new AppError('INTERNAL');
+    return { account_id: accountId, credit_balance: Number(last.balance_after), entry: last };
+  }
+  return { account_id: accountId, credit_balance: Number(entry.balance_after), entry };
 }
 
 export async function creditHistory(db: D1Database, accountId: number): Promise<CreditHistory> {
@@ -102,8 +148,7 @@ export async function burnReport(db: D1Database, accountId: number): Promise<Bur
     .first<{ total_negative: number }>();
   const totalNegative = Number(row?.total_negative ?? 0);
   const rate = Math.abs(totalNegative) / BURN_WINDOW_DAYS;
-  let daysUntilZero: number | null = null;
-  if (rate > 0) daysUntilZero = balance <= 0 ? 0 : Math.ceil(balance / rate);
+  const daysUntilZero = rate > 0 && balance > 0 ? Math.ceil(balance / rate) : null;
   return {
     account_id: accountId,
     credit_balance: balance,

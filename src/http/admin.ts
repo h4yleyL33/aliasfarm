@@ -151,6 +151,7 @@ import {
   type PhoneInput,
 } from '../modules/assets.js';
 import { addCredit, burnReport, creditHistory, lowCreditReport } from '../modules/credits.js';
+import { listRescue, patchRescue } from '../modules/rescue.js';
 import {
   COHORT_CSV_HEADER,
   COST_CSV_HEADER,
@@ -1326,6 +1327,8 @@ dashboard.post('/adapters', (c) => adaptersCreateHandler(c));
 dashboard.patch('/adapters/:slug', (c) => adaptersPatchHandler(c));
 
 dashboard.post('/adapters/:slug/test', (c) => adaptersTestHandler(c));
+dashboard.get('/rescue', (c) => rescueListHandler(c));
+dashboard.patch('/rescue/:id', (c) => rescuePatchHandler(c));
 
 // ---------- M6: kartu & telepon (Fase 18) ----------
 
@@ -1496,7 +1499,8 @@ admin.post('/accounts/:id/credits', async (c) => {
   const id = requireIntParam(c.req.param('id'));
   const body = readJsonObject(c.get('bodyBytes'));
   const delta = requireInt(body, 'delta', { min: -1_000_000_000, max: 1_000_000_000 });
-  const reason = requireString(body, 'reason', { min: 1, max: 120 });
+  if (delta === 0) throw new AppError('VALIDATION', { field: 'delta' });
+  const reason = requireString(body, 'reason', { min: 1, max: 64 });
   const result = await addCredit(c.env.DB, id, delta, reason);
   return c.json(result);
 });
@@ -1515,6 +1519,44 @@ admin.get('/report/low', async (c) => {
   const accounts = await lowCreditReport(c.env.DB);
   return c.json({ accounts, count: accounts.length });
 });
+
+// ---------- M10: rescue queue (Fase 20) ----------
+
+function readRescuePatch(body: Json): { state: string; checklist?: string[] } {
+  const state = requireString(body, 'state', { min: 1, max: 20 });
+  if (!['working', 'done', 'abandoned'].includes(state)) {
+    throw new AppError('VALIDATION', { field: 'state' });
+  }
+  if (!('checklist' in body)) return { state };
+  const raw = body.checklist;
+  if (!Array.isArray(raw) || raw.length > 100) throw new AppError('VALIDATION', { field: 'checklist' });
+  const checklist: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') throw new AppError('VALIDATION', { field: 'checklist' });
+    const trimmed = item.trim();
+    if (trimmed.length === 0 || trimmed.length > 200) {
+      throw new AppError('VALIDATION', { field: 'checklist' });
+    }
+    checklist.push(trimmed);
+  }
+  return { state, checklist };
+}
+
+async function rescueListHandler(c: Context<AppEnv>): Promise<Response> {
+  const state = c.req.query('state');
+  const items = await listRescue(c.env.DB, { state });
+  return c.json({ items, count: items.length });
+}
+
+async function rescuePatchHandler(c: Context<AppEnv>): Promise<Response> {
+  const id = requireIntParam(c.req.param('id'));
+  const body = readJsonObject(c.get('bodyBytes'));
+  const item = await patchRescue(c.env.DB, id, readRescuePatch(body));
+  return c.json({ item });
+}
+
+admin.get('/rescue', (c) => rescueListHandler(c));
+admin.patch('/rescue/:id', (c) => rescuePatchHandler(c));
 
 // ---------- M17: laporan (Fase 17) ----------
 

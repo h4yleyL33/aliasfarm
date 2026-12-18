@@ -355,19 +355,48 @@ Fase 19 (M7 ledger kredit):
   AUTOINCREMENT` + kolom `account_id, delta, reason, balance_after,
   created_at` dan indeks `account_id` (`ix_credits_ledger_account_id`).
 - `src/modules/credits.ts` + rute admin (Bearer `API_KEY`):
-  - `POST /api/accounts/:id/credits {delta, reason}` — menghitung saldo baru,
-    menulis satu entri ledger + memperbarui `accounts.credit_balance`; hasil
-    < 0 ditolak `409 INSUFFICIENT_CREDIT` tanpa entri baru kecuali
+  - `POST /api/accounts/:id/credits {delta, reason}` — atomik dalam satu
+    `db.batch` (insert ledger bersyarat + sinkron `accounts.credit_balance`),
+    sehingga request paralel tetap menghasilkan `balance_after` unik; `delta`
+    wajib bilangan bulat != 0 dan `reason` 1..64 karakter (`422 VALIDATION`);
+    hasil < 0 ditolak `409 INSUFFICIENT_CREDIT` tanpa entri baru kecuali
     `reason = "adjust"`.
   - `GET /api/accounts/:id/credits` → `{account_id, credit_balance, entries,
     count}` riwayat urut `id`.
   - `GET /api/accounts/:id/burn` → laju 7 hari: `total_delta_negatif` (jumlah
-    delta negatif), `rate_per_day = |total|/7`, `days_until_zero` (null bila
-    laju 0; 0 bila saldo <= 0).
+    delta negatif 7 hari terakhir; entri 8 hari lalu tidak dihitung),
+    `rate_per_day = |total|/7`, `days_until_zero` (`null` bila laju 0 ATAU
+    saldo <= 0).
   - `GET /api/report/low` → akun `credit_balance = 0` dengan provider
     `trial_kind = 'throwaway'` (durable tidak ikut).
 - Kode error baru `INSUFFICIENT_CREDIT` (409) dan `ASSET_EXPIRED` (409).
   Bukti di `docs/acceptance/F19.md`.
+
+Fase 20 (M10 rescue queue):
+
+- Migrasi `018_rescue_m20.sql`: `rescue_queue` dibangun ulang dengan
+  `id INTEGER PRIMARY KEY AUTOINCREMENT`, `account_id`, `reason`, `state`
+  (`pending|working|done|abandoned`), `checklist` JSON, `created_at`,
+  `closed_at`; indeks `ix_rescue_state`, `ix_rescue_account`, dan unique
+  parsial `ux_rescue_open_account` (satu item terbuka per akun).
+- `src/modules/rescue.ts` + rute admin (Bearer `API_KEY`):
+  - Enqueue otomatis dari `transitionAccount` saat akun masuk `cooling`
+    (`reason=cooling`) atau `dormant` (`reason=dormant`); checklist default
+    JSON (`cooling`: cek email terbaru, login manual, isi TOTP, catat hasil;
+    `dormant`: cek apakah akun masih ada, reset password bila bisa, login
+    ulang, catat hasil). Idempoten: enqueue ganda tidak menambah item terbuka.
+  - `GET /api/rescue?state=` → `{items, count}`; default `pending` + `working`.
+  - `PATCH /api/rescue/:id {state, checklist?}` → `working` / `done` /
+    `abandoned` (`checklist` opsional array string). `done` → akun `active`,
+    `fail_count=0`, `cooling_at=NULL`, `closed_at` terisi, event
+    `rescue.done`; `abandoned` → akun tetap `dormant`, event
+    `rescue.abandoned`.
+  - Cron `*/15`: item terbuka > 14 hari → alert `rescue.stale` severity
+    `warn` sekali per item (dicek lewat `dedupe_key` di tabel alerts).
+- Dashboard `/monitor`: panel "Antrean rescue" + endpoint cookie-only
+  `GET/PATCH /api/dashboard/rescue` dengan tombol "Ambil" (`working`) dan
+  "Selesai" (`done`).
+- Bukti di `docs/acceptance/F20.md`.
 
 ## Perintah
 
@@ -405,7 +434,8 @@ src/
   modules/metrics.ts   # M17: rollup metrik 1h/1d (p50/p95 nearest-rank non-cached), retensi requests/metrics
   modules/reports.ts   # M17: laporan cohort & biaya token, ekspor CSV tanpa BOM
   modules/assets.ts    # M6: kartu & telepon, status usable, saran, assign assign_count/cooldown
-  modules/credits.ts   # M7: ledger kredit, burn 7 hari, report low throwaway
+  modules/credits.ts   # M7: ledger kredit atomik, burn 7 hari, report low throwaway
+  modules/rescue.ts    # M10: antrean rescue cooling/dormant, checklist, stale alert
   modules/probes.ts    # M9: probe akun, cron */15, cooling/recovered/dormant, alert latensi
   modules/accounts.ts  # tulis/baca akun, segel rahasia, transisi state, warmup, eligible, cron warmup
   modules/personas.ts  # CRUD persona + usage + proteksi hapus
@@ -759,3 +789,15 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
     selalu = `balance_after` entri terakhir; (g) `/burn` memakai total delta
     negatif 7 hari; `/api/report/low` hanya throwaway saldo 0. Bukti di
     `docs/acceptance/F19.md`.
+37. Penutupan Fase 19 + Fase 20 (M10 rescue queue): (a) `days_until_zero`
+    `null` bila saldo <= 0 atau laju 0; (b) `POST /credits` memvalidasi
+    `delta` bilangan bulat != 0 dan `reason` 1..64 (`422`), serta memakai
+    batch atomik (10 request paralel +1 → saldo 10, `balance_after` 1..10
+    unik); (c) burn mengabaikan entri lebih dari 7 hari; (d) migrasi 018
+    membangun ulang `rescue_queue` dengan `id` PK + `closed_at` + unique
+    parsial satu item terbuka per akun; (e) enqueue otomatis dari transisi
+    ke `cooling`/`dormant` dengan checklist default, idempoten; `done`
+    mengaktifkan akun kembali + event `rescue.done`, `abandoned` membiarkan
+    dormant + event `rescue.abandoned`; (f) item terbuka > 14 hari → alert
+    warn `rescue.stale` sekali; (g) dashboard menampilkan panel rescue dengan
+    tombol Ambil/Selesai. Bukti di `docs/acceptance/F20.md`.
