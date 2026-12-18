@@ -23,10 +23,12 @@
  *   header x-mock-ua diharapkan = process.env.MOCK_UA ?? 'mock/1'
  */
 import { createServer } from 'node:http';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 
 const PORT = Number(process.env.MOCK_PORT ?? 8788);
 const HOST = process.env.MOCK_HOST ?? '127.0.0.1';
 const EXPECTED_UA = process.env.MOCK_UA ?? 'mock/1';
+const HOOK_SECRET = 's3cret';
 
 const stats = {
   health_calls: 0,
@@ -43,6 +45,16 @@ const stats = {
   telegram_fail_calls: 0,
   telegram_fail: false,
   telegram_payloads: [],
+  // Fase 21 (M20): webhook receiver.
+  hook_calls: 0,
+  hook_ok: 0,
+  hook_bad_sig: 0,
+  hook_bad_ts: 0,
+  hook_fail_calls: 0,
+  hook_fail_remaining: 0,
+  hook_fail_initialized: false,
+  hook_payloads: [],
+  last_hook_event: null,
 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -87,6 +99,15 @@ const server = createServer((req, res) => {
       stats.telegram_fail_calls = 0;
       stats.telegram_fail = false;
       stats.telegram_payloads = [];
+      stats.hook_calls = 0;
+      stats.hook_ok = 0;
+      stats.hook_bad_sig = 0;
+      stats.hook_bad_ts = 0;
+      stats.hook_fail_calls = 0;
+      stats.hook_fail_remaining = 0;
+      stats.hook_fail_initialized = false;
+      stats.hook_payloads = [];
+      stats.last_hook_event = null;
     }
     send(200, { ...stats });
     return;
@@ -129,6 +150,63 @@ const server = createServer((req, res) => {
         return;
       }
       send(200, { ok: true, result: { message_id: stats.telegram_calls } });
+    });
+    return;
+  }
+
+  // Fase 21 (M20): receiver webhook.
+  //   POST /__hook      -> verifikasi x-ts (±300s) + x-sig (HMAC hex secret "s3cret")
+  //                        atas `${x-ts}.${rawBody}`; 200 valid / 401 tidak.
+  //   POST /__hook_fail -> ?n=5 memaksa n kegagalan (500) lalu sukses.
+  if (req.method === 'POST' && (url.pathname === '/__hook' || url.pathname === '/__hook_fail')) {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      stats.hook_calls += 1;
+      if (url.pathname === '/__hook_fail') {
+        if (!stats.hook_fail_initialized) {
+          const nRaw = url.searchParams.get('n');
+          const n = nRaw !== null && Number.isFinite(Number(nRaw)) ? Number(nRaw) : 5;
+          stats.hook_fail_remaining = Math.max(0, Math.trunc(n));
+          stats.hook_fail_initialized = true;
+        }
+        if (stats.hook_fail_remaining > 0) {
+          stats.hook_fail_remaining -= 1;
+          stats.hook_fail_calls += 1;
+          send(500, { ok: false, error: 'mock hook failure' });
+          return;
+        }
+      }
+      const tsRaw = req.headers['x-ts'];
+      const sigRaw = req.headers['x-sig'];
+      const now = Math.floor(Date.now() / 1000);
+      const ts = typeof tsRaw === 'string' ? Number(tsRaw) : NaN;
+      if (!Number.isFinite(ts) || Math.abs(now - ts) > 300) {
+        stats.hook_bad_ts += 1;
+        send(401, { ok: false, error: 'bad_ts' });
+        return;
+      }
+      const expected = createHmac('sha256', HOOK_SECRET).update(`${String(tsRaw)}.${rawBody}`).digest('hex');
+      const gotBuf = Buffer.from(typeof sigRaw === 'string' ? sigRaw.trim().toLowerCase() : '', 'utf8');
+      const expBuf = Buffer.from(expected, 'utf8');
+      const valid = gotBuf.length === expBuf.length && timingSafeEqual(gotBuf, expBuf);
+      if (!valid) {
+        stats.hook_bad_sig += 1;
+        send(401, { ok: false, error: 'bad_sig' });
+        return;
+      }
+      let payload = {};
+      try {
+        payload = JSON.parse(rawBody || '{}');
+      } catch {
+        payload = {};
+      }
+      stats.hook_ok += 1;
+      stats.hook_payloads.push(payload);
+      if (stats.hook_payloads.length > 100) stats.hook_payloads.shift();
+      stats.last_hook_event = typeof payload.event === 'string' ? payload.event : null;
+      send(200, { ok: true, event: stats.last_hook_event });
     });
     return;
   }

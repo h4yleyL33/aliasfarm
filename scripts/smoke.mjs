@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+﻿#!/usr/bin/env node
 /**
  * Acceptance harness aliasfarm.
  *
@@ -13,7 +13,7 @@
  * Exit code 0 hanya bila semua assertion PASS.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { createDecipheriv, createHash, hkdfSync } from 'node:crypto';
+import { createDecipheriv, createHash, createHmac, hkdfSync } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -194,6 +194,18 @@ function purgeFixtures(label) {
         ['DELETE FROM accounts WHERE alias LIKE ?', 'f20-%'],
         ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f20-%'],
         ['DELETE FROM providers WHERE slug LIKE ?', 'f20-%'],
+        ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f20-%'],
+        // Fase 21: webhook & DLQ fixtures.
+        ['DELETE FROM webhook_queue WHERE webhook_id IN (SELECT id FROM webhooks WHERE url LIKE ?)', '%f21%'],
+        ['DELETE FROM dlq WHERE webhook_id IN (SELECT id FROM webhooks WHERE url LIKE ?)', '%f21%'],
+        ['DELETE FROM webhooks WHERE url LIKE ?', '%f21%'],
+        ['DELETE FROM rescue_queue WHERE account_id IN (SELECT id FROM accounts WHERE alias LIKE ?)', 'f21-%'],
+        ['DELETE FROM alerts WHERE ref LIKE ?', 'f21-%'],
+        ['DELETE FROM events WHERE ref LIKE ?', 'f21-%'],
+        ['DELETE FROM events WHERE kind = ?', 'webhook.dead'],
+        ['DELETE FROM accounts WHERE alias LIKE ?', 'f21-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f21-%'],
+        ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f21-%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
@@ -4438,7 +4450,7 @@ try {
     expect(m.encrypted === true && m.crypto === 'aes-256-gcm' && m.nonce_bytes === 12, `manifest enkripsi: ${JSON.stringify({ encrypted: m.encrypted, crypto: m.crypto, nonce_bytes: m.nonce_bytes })}`);
     expect(Array.isArray(m.files) && m.files.length === 1 && m.files[0].key === row.key && m.files[0].sha256 === row.sha256 && m.files[0].size === row.size, `manifest files: ${JSON.stringify(m.files)}`);
     expect(m.total_files === 1 && m.total_bytes === row.size && man.body.sha256 === man.body.metadata_sha256, `manifest total: ${JSON.stringify({ total_files: m.total_files, total_bytes: m.total_bytes, size: row.size })}`);
-    expect(typeof m.tables === 'number' && m.tables === 29 && m.row_counts && Object.keys(m.row_counts).length === 29, `manifest tables: ${m.tables}/${Object.keys(m.row_counts ?? {}).length}`);
+    expect(typeof m.tables === 'number' && m.tables === 30 && m.row_counts && Object.keys(m.row_counts).length === 30, `manifest tables: ${m.tables}/${Object.keys(m.row_counts ?? {}).length}`);
     f14.incKey = row.key;
     return `key=${row.key} kind=${row.kind} size=${row.size} sha256=${row.sha256.slice(0, 16)}… encrypted=true plain_plus_48=true object_sha_match=true manifest_sha_match=true manifest_kind=${m.kind} manifest_tables=${m.tables} total_bytes=${m.total_bytes}`;
   });
@@ -4464,7 +4476,7 @@ try {
     return `key=${row.key} kind=${row.kind} size=${row.size} sha256=${row.sha256.slice(0, 16)}… encrypted=true plain_plus_48=true manifest_kind=${m.kind} manifest_tables=${m.tables} sha_match=true`;
   });
 
-  await check('F14 GET /api/export: payload AES-GCM 29 tabel, x-checksum SHA-256 ciphertext, row_counts = hitungan DB', async () => {
+  await check('F14 GET /api/export: payload AES-GCM 30 tabel, x-checksum SHA-256 ciphertext, row_counts = hitungan DB', async () => {
     const exp = await fetchExportAt(BASE);
     expect(exp.res.status === 200, `export status: ${exp.res.status}`);
     expect(exp.contentType.includes('application/octet-stream') && exp.encrypted === 'aes-256-gcm', `header export: ${exp.contentType} encrypted=${exp.encrypted}`);
@@ -4476,7 +4488,7 @@ try {
     const payload = parseJson(decoded);
     expect(payload?.format === 'aliasfarm-export/v2' && payload?.tables && typeof payload.tables === 'object', `payload: ${decoded.slice(0, 200)}`);
     const tables = Object.keys(payload.tables);
-    expect(tables.length === 29 && payload.row_counts && Object.keys(payload.row_counts).length === 29, `jumlah tabel export: ${tables.length}`);
+    expect(tables.length === 30 && payload.row_counts && Object.keys(payload.row_counts).length === 30, `jumlah tabel export: ${tables.length}`);
     expect(!tables.includes('d1_migrations'), 'd1_migrations ikut terekspor');
     const accRow = allSql('SELECT password_ct, totp_secret_ct FROM accounts WHERE id = ?', [f14.accountId])[0];
     const expAcc = payload.tables.accounts?.find((r) => Number(r.id) === f14.accountId);
@@ -4493,14 +4505,14 @@ try {
     return `status=200 bytes=${exp.buf.length} tables=${tables.length} total_rows=${totalRows} checksum=${exp.checksum.slice(0, 16)}… checksum_match=true encrypted=true ciphertext_utuh=true plaintext_bocor=false`;
   });
 
-  await check('F14 export -> import ke DB kosong: 29 tabel, row_counts identik, satu reveal sama; import kedua tidak mengubah jumlah', async () => {
+  await check('F14 export -> import ke DB kosong: 30 tabel, row_counts identik, satu reveal sama; import kedua tidak mengubah jumlah', async () => {
     prepareEmptyState(F14_STATE_IMPORT);
     const aux = startAuxDev(F14_AUX_IMPORT_PORT, F14_STATE_IMPORT);
     try {
       await waitForHealthAt(aux.base);
       const first = await importAt(aux.base, f14.exportBytes, f14.exportChecksum);
       expect(first.status === 200 && first.body?.imported === true, `import pertama: ${first.status} ${first.raw.slice(0, 300)}`);
-      expect(first.body.tables === 29 && first.body.checksum === f14.exportChecksum, `import header: ${JSON.stringify({ tables: first.body.tables, checksum: first.body.checksum })}`);
+      expect(first.body.tables === 30 && first.body.checksum === f14.exportChecksum, `import header: ${JSON.stringify({ tables: first.body.tables, checksum: first.body.checksum })}`);
       const diffs1 = countDiffs(f14.exportCounts, first.body.row_counts ?? {});
       expect(diffs1.length === 0, `row_counts beda: ${diffs1.slice(0, 5).join(', ')}`);
       const sqlCounts1 = sqliteRowCounts(F14_STATE_IMPORT).counts;
@@ -4581,7 +4593,7 @@ try {
     return `old_inc=${oldIncKey} (8 hari) prune=true | old_full=${oldFullKey} (31 hari) prune=true | fresh_inc=${freshInc.key} tetap_ada=true pruned_inc=${done.pruned_inc} pruned_full=${done.pruned_full}`;
   });
 
-  await check('F14 drill restore dari file backup full ke DB kosong: 29 tabel row_counts cocok manifest, satu reveal sama, drill_at terisi', async () => {
+  await check('F14 drill restore dari file backup full ke DB kosong: 30 tabel row_counts cocok manifest, satu reveal sama, drill_at terisi', async () => {
     const fullRow = allSql("SELECT key, size, sha256 FROM backups WHERE kind = 'full' ORDER BY created_at DESC, key DESC LIMIT 1")[0];
     expect(fullRow && f14.fullKey && fullRow.key === f14.fullKey, `backup full acuan: ${JSON.stringify(fullRow)}`);
     const obj = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(fullRow.key)}`);
@@ -4589,7 +4601,7 @@ try {
     expect(typeof obj.body.text === 'string' && obj.body.text.includes('INSERT INTO "accounts"'), 'teks SQL backup tidak valid');
     const man = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(`${fullRow.key}.manifest.json`)}`);
     const manifest = man.body?.json;
-    expect(manifest?.row_counts && Object.keys(manifest.row_counts).length === 29, 'manifest row_counts tidak lengkap');
+    expect(manifest?.row_counts && Object.keys(manifest.row_counts).length === 30, 'manifest row_counts tidak lengkap');
     // Fase 15 follow-up: verifikasi sha256 eksplisit SEBELUM restore, terpisah dari assertion import.
     const drillShaOk =
       obj.body.sha256 === fullRow.sha256 &&
@@ -4601,7 +4613,7 @@ try {
     writeFileSync(F14_SQL_TMP, obj.body.text, 'utf8');
     executeSqlFile(F14_STATE_RESTORE, F14_SQL_TMP);
     const restored = sqliteRowCounts(F14_STATE_RESTORE);
-    expect(restored.tables.length === 29, `tabel hasil restore: ${restored.tables.length}`);
+    expect(restored.tables.length === 30, `tabel hasil restore: ${restored.tables.length}`);
     const diffs = countDiffs(manifest.row_counts, restored.counts);
     expect(diffs.length === 0, `row_counts hasil restore beda manifest: ${diffs.slice(0, 5).join(', ')}`);
 
@@ -5701,6 +5713,306 @@ try {
     const patchDash = await f12Mutate(`/api/dashboard/rescue/${item.id}`, 'PATCH', { state: 'working' });
     expect(patchDash.status === 200 && patchDash.body?.item?.state === 'working', `dashboard PATCH: ${patchDash.status} ${patchDash.raw.slice(0, 200)}`);
     return `account_id=${id} rescue_id=${item.id} html_panel=true tombol=Ambil,Selesai dashboard_api=${viaDash.status} patch=${patchDash.status}/${patchDash.body.item.state}`;
+  });
+
+  // ================= Fase 20 closure (tutup celah F20) =================
+
+  await check('F20 closure (1) probe.recovered menutup item rescue: state=done, closed_by=probe, closed_at, event rescue.auto', async () => {
+    runSql("DELETE FROM rescue_queue WHERE account_id IN (SELECT id FROM accounts WHERE alias = 'f20-probe@f20.test')");
+    runSql("DELETE FROM events WHERE ref = 'f20-probe@f20.test'");
+    runSql("DELETE FROM accounts WHERE alias = 'f20-probe@f20.test'");
+    runSql("DELETE FROM adapters WHERE provider_slug = 'f20-probe'");
+    runSql("DELETE FROM providers WHERE slug = 'f20-probe'");
+    runSql("INSERT INTO providers (slug, name, health_url) VALUES ('f20-probe', 'F20 Probe', ?)", [
+      `${F6_MOCK_BASE}/health?code=200`,
+    ]);
+    runSql(
+      "INSERT INTO adapters (provider_slug, base_url, auth_style, extra_headers, timeout_ms, enabled) VALUES ('f20-probe', ?, 'none', ?, 5000, 1)",
+      [F6_MOCK_BASE, JSON.stringify({ 'x-mock-ua': F6_MOCK_UA })],
+    );
+    runSql(
+      "INSERT INTO accounts (alias, provider_slug, email, state) VALUES ('f20-probe@f20.test', 'f20-probe', 'f20-probe@example.com', 'active')",
+    );
+    const id = allSql("SELECT id FROM accounts WHERE alias = 'f20-probe@f20.test'")[0]?.id;
+    const tr = await postJson(`/api/accounts/${id}/transition`, { to: 'cooling', reason: 'f20-probe' });
+    expect(tr.status === 200, `transisi cooling: ${tr.status} ${tr.raw.slice(0, 160)}`);
+    const rid = allSql("SELECT id FROM rescue_queue WHERE account_id = ? AND state = 'pending'", [id])[0]?.id;
+    expect(!!rid, 'item rescue pending tidak dibuat');
+    const cron = await runCron('*/15 * * * *');
+    expect(cron.status === 200, `cron probe: ${cron.status} ${cron.raw.slice(0, 200)}`);
+    const item = allSql('SELECT state, closed_at, closed_by FROM rescue_queue WHERE id = ?', [rid])[0];
+    expect(
+      item?.state === 'done' && item?.closed_by === 'probe' && !!item?.closed_at,
+      `item setelah probe: ${JSON.stringify(item)}`,
+    );
+    const acc = allSql('SELECT state FROM accounts WHERE id = ?', [id])[0];
+    expect(acc?.state === 'active', `akun setelah probe: ${JSON.stringify(acc)}`);
+    const ev = allSql("SELECT kind, ref FROM events WHERE kind = 'rescue.auto' AND ref = 'f20-probe@f20.test'");
+    const rec = allSql("SELECT kind FROM events WHERE kind = 'probe.recovered' AND ref = 'f20-probe@f20.test'");
+    expect(ev.length === 1 && rec.length === 1, `event: rescue.auto=${JSON.stringify(ev)} probe.recovered=${JSON.stringify(rec)}`);
+    return `account_id=${id} rescue_id=${rid} state=done closed_by=${item.closed_by} closed_at=${item.closed_at} akun=${acc.state} event=rescue.auto`;
+  });
+
+  await check('F20 closure (2) PATCH state di luar enum / checklist bukan array -> 422', async () => {
+    const id = f20Acc('f20-val@f20.test', 'active');
+    const tr = await postJson(`/api/accounts/${id}/transition`, { to: 'cooling', reason: 'f20-val' });
+    expect(tr.status === 200, `transisi: ${tr.status} ${tr.raw.slice(0, 160)}`);
+    const rid = allSql("SELECT id FROM rescue_queue WHERE account_id = ? AND state = 'pending'", [id])[0]?.id;
+    const cases = [
+      [{ state: 'bogus' }, 'state'],
+      [{ state: 'working', checklist: 'bukan-array' }, 'checklist'],
+      [{ state: 'working', checklist: [123] }, 'checklist'],
+    ];
+    const observed = [];
+    for (const [payload, field] of cases) {
+      const res = await patchJson(`/api/rescue/${rid}`, payload);
+      expect(
+        res.status === 422 && res.body?.code === 'VALIDATION' && res.body?.detail?.field === field,
+        `payload=${JSON.stringify(payload)} -> ${res.status} ${res.raw.slice(0, 180)}`,
+      );
+      observed.push(`${res.status}:${res.body.detail.field}`);
+    }
+    const row = allSql('SELECT state, checklist FROM rescue_queue WHERE id = ?', [rid])[0];
+    expect(row.state === 'pending', `state berubah setelah PATCH invalid: ${JSON.stringify(row)}`);
+    return `rescue_id=${rid} kasus=${cases.length} hasil=[${observed.join(',')}] state_tetap=${row.state}`;
+  });
+
+  await check('F20 closure (4) done pada akun purged: item tetap ditutup, akun tetap purged, event rescue.done', async () => {
+    const id = f20Acc('f20-purged@f20.test', 'active');
+    const tr = await postJson(`/api/accounts/${id}/transition`, { to: 'cooling', reason: 'f20-purged' });
+    expect(tr.status === 200, `transisi cooling: ${tr.status} ${tr.raw.slice(0, 160)}`);
+    const rid = allSql("SELECT id FROM rescue_queue WHERE account_id = ? AND state = 'pending'", [id])[0]?.id;
+    runSql("UPDATE accounts SET state = 'purged', purged_at = datetime('now') WHERE id = ?", [id]);
+    const done = await patchJson(`/api/rescue/${rid}`, { state: 'done' });
+    expect(
+      done.status === 200 &&
+        done.body?.item?.state === 'done' &&
+        done.body?.item?.closed_by === 'manual' &&
+        !!done.body?.item?.closed_at,
+      `done purged: ${done.status} ${done.raw.slice(0, 220)}`,
+    );
+    const acc = allSql('SELECT state FROM accounts WHERE id = ?', [id])[0];
+    expect(acc?.state === 'purged', `akun purged berubah: ${JSON.stringify(acc)}`);
+    const ev = allSql("SELECT kind FROM events WHERE kind = 'rescue.done' AND ref = 'f20-purged@f20.test'");
+    expect(ev.length === 1, `event rescue.done: ${JSON.stringify(ev)}`);
+    return `rescue_id=${rid} state=${done.body.item.state} closed_by=${done.body.item.closed_by} closed_at=${done.body.item.closed_at} akun=${acc.state} event=rescue.done`;
+  });
+
+  // ================= Fase 21 — M20 webhook & DLQ =================
+
+  const f21Acc = (alias, state = 'active') => {
+    runSql('DELETE FROM rescue_queue WHERE account_id IN (SELECT id FROM accounts WHERE alias = ?)', [alias]);
+    runSql('DELETE FROM accounts WHERE alias = ?', [alias]);
+    runSql("INSERT INTO accounts (alias, provider_slug, email, state) VALUES (?, 'f21-p', ?, ?)", [
+      alias,
+      `${alias}@example.com`,
+      state,
+    ]);
+    return allSql('SELECT id FROM accounts WHERE alias = ? ORDER BY id DESC LIMIT 1', [alias])[0]?.id;
+  };
+
+  const f21ClearWebhooks = () => {
+    runSql("DELETE FROM webhook_queue WHERE webhook_id IN (SELECT id FROM webhooks WHERE url LIKE '%f21%')");
+    runSql("DELETE FROM dlq WHERE webhook_id IN (SELECT id FROM webhooks WHERE url LIKE '%f21%')");
+    runSql("DELETE FROM webhooks WHERE url LIKE '%f21%'");
+  };
+
+  await check('F21 webhook CRUD: POST 201, GET tanpa secret, PATCH enabled, DELETE', async () => {
+    f21ClearWebhooks();
+    const created = await postJson('/api/webhooks', {
+      url: `${F6_MOCK_BASE}/__hook?tag=f21-crud`,
+      secret: 's3cret',
+      events: ['otp.received', 'account.cooling'],
+    });
+    expect(created.status === 201 && !!created.body?.webhook?.id, `POST webhooks: ${created.status} ${created.raw.slice(0, 200)}`);
+    const wh = created.body.webhook;
+    expect(
+      !('secret' in wh) &&
+        wh.enabled === true &&
+        JSON.stringify(wh.events) === JSON.stringify(['otp.received', 'account.cooling']),
+      `bentuk webhook: ${JSON.stringify(wh)}`,
+    );
+    const list = await getJson('/api/webhooks');
+    expect(list.status === 200 && !list.raw.includes('"secret"') && !list.raw.includes('s3cret'), `secret bocor di GET: ${list.raw.slice(0, 300)}`);
+    expect(list.body.webhooks.some((w) => w.id === wh.id), 'webhook hilang dari list');
+    const off = await patchJson(`/api/webhooks/${wh.id}`, { enabled: false });
+    expect(off.status === 200 && off.body?.webhook?.enabled === false, `PATCH enabled=false: ${off.status} ${off.raw.slice(0, 200)}`);
+    const del = await deleteJson(`/api/webhooks/${wh.id}`);
+    expect(del.status === 200 && del.body?.deleted === true, `DELETE: ${del.status} ${del.raw.slice(0, 200)}`);
+    const after = await getJson('/api/webhooks');
+    expect(!after.body.webhooks.some((w) => w.id === wh.id), 'webhook masih ada setelah DELETE');
+    return `id=${wh.id} events=${JSON.stringify(wh.events)} enabled=false_ok=true secret_bocor=false delete=${del.status}`;
+  });
+
+  await check('F21 validasi: http non-lokal 422; events kosong / di luar daftar 422', async () => {
+    const cases = [
+      [{ url: 'http://example.com/hook?f21=1', secret: 's3cret', events: ['otp.received'] }, 'url'],
+      [{ url: `${F6_MOCK_BASE}/__hook?tag=f21-val`, secret: 's3cret', events: [] }, 'events'],
+      [{ url: `${F6_MOCK_BASE}/__hook?tag=f21-val`, secret: 's3cret', events: ['otp.received', 'nope'] }, 'events'],
+    ];
+    const observed = [];
+    for (const [payload, field] of cases) {
+      const res = await postJson('/api/webhooks', payload);
+      expect(
+        res.status === 422 && res.body?.code === 'VALIDATION' && res.body?.detail?.field === field,
+        `payload=${JSON.stringify(payload)} -> ${res.status} ${res.raw.slice(0, 200)}`,
+      );
+      observed.push(`${res.status}:${res.body.detail.field}`);
+    }
+    const list = await getJson('/api/webhooks');
+    expect(!list.body.webhooks.some((w) => w.url.includes('f21-val')), 'webhook invalid tersimpan');
+    return `kasus=${cases.length} hasil=[${observed.join(',')}]`;
+  });
+
+  await check('F21 filter event & webhook disabled: tidak diantrekan / tidak dikirim', async () => {
+    f21ClearWebhooks();
+    await mockStats(true);
+    const a = await postJson('/api/webhooks', {
+      url: `${F6_MOCK_BASE}/__hook?tag=f21-filter`,
+      secret: 's3cret',
+      events: ['purge.done'],
+    });
+    expect(a.status === 201, `buat filter: ${a.status} ${a.raw.slice(0, 160)}`);
+    const id1 = f21Acc('f21-filter@f21.test');
+    const tr1 = await postJson(`/api/accounts/${id1}/transition`, { to: 'cooling', reason: 'f21-filter' });
+    expect(tr1.status === 200, `transisi filter: ${tr1.status} ${tr1.raw.slice(0, 160)}`);
+    const q1 = allSql('SELECT COUNT(*) AS n FROM webhook_queue WHERE webhook_id = ?', [a.body.webhook.id])[0].n;
+    expect(q1 === 0, `event di luar filter masuk antrean: ${q1}`);
+    await runCron('* * * * *');
+    let stats = await mockStats();
+    expect(stats.hook_calls === 0, `hook terpanggil untuk event di luar filter: ${JSON.stringify(stats)}`);
+    const b = await postJson('/api/webhooks', {
+      url: `${F6_MOCK_BASE}/__hook?tag=f21-disabled`,
+      secret: 's3cret',
+      events: ['account.cooling'],
+    });
+    expect(b.status === 201, `buat disabled: ${b.status} ${b.raw.slice(0, 160)}`);
+    const off = await patchJson(`/api/webhooks/${b.body.webhook.id}`, { enabled: false });
+    expect(off.status === 200 && off.body.webhook.enabled === false, `nonaktifkan: ${off.status} ${off.raw.slice(0, 160)}`);
+    const id2 = f21Acc('f21-disabled@f21.test');
+    const tr2 = await postJson(`/api/accounts/${id2}/transition`, { to: 'cooling', reason: 'f21-disabled' });
+    expect(tr2.status === 200, `transisi disabled: ${tr2.status} ${tr2.raw.slice(0, 160)}`);
+    const q2 = allSql('SELECT COUNT(*) AS n FROM webhook_queue WHERE webhook_id = ?', [b.body.webhook.id])[0].n;
+    expect(q2 === 0, `webhook disabled tetap diantrekan: ${q2}`);
+    await runCron('* * * * *');
+    stats = await mockStats();
+    expect(stats.hook_calls === 0, `hook disabled terkirim: ${JSON.stringify(stats)}`);
+    f21ClearWebhooks();
+    return `filter: antrean=${q1} hook_calls=0; disabled: antrean=${q2} hook_calls=0`;
+  });
+
+  await check('F21 pengiriman: x-ts + x-sig valid -> receiver 200; sig salah / ts >300s -> 401', async () => {
+    f21ClearWebhooks();
+    await mockStats(true);
+    const created = await postJson('/api/webhooks', {
+      url: `${F6_MOCK_BASE}/__hook?tag=f21-deliver`,
+      secret: 's3cret',
+      events: ['account.cooling'],
+    });
+    expect(created.status === 201, `buat deliver: ${created.status} ${created.raw.slice(0, 160)}`);
+    const wh = created.body.webhook;
+    const accId = f21Acc('f21-deliver@f21.test');
+    const tr = await postJson(`/api/accounts/${accId}/transition`, { to: 'cooling', reason: 'f21-deliver' });
+    expect(tr.status === 200, `transisi deliver: ${tr.status} ${tr.raw.slice(0, 160)}`);
+    const queued = allSql('SELECT id, event, body_json FROM webhook_queue WHERE webhook_id = ?', [wh.id]);
+    expect(queued.length === 1 && queued[0].event === 'account.cooling', `antrean: ${JSON.stringify(queued)}`);
+    const cron = await runCron('* * * * *');
+    expect(cron.status === 200, `cron webhook: ${cron.status} ${cron.raw.slice(0, 200)}`);
+    let stats = await mockStats();
+    expect(
+      stats.hook_calls === 1 && stats.hook_ok === 1 && stats.last_hook_event === 'account.cooling',
+      `receiver stats: ${JSON.stringify(stats)}`,
+    );
+    const payload = stats.hook_payloads[stats.hook_payloads.length - 1];
+    expect(
+      payload.event === 'account.cooling' && payload.ref === 'f21-deliver@f21.test' && payload.data?.account_id === accId,
+      `payload: ${JSON.stringify(payload)}`,
+    );
+    const left = allSql('SELECT COUNT(*) AS n FROM webhook_queue WHERE webhook_id = ?', [wh.id])[0].n;
+    expect(left === 0, `antrean tidak dibersihkan setelah sukses: ${left}`);
+    const rawBody = JSON.stringify({ event: 'direct.test', ref: 'f21-direct' });
+    const now = Math.floor(Date.now() / 1000);
+    const goodSig = createHmac('sha256', 's3cret').update(`${now}.${rawBody}`).digest('hex');
+    const directGood = await fetch(`${F6_MOCK_BASE}/__hook?tag=f21-direct`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ts': String(now), 'x-sig': goodSig },
+      body: rawBody,
+    });
+    expect(directGood.status === 200, `sig valid harus 200: ${directGood.status}`);
+    const directBad = await fetch(`${F6_MOCK_BASE}/__hook?tag=f21-direct`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ts': String(now), 'x-sig': 'deadbeef' },
+      body: rawBody,
+    });
+    expect(directBad.status === 401, `sig salah harus 401: ${directBad.status}`);
+    const oldTs = now - 301;
+    const oldSig = createHmac('sha256', 's3cret').update(`${oldTs}.${rawBody}`).digest('hex');
+    const directOld = await fetch(`${F6_MOCK_BASE}/__hook?tag=f21-direct`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ts': String(oldTs), 'x-sig': oldSig },
+      body: rawBody,
+    });
+    expect(directOld.status === 401, `ts >300s harus 401: ${directOld.status}`);
+    stats = await mockStats();
+    expect(stats.hook_bad_sig >= 1 && stats.hook_bad_ts >= 1, `counter sig/ts: ${JSON.stringify(stats)}`);
+    f21ClearWebhooks();
+    return `delivery: ok=${stats.hook_ok} event=${payload.event} ref=${payload.ref} queue_sisa=${left}; direct: valid=200 salah=401 ts_lampau=401 bad_sig=${stats.hook_bad_sig} bad_ts=${stats.hook_bad_ts}`;
+  });
+
+  await check('F21 5 kegagalan -> DLQ attempts=5 + event webhook.dead; replay -> delivered & dlq ditandai', async () => {
+    f21ClearWebhooks();
+    await mockStats(true);
+    const created = await postJson('/api/webhooks', {
+      url: `${F6_MOCK_BASE}/__hook_fail?n=5&tag=f21-fail`,
+      secret: 's3cret',
+      events: ['account.cooling'],
+    });
+    expect(created.status === 201, `buat fail: ${created.status} ${created.raw.slice(0, 160)}`);
+    const wh = created.body.webhook;
+    const accId = f21Acc('f21-fail@f21.test');
+    const tr = await postJson(`/api/accounts/${accId}/transition`, { to: 'cooling', reason: 'f21-fail' });
+    expect(tr.status === 200, `transisi fail: ${tr.status} ${tr.raw.slice(0, 160)}`);
+    const expectedDelays = [1, 2, 4, 8];
+    const observedDelays = [];
+    for (let i = 1; i <= 5; i++) {
+      const cron = await runCron('* * * * *');
+      expect(cron.status === 200, `cron gagal #${i}: ${cron.status} ${cron.raw.slice(0, 160)}`);
+      if (i < 5) {
+        const row = allSql(
+          "SELECT attempts, next_attempt_at, ROUND((julianday(next_attempt_at) - julianday('now')) * 1440) AS delay_min FROM webhook_queue WHERE webhook_id = ?",
+          [wh.id],
+        )[0];
+        expect(row && row.attempts === i, `attempts setelah gagal #${i}: ${JSON.stringify(row)}`);
+        expect(row.delay_min === expectedDelays[i - 1], `jeda retry #${i}: ${JSON.stringify(row)} diharapkan ${expectedDelays[i - 1]}`);
+        observedDelays.push(row.delay_min);
+        runSql("UPDATE webhook_queue SET next_attempt_at = datetime('now', '-1 minute') WHERE webhook_id = ?", [wh.id]);
+      }
+    }
+    const qLeft = allSql('SELECT COUNT(*) AS n FROM webhook_queue WHERE webhook_id = ?', [wh.id])[0].n;
+    const dlqRows = allSql('SELECT id, event, webhook_id, attempts, status, last_error, replayed_at FROM dlq WHERE webhook_id = ?', [wh.id]);
+    expect(qLeft === 0 && dlqRows.length === 1, `dlq: queue=${qLeft} rows=${JSON.stringify(dlqRows)}`);
+    const dlqRow = dlqRows[0];
+    expect(dlqRow.attempts === 5 && dlqRow.status === 'dead' && dlqRow.event === 'account.cooling', `dlq row: ${JSON.stringify(dlqRow)}`);
+    const deadEvents = allSql("SELECT kind, ref, body FROM events WHERE kind = 'webhook.dead' AND ref = 'f21-fail@f21.test'");
+    expect(deadEvents.length === 1, `event webhook.dead: ${JSON.stringify(deadEvents)}`);
+    let stats = await mockStats();
+    expect(stats.hook_fail_calls === 5, `hook gagal: ${JSON.stringify(stats)}`);
+    const list = await getJson('/api/dlq');
+    const listed = (list.body?.items ?? []).find((x) => x.id === dlqRow.id);
+    expect(list.status === 200 && !!listed && listed.attempts === 5 && listed.status === 'dead', `GET dlq: ${list.raw.slice(0, 300)}`);
+    const replay = await postJson(`/api/dlq/${dlqRow.id}/replay`, {});
+    expect(replay.status === 200 && replay.body?.delivered === true, `replay: ${replay.status} ${replay.raw.slice(0, 240)}`);
+    expect(
+      replay.body?.dlq?.status === 'replayed' && !!replay.body?.dlq?.replayed_at,
+      `dlq setelah replay: ${JSON.stringify(replay.body?.dlq)}`,
+    );
+    stats = await mockStats();
+    expect(stats.hook_ok === 1 && stats.last_hook_event === 'account.cooling', `receiver setelah replay: ${JSON.stringify(stats)}`);
+    const listAfter = await getJson('/api/dlq');
+    const listedAfter = (listAfter.body?.items ?? []).find((x) => x.id === dlqRow.id);
+    expect(listedAfter?.status === 'replayed' && !!listedAfter?.replayed_at, `GET dlq setelah replay: ${JSON.stringify(listedAfter)}`);
+    f21ClearWebhooks();
+    return `gagal=5 jeda=[${observedDelays.join(',')}] menit queue_sisa=${qLeft} dlq_id=${dlqRow.id} attempts=${dlqRow.attempts} event=webhook.dead replay=${replay.body.delivered} status=${replay.body.dlq.status} replayed_at=${replay.body.dlq.replayed_at}`;
   });
 
   stopMock(mockChild);

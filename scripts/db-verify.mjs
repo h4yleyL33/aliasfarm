@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const D1_DIR = join(ROOT, '.wrangler', 'state', 'v3', 'd1', 'miniflare-D1DatabaseObject');
-const EXPECTED_TABLES = 29;
+const EXPECTED_TABLES = 30;
 
 const failures = [];
 const line = (text = '') => console.log(text);
@@ -269,7 +269,7 @@ for (const required of ['ux_accounts_persona', 'idx_accounts_pick', 'idx_account
     .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='rescue_queue'")
     .all()
     .map((r) => r.name);
-  const rescueRequired = ['id', 'account_id', 'reason', 'state', 'checklist', 'created_at', 'closed_at'];
+  const rescueRequired = ['id', 'account_id', 'reason', 'state', 'checklist', 'created_at', 'closed_at', 'closed_by'];
   const rescueShapeOk =
     rescueRequired.every((n) => rescueNames.includes(n)) &&
     rescuePk.length === 1 &&
@@ -281,8 +281,40 @@ for (const required of ['ux_accounts_persona', 'idx_accounts_pick', 'idx_account
   line(
     `cek tabel rescue_queue (F20) -> ${
       rescueShapeOk && rescueIdxOk
-        ? `ADA (PK=${rescuePk.join(',')}, id/account_id/reason/state/checklist/created_at/closed_at + indeks open per akun)`
+        ? `ADA (PK=${rescuePk.join(',')}, id/account_id/reason/state/checklist/created_at/closed_at/closed_by + indeks open per akun)`
         : fail('rescue_queue', JSON.stringify(rescueCols) + ' idx=' + JSON.stringify(rescueIdx))
+    }`,
+  );
+  // Fase 21: webhook_queue + kolom DLQ status/replayed_at.
+  const wqCols = db.prepare('PRAGMA table_info(webhook_queue)').all();
+  const wqNames = wqCols.map((c) => c.name);
+  const wqPk = wqCols.filter((c) => c.pk > 0).map((c) => c.name);
+  const wqRequired = ['id', 'webhook_id', 'event', 'body_json', 'attempts', 'next_attempt_at', 'last_error', 'created_at', 'signature_ts'];
+  const wqIdx = db
+    .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='webhook_queue'")
+    .all()
+    .map((r) => r.name);
+  const wqShapeOk = wqRequired.every((n) => wqNames.includes(n)) && wqPk.length === 1 && wqPk[0] === 'id';
+  const wqIdxOk = wqIdx.includes('ix_webhook_queue_next') && wqIdx.includes('ix_webhook_queue_webhook');
+  line(
+    `cek tabel webhook_queue (F21) -> ${
+      wqShapeOk && wqIdxOk
+        ? `ADA (PK=${wqPk.join(',')}, id/webhook_id/event/body_json/attempts/next_attempt_at/last_error/created_at/signature_ts + indeks next/webhook)`
+        : fail('webhook_queue', JSON.stringify(wqCols) + ' idx=' + JSON.stringify(wqIdx))
+    }`,
+  );
+  const dlqCols = db.prepare('PRAGMA table_info(dlq)').all();
+  const dlqByName = Object.fromEntries(dlqCols.map((c) => [c.name, c]));
+  const dlqShapeOk =
+    dlqByName.status?.type === 'TEXT' &&
+    dlqByName.status?.notnull === 1 &&
+    String(dlqByName.status?.dflt_value ?? '').includes('dead') &&
+    dlqByName.replayed_at?.type === 'TEXT';
+  line(
+    `cek tabel dlq (F21) -> ${
+      dlqShapeOk
+        ? "ADA (status TEXT NOT NULL DEFAULT 'dead', replayed_at TEXT)"
+        : fail('dlq', JSON.stringify(dlqCols))
     }`,
   );
 }

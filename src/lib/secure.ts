@@ -75,6 +75,22 @@ export async function signWebhook(secret: string, body: string): Promise<string>
   return SIGNATURE_PREFIX + toHex(mac);
 }
 
+/**
+ * Fase 21 (M20): tanda tangan webhook format `x-ts + "." + body`,
+ * hex murni HMAC-SHA256 (tanpa prefiks `sha256=`).
+ */
+export async function signWebhookPayload(secret: string, ts: string, body: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const mac = await crypto.subtle.sign('HMAC', key, encoder.encode(`${ts}.${body}`));
+  return toHex(mac);
+}
+
 /** Verifikasi tanda tangan webhook waktu-konstan (header kosong = tidak cocok). */
 export async function verifyWebhookSignature(
   secret: string | undefined,

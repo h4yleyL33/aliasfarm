@@ -24,6 +24,7 @@
 import type { Env } from '../env.js';
 import { recordEvent } from '../lib/events.js';
 import { getSettingBool, setSetting } from '../lib/settings.js';
+import { enqueueWebhookEvent } from './webhooks.js';
 
 export const PURGE_DORMANT_DAYS = 90;
 export const TOMBSTONE_REUSE_DAYS = 30;
@@ -237,7 +238,7 @@ export async function purgeApply(
     failed,
   };
 
-  await recordEvent(db, 'purge.done', null, {
+  const purgeEventData = {
     alias_candidates: counts.alias_candidates,
     account_candidates: counts.account_candidates,
     aliases_purged: aliasesPurged,
@@ -246,7 +247,10 @@ export async function purgeApply(
     otps_deleted: otpsDeleted,
     failed: failed.length,
     bytes_estimate: bytesEstimate,
-  });
+  };
+  await recordEvent(db, 'purge.done', null, purgeEventData);
+  // Fase 21 (M20): event webhook purge.done.
+  await enqueueWebhookEvent(db, 'purge.done', null, purgeEventData);
 
   return result;
 }

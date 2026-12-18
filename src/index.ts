@@ -18,6 +18,7 @@ import { runDomainHealthCron } from './modules/domains.js';
 import { runAlertCron } from './modules/alerts.js';
 import { runMetricsDailyCron, runMetricsHourlyCron } from './modules/metrics.js';
 import { checkStaleRescue } from './modules/rescue.js';
+import { runWebhookCron } from './modules/webhooks.js';
 
 const app = new Hono<AppEnv>();
 
@@ -84,6 +85,9 @@ async function scheduled(controller: ScheduledController, env: Env): Promise<voi
     // M16: kirim alert yang belum terkirim & memenuhi ambang ke Telegram.
     const alerts = await runAlertCron(env);
     console.log('cron_alerts', JSON.stringify(alerts));
+    // M20 (Fase 21): proses antrean webhook (retry/DLQ) tiap menit.
+    const hooks = await runWebhookCron(env);
+    console.log('cron_webhooks', JSON.stringify(hooks));
   }
   if (controller.cron === '*/15 * * * *') {
     const probe = await runProbeCron(env);

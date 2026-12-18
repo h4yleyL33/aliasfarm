@@ -33,6 +33,7 @@ import {
 } from './circuits.js';
 import { consumeClientKeyToken, keyAllowsModel } from './client-keys.js';
 import type { AppEnv } from '../http/admin.js';
+import { enqueueWebhookEvent } from './webhooks.js';
 
 const MAX_ATTEMPTS = 3;
 const STICKY_MINUTES = 10;
@@ -659,6 +660,13 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
     const bucket = await consumeClientKeyToken(env.DB, clientKey);
     if (!bucket.ok) {
       c.header('Retry-After', String(bucket.retryAfter));
+      // Fase 21 (M20): event webhook budget.warn.
+      await enqueueWebhookEvent(env.DB, 'budget.warn', clientKey.label, {
+        label: clientKey.label,
+        reason: 'token_empty',
+        retry_after: bucket.retryAfter,
+        daily_cap: clientKey.daily_cap,
+      });
       throw new AppError('BUDGET', { reason: 'token_empty', retry_after: bucket.retryAfter });
     }
   }

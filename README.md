@@ -107,14 +107,24 @@ Fase 12 (M15 dashboard): ada **dua kelas auth yang tidak saling menembus**:
   `/api/providers*`, `/api/domains*`, `/api/personas*`, `/api/client_keys*`,
   `/api/circuits*`, `/api/cache*`, `/api/vault*`, `/api/parsers*`, `/api/otp*`,
   `/api/migrations*`, `/api/purge` (Fase 13), `/api/export`, `/api/import`,
-  `/api/backup` (Fase 14). Cookie sesi saja **tidak** diterima
+  `/api/backup` (Fase 14), `/api/rescue*` (Fase 20), `/api/webhooks*` dan
+  `/api/dlq*` (Fase 21). Cookie sesi saja **tidak** diterima
   di rute mesin (401 `UNAUTHORIZED`); API_KEY mesin tidak perlu CSRF.
 - **Aplikasi dashboard** (hanya cookie sesi `af_session`; `x-api-key` tidak
-  diterima): `GET /api/dashboard/overview`, `PATCH /api/dashboard/flags`,
-  `GET /api/dashboard/accounts`, `POST /api/dashboard/accounts/:id/reveal`,
-  `/api/dashboard/model_map*`, `/api/dashboard/adapters*`, `GET /api/stream`,
-  `POST /api/logout`. Mutasi berbasis sesi wajib header `x-csrf` yang cocok
-  dengan cookie `af_csrf` (selain itu 403 `FORBIDDEN`).
+  diterima). Daftar lengkap rute cookie-only:
+  - `GET /api/dashboard/overview`
+  - `PATCH /api/dashboard/flags`
+  - `GET /api/dashboard/accounts`
+  - `POST /api/dashboard/accounts/:id/reveal`
+  - `GET /api/dashboard/model_map`, `POST /api/dashboard/model_map`,
+    `PATCH /api/dashboard/model_map/:provider/:model`
+  - `GET /api/dashboard/adapters`, `POST /api/dashboard/adapters`,
+    `PATCH /api/dashboard/adapters/:slug`, `POST /api/dashboard/adapters/:slug/test`
+  - `GET /api/dashboard/rescue`, `PATCH /api/dashboard/rescue/:id`
+  - `GET /api/stream`
+  - `POST /api/logout`
+  Mutasi berbasis sesi wajib header `x-csrf` yang cocok dengan cookie
+  `af_csrf` (selain itu 403 `FORBIDDEN`).
 
 `POST /api/login {key}` (dibandingkan timing-safe dengan `API_KEY`) → 200 +
 cookie sesi `af_session` (`HttpOnly`, `SameSite=Strict`, `Secure`,
@@ -396,7 +406,54 @@ Fase 20 (M10 rescue queue):
 - Dashboard `/monitor`: panel "Antrean rescue" + endpoint cookie-only
   `GET/PATCH /api/dashboard/rescue` dengan tombol "Ambil" (`working`) dan
   "Selesai" (`done`).
-- Bukti di `docs/acceptance/F20.md`.
+- Penutupan Fase 20 (migrasi `019_rescue_closed_by.sql` menambah
+  `rescue_queue.closed_by`):
+  - `probe.recovered` (cron probe `*/15`) menutup otomatis item rescue
+    terbuka milik akun: `state=done`, `closed_at` terisi,
+    `closed_by='probe'`, event `rescue.auto`. Penutupan manual lewat PATCH
+    mengisi `closed_by='manual'`.
+  - `PATCH /api/rescue/:id` memvalidasi `state` harus salah satu dari
+    `working|done|abandoned` dan `checklist` (bila ada) harus array string;
+    selain itu `422 VALIDATION` dengan `detail.field` (`state`/`checklist`)
+    tanpa mengubah baris.
+  - `done` pada akun yang sudah `purged` tetap menutup item dan menulis event
+    `rescue.done`, tetapi tidak menghidupkan akun kembali (`state` tetap
+    `purged`).
+- Bukti di `docs/acceptance/F20.md` dan `docs/acceptance/F21.md`.
+
+Fase 21 (M20 webhook & DLQ):
+
+- Migrasi `020_webhooks_m20.sql`: tabel `webhook_queue` (`id`, `webhook_id`,
+  `event`, `body_json`, `attempts`, `next_attempt_at`, `last_error`,
+  `created_at`, `signature_ts`; indeks `ix_webhook_queue_next`,
+  `ix_webhook_queue_webhook`) dan kolom `dlq.status` (default `'dead'`) +
+  `dlq.replayed_at`.
+- CRUD webhook (Bearer `API_KEY`): `POST /api/webhooks {url, secret, events[]}`
+  → `201` (`url` wajib `https`; `http` hanya diterima untuk localhost/127.0.0.1
+  saat pengembangan; `events` subset `otp.received`, `account.cooling`,
+  `account.dormant`, `budget.warn`, `purge.done`, tidak kosong; pelanggaran →
+  `422 VALIDATION` field `url`/`events`), `GET /api/webhooks` (secret tidak
+  dikembalikan), `PATCH /api/webhooks/:id {enabled}`, `DELETE /api/webhooks/:id`.
+- Event dicatat ke `webhook_queue` hanya untuk webhook `enabled=1` yang
+  berlangganan event tersebut. Sumber event: OTP masuk (`otp.received`),
+  transisi akun `cooling`/`dormant` (`account.cooling`/`account.dormant`),
+  router `429 BUDGET token_empty` (`budget.warn`), purge selesai
+  (`purge.done`).
+- Pengiriman oleh cron `* * * * *`: body JSON, header `x-ts` (detik epoch) dan
+  `x-sig` = hex HMAC-SHA256(`secret`, `${x-ts}.${body}`), timeout 10 detik.
+  Gagal → retry berjenjang 1, 2, 4, 8, 16 menit (maks 5 percobaan); setelah
+  percobaan ke-5 gagal, baris pindah ke `dlq` (`status='dead'`, `attempts=5`)
+  dan event `webhook.dead` dicatat. Webhook `enabled=0` tidak diantrekan dan
+  tidak dikirim.
+- DLQ (Bearer `API_KEY`): `GET /api/dlq` → `{items, count}`;
+  `POST /api/dlq/:id/replay` me-nol-kan `attempts` lalu mengirim ulang sekali;
+  sukses menandai `status='replayed'` + `replayed_at`.
+- Mock provider (`scripts/mock-provider.mjs`): `POST /__hook` memverifikasi
+  `x-ts` (±300 detik) dan `x-sig` (HMAC hex secret `s3cret` atas
+  `${x-ts}.${rawBody}`) → `200` valid / `401` tidak; `POST /__hook_fail?n=5`
+  memaksa 5 kegagalan (500) lalu sukses; counter di `/__stats` (ikut di-reset
+  dengan `?reset=1`).
+- Bukti di `docs/acceptance/F21.md`.
 
 ## Perintah
 
@@ -801,3 +858,18 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
     dormant + event `rescue.abandoned`; (f) item terbuka > 14 hari → alert
     warn `rescue.stale` sekali; (g) dashboard menampilkan panel rescue dengan
     tombol Ambil/Selesai. Bukti di `docs/acceptance/F20.md`.
+38. Penutupan Fase 20 + Fase 21 (M20 webhook & DLQ): (a) migrasi 019 menambah
+    `rescue_queue.closed_by`; penutupan manual `closed_by='manual'`, penutupan
+    otomatis oleh `probe.recovered` `closed_by='probe'` + event `rescue.auto`;
+    `done` pada akun `purged` tidak mengubah state akun; (b) PATCH rescue
+    menolak `state` di luar `working|done|abandoned` dan `checklist` bukan
+    array string dengan `422 VALIDATION`; (c) migrasi 020 menambah
+    `webhook_queue` (total 30 tabel aplikasi) serta `dlq.status` default
+    `'dead'` dan `dlq.replayed_at`; (d) URL webhook wajib `https`, dengan
+    pengecualian `http://localhost` / `127.0.0.1` untuk pengembangan lokal
+    (mock); (e) `x-sig` memakai hex murni HMAC-SHA256 atas `x-ts.body` (bukan
+    format `sha256=` milik helper lama), toleransi receiver 300 detik;
+    (f) retry 1/2/4/8/16 menit, setelah 5 kegagalan pindah ke `dlq` + event
+    `webhook.dead`; replay me-nol-kan `attempts`, mengirim ulang sekali, dan
+    menandai `replayed`/`replayed_at`; (g) webhook disabled tidak diantrekan
+    maupun dikirim. Bukti di `docs/acceptance/F21.md`.

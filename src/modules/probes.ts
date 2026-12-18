@@ -11,6 +11,7 @@ import { recordEvent } from '../lib/events.js';
 import type { Env } from '../env.js';
 import { transitionAccount } from './accounts.js';
 import { recordAlert, type AlertSeverity } from './alerts.js';
+import { closeRescueOnProbeRecovered } from './rescue.js';
 
 export interface ProbeResult {
   status: number | null;
@@ -334,6 +335,8 @@ async function executeProbe(
         provider_slug: account.provider_slug,
         status,
       });
+      // Fase 20 closure: pulih lewat probe menutup item rescue terbuka.
+      await closeRescueOnProbeRecovered(env.DB, account.id, account.alias, account.provider_slug);
       result.outcome = 'recovered';
     } else {
       result.outcome = 'ok';

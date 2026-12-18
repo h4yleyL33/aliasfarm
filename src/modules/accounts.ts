@@ -17,6 +17,7 @@ import { generateBackupCodes, generatePassword, generateTotpSecret, totpVerify }
 import { assertPersonaExists } from './personas.js';
 import { assertProviderExists } from './providers.js';
 import { enqueueRescue } from './rescue.js';
+import { enqueueWebhookEvent } from './webhooks.js';
 
 export const ACCOUNT_STATES = [
   'created',
@@ -396,6 +397,13 @@ export async function transitionAccount(
   });
   if (target === 'cooling' || target === 'dormant') {
     await enqueueRescue(db, id, target);
+    // Fase 21 (M20): event webhook untuk transisi cooling/dormant.
+    await enqueueWebhookEvent(
+      db,
+      target === 'cooling' ? 'account.cooling' : 'account.dormant',
+      current.alias,
+      { account_id: id, alias: current.alias, provider_slug: current.provider_slug, reason: reason ?? null },
+    );
   }
   const row = await getAccount(db, id);
   if (!row) throw new AppError('INTERNAL', 'account');

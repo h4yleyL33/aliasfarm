@@ -18,6 +18,7 @@ import { parseEmailRaw } from '../lib/mime.js';
 import { FALLBACK_REGEX, type FallbackField } from '../lib/otp.js';
 import { getParser, type ParserRow } from './parsers.js';
 import { noteOtpReceived } from './accounts.js';
+import { enqueueWebhookEvent } from './webhooks.js';
 
 const MAX_RAW = 20 * 1024;
 const MAX_SUBJECT = 500;
@@ -134,6 +135,14 @@ export async function handleInboundEmail(env: Env, message: ForwardableEmailMess
     // Fase 5: OTP pertama untuk alias akun `created` → `verified`
     // (dan `verified` → `onboarded` bila kredensial sudah lengkap).
     await noteOtpReceived(db, known.alias);
+
+    // Fase 21 (M20): event webhook otp.received.
+    await enqueueWebhookEvent(db, 'otp.received', known.alias, {
+      alias: known.alias,
+      provider_slug: known.provider_slug,
+      code: hit?.code ?? null,
+      subject,
+    });
 
     if (unmatched) {
       await recordEvent(db, 'mail.unmatched_parser', known.alias, {

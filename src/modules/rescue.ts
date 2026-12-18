@@ -34,6 +34,7 @@ export interface RescueRow {
   checklist: string;
   created_at: string;
   closed_at: string | null;
+  closed_by: string | null;
 }
 
 export interface PublicRescue {
@@ -46,6 +47,7 @@ export interface PublicRescue {
   checklist: string[];
   created_at: string;
   closed_at: string | null;
+  closed_by: string | null;
 }
 
 function parseChecklist(raw: string | null): string[] {
@@ -70,11 +72,12 @@ export function toPublicRescue(row: RescueRow): PublicRescue {
     checklist: parseChecklist(row.checklist),
     created_at: row.created_at,
     closed_at: row.closed_at ?? null,
+    closed_by: row.closed_by ?? null,
   };
 }
 
 const SELECT_RESCUE = `SELECT r.id, r.account_id, a.alias, a.provider_slug, r.reason, r.state,
-                              r.checklist, r.created_at, r.closed_at
+                              r.checklist, r.created_at, r.closed_at, r.closed_by
                          FROM rescue_queue r
                          LEFT JOIN accounts a ON a.id = r.account_id`;
 
@@ -155,7 +158,7 @@ export async function patchRescue(db: D1Database, id: number, patch: RescuePatch
   if (target === 'done') {
     await db
       .prepare(
-        "UPDATE rescue_queue SET state = 'done', checklist = ?, closed_at = datetime('now') WHERE id = ?",
+        "UPDATE rescue_queue SET state = 'done', checklist = ?, closed_at = datetime('now'), closed_by = 'manual' WHERE id = ?",
       )
       .bind(checklistJson, id)
       .run();
@@ -163,19 +166,22 @@ export async function patchRescue(db: D1Database, id: number, patch: RescuePatch
       .prepare('SELECT id, alias, provider_slug, state FROM accounts WHERE id = ?')
       .bind(existing.account_id)
       .first<{ id: number; alias: string; provider_slug: string; state: string }>();
-    await db
-      .prepare(
-        "UPDATE accounts SET state = 'active', fail_count = 0, cooling_at = NULL, health = 'ok' WHERE id = ?",
-      )
-      .bind(existing.account_id)
-      .run();
-    if (before && before.state !== 'active') {
-      await recordEvent(db, 'state.changed', before.alias, {
-        account_id: existing.account_id,
-        from: before.state,
-        to: 'active',
-        reason: 'rescue.done',
-      });
+    // Akun yang sudah purged tidak dihidupkan lagi; item tetap ditutup.
+    if (before && before.state !== 'purged') {
+      await db
+        .prepare(
+          "UPDATE accounts SET state = 'active', fail_count = 0, cooling_at = NULL, health = 'ok' WHERE id = ?",
+        )
+        .bind(existing.account_id)
+        .run();
+      if (before.state !== 'active') {
+        await recordEvent(db, 'state.changed', before.alias, {
+          account_id: existing.account_id,
+          from: before.state,
+          to: 'active',
+          reason: 'rescue.done',
+        });
+      }
     }
     await recordEvent(db, 'rescue.done', before?.alias ?? null, {
       rescue_id: id,
@@ -186,7 +192,7 @@ export async function patchRescue(db: D1Database, id: number, patch: RescuePatch
   } else if (target === 'abandoned') {
     await db
       .prepare(
-        "UPDATE rescue_queue SET state = 'abandoned', checklist = ?, closed_at = datetime('now') WHERE id = ?",
+        "UPDATE rescue_queue SET state = 'abandoned', checklist = ?, closed_at = datetime('now'), closed_by = 'manual' WHERE id = ?",
       )
       .bind(checklistJson, id)
       .run();
@@ -223,6 +229,42 @@ export async function patchRescue(db: D1Database, id: number, patch: RescuePatch
   const row = await db.prepare(`${SELECT_RESCUE} WHERE r.id = ?`).bind(id).first<RescueRow>();
   if (!row) throw new AppError('NOT_FOUND');
   return toPublicRescue(row);
+}
+
+/**
+ * Fase 20 closure: probe `probe.recovered` menutup item rescue terbuka milik
+ * akun (state=done, closed_at, closed_by='probe') dan menulis event
+ * `rescue.auto`. Mengembalikan id item yang ditutup, atau null bila tidak ada.
+ */
+export async function closeRescueOnProbeRecovered(
+  db: D1Database,
+  accountId: number,
+  alias: string | null,
+  providerSlug: string | null,
+): Promise<number | null> {
+  const open = await db
+    .prepare(
+      `SELECT id, reason FROM rescue_queue
+        WHERE account_id = ? AND state IN ('pending', 'working')
+        ORDER BY id ASC LIMIT 1`,
+    )
+    .bind(accountId)
+    .first<{ id: number; reason: string }>();
+  if (!open) return null;
+  await db
+    .prepare(
+      "UPDATE rescue_queue SET state = 'done', closed_at = datetime('now'), closed_by = 'probe' WHERE id = ?",
+    )
+    .bind(open.id)
+    .run();
+  await recordEvent(db, 'rescue.auto', alias, {
+    rescue_id: Number(open.id),
+    account_id: accountId,
+    provider_slug: providerSlug,
+    reason: open.reason,
+    closed_by: 'probe',
+  });
+  return Number(open.id);
 }
 
 /**

@@ -153,6 +153,17 @@ import {
 import { addCredit, burnReport, creditHistory, lowCreditReport } from '../modules/credits.js';
 import { listRescue, patchRescue } from '../modules/rescue.js';
 import {
+  WEBHOOK_EVENTS,
+  createWebhook,
+  deleteWebhook,
+  isAllowedWebhookUrl,
+  listDlq,
+  listWebhooks,
+  patchWebhook,
+  replayDlq,
+  type WebhookCreateInput,
+} from '../modules/webhooks.js';
+import {
   COHORT_CSV_HEADER,
   COST_CSV_HEADER,
   COST_DEFAULT_DAYS,
@@ -1557,6 +1568,63 @@ async function rescuePatchHandler(c: Context<AppEnv>): Promise<Response> {
 
 admin.get('/rescue', (c) => rescueListHandler(c));
 admin.patch('/rescue/:id', (c) => rescuePatchHandler(c));
+
+// ---------- M20: webhook & DLQ (Fase 21) ----------
+
+function parseWebhookCreate(body: Json): WebhookCreateInput {
+  const url = requireString(body, 'url', { min: 1, max: 2048 });
+  if (!isAllowedWebhookUrl(url)) throw new AppError('VALIDATION', { field: 'url' });
+  const secret = requireString(body, 'secret', { min: 1, max: 256 });
+  const raw = body.events;
+  if (!Array.isArray(raw) || raw.length === 0) throw new AppError('VALIDATION', { field: 'events' });
+  const events: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || !(WEBHOOK_EVENTS as readonly string[]).includes(item)) {
+      throw new AppError('VALIDATION', { field: 'events' });
+    }
+    if (!events.includes(item)) events.push(item);
+  }
+  return { url, secret, events };
+}
+
+admin.get('/webhooks', async (c) => {
+  const webhooks = await listWebhooks(c.env.DB);
+  return c.json({ webhooks, count: webhooks.length });
+});
+
+admin.post('/webhooks', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const webhook = await createWebhook(c.env.DB, parseWebhookCreate(body));
+  return c.json({ webhook }, 201 as ContentfulStatusCode);
+});
+
+admin.patch('/webhooks/:id', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const body = readJsonObject(c.get('bodyBytes'));
+  const enabled = optionalBool(body, 'enabled');
+  if (enabled === undefined) throw new AppError('VALIDATION', { field: 'enabled' });
+  const webhook = await patchWebhook(c.env.DB, id, { enabled });
+  if (!webhook) throw new AppError('NOT_FOUND');
+  return c.json({ webhook });
+});
+
+admin.delete('/webhooks/:id', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const deleted = await deleteWebhook(c.env.DB, id);
+  if (!deleted) throw new AppError('NOT_FOUND');
+  return c.json({ deleted: true, id });
+});
+
+admin.get('/dlq', async (c) => {
+  const items = await listDlq(c.env.DB);
+  return c.json({ items, count: items.length });
+});
+
+admin.post('/dlq/:id/replay', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const result = await replayDlq(c.env, id);
+  return c.json(result);
+});
 
 // ---------- M17: laporan (Fase 17) ----------
 
