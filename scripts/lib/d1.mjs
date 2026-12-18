@@ -9,10 +9,11 @@ import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const D1_SEGMENTS = ['.wrangler', 'state', 'v3', 'd1', 'miniflare-D1DatabaseObject'];
+const D1_SEGMENTS = ['v3', 'd1', 'miniflare-D1DatabaseObject'];
 
-export function openLocalDatabase(ROOT) {
-  const dir = join(ROOT, ...D1_SEGMENTS);
+/** Buka D1 lokal pada direktori state tertentu (mis. hasil `--persist-to`). */
+export function openDatabaseAt(stateRoot) {
+  const dir = join(stateRoot, ...D1_SEGMENTS);
   if (!existsSync(dir)) {
     throw new Error(`state D1 lokal tidak ada di ${dir}. Jalankan: npm run db:reset:local`);
   }
@@ -24,4 +25,8 @@ export function openLocalDatabase(ROOT) {
     db.close();
   }
   throw new Error('file sqlite D1 tidak memuat tabel providers. Jalankan: npm run db:reset:local');
+}
+
+export function openLocalDatabase(ROOT) {
+  return openDatabaseAt(join(ROOT, '.wrangler', 'state'));
 }

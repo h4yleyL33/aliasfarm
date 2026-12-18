@@ -13,11 +13,12 @@
  * Exit code 0 hanya bila semua assertion PASS.
  */
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BASE, HOST, PORT, IS_WIN, readApiKey, readDevVars } from './lib/env.mjs';
-import { openLocalDatabase } from './lib/d1.mjs';
+import { openDatabaseAt, openLocalDatabase } from './lib/d1.mjs';
 import { base32Decode, totp as referenceTotp, selfTest as rfcSelfTest } from './lib/rfc6238.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -146,19 +147,31 @@ function purgeFixtures(label) {
         ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f12-%'],
         ['DELETE FROM providers WHERE slug LIKE ?', 'f12-%'],
         // Fase 13: purge & arsip fixtures.
+        ['DELETE FROM requests WHERE provider_slug LIKE ?', 'f13-%'],
+        ['DELETE FROM otps WHERE alias LIKE ?', 'f13-%'],
         ['DELETE FROM aliases WHERE provider_slug LIKE ?', 'f13-%'],
         ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f13-%'],
         ['DELETE FROM providers WHERE slug LIKE ?', 'f13-%'],
         ['DELETE FROM tombstones WHERE alias LIKE ?', 'f13-%'],
+        // Fase 14: backup & DR fixtures.
+        ['DELETE FROM requests WHERE provider_slug LIKE ?', 'f14-%'],
+        ['DELETE FROM otps WHERE alias LIKE ?', 'f14-%'],
+        ['DELETE FROM aliases WHERE provider_slug LIKE ?', 'f14-%'],
+        ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f14-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f14-%'],
+        ['DELETE FROM domains WHERE domain LIKE ?', 'f14-%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
+      total += db.prepare("DELETE FROM backups WHERE key LIKE 'inc/%' OR key LIKE 'backup/%'").run().changes;
       // Fase 10: settings rotate progress & router key cleanup.
       const settingsCleanup = [
-        "DELETE FROM settings WHERE key IN ('rotate_progress', 'router_key', 'router_key_prev', 'router_key_prev_expires')",
+        "DELETE FROM settings WHERE key IN ('rotate_progress', 'router_key', 'router_key_prev', 'router_key_prev_expires', 'purge_once')",
       ];
       for (const sql of settingsCleanup) total += db.prepare(sql).run().changes;
-      total += db.prepare("DELETE FROM events WHERE kind IN ('purge.report', 'purge.done')").run().changes;
+      total += db.prepare("DELETE FROM events WHERE kind IN ('purge.report', 'purge.done', 'backup.done', 'backup.drill')").run().changes;
+      // Kembalikan flag global ke default seed supaya run berulang tetap idempoten.
+      db.prepare("UPDATE settings SET value = '0' WHERE key IN ('router_enabled', 'maintenance', 'purge_enabled')").run();
       log.push(`[smoke] ${label}: hapus ${total} baris fixture\n`);
     } finally {
       db.close();
@@ -198,6 +211,116 @@ function stopDev(child) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Server sementara dengan state D1 terpisah (untuk drill restore Fase 14). */
+function startAuxDev(port, persistDir) {
+  const auxLog = [];
+  const child = spawn(
+    process.execPath,
+    [
+      WRANGLER_JS,
+      'dev',
+      '--local',
+      '--port',
+      String(port),
+      '--inspector-port',
+      String(port + 300),
+      '--ip',
+      HOST,
+      '--persist-to',
+      persistDir,
+      '--test-scheduled',
+    ],
+    {
+      cwd: ROOT,
+      env: { ...process.env, WRANGLER_HIDE_BANNER: 'true', NO_COLOR: '1', CI: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+  const onData = (chunk) => auxLog.push(chunk.toString('utf8'));
+  child.stdout.on('data', onData);
+  child.stderr.on('data', onData);
+  child.on('exit', (code) => auxLog.push(`[aux wrangler exited code=${code}]\n`));
+  return { child, log: auxLog, base: `http://${HOST}:${port}` };
+}
+
+async function waitForHealthAt(base, timeoutMs = 90_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${base}/api/health`);
+      if (res.status === 200) return true;
+    } catch {
+      // server belum siap
+    }
+    await sleep(400);
+  }
+  throw new Error(`aux wrangler dev tidak siap di ${base} dalam ${timeoutMs}ms`);
+}
+
+function stopAuxDev(child) {
+  if (!child || child.killed) return;
+  if (IS_WIN) spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+  else child.kill('SIGTERM');
+}
+
+function waitForAuxExit(child) {
+  return new Promise((resolve) => {
+    if (!child || child.exitCode !== null || child.killed) return resolve();
+    child.once('exit', () => resolve());
+    setTimeout(resolve, 3000);
+  });
+}
+
+/** Terapkan migrasi ke state D1 kosong lalu kembalikan direktori state. */
+function prepareEmptyState(stateDir) {
+  rmSync(stateDir, { recursive: true, force: true });
+  mkdirSync(stateDir, { recursive: true });
+  const bin = join(ROOT, 'node_modules', '.bin', IS_WIN ? 'wrangler.cmd' : 'wrangler');
+  const res = spawnSync(bin, ['d1', 'migrations', 'apply', 'aliasfarm', '--local', '--persist-to', stateDir], {
+    cwd: ROOT,
+    shell: IS_WIN,
+    env: { ...process.env, WRANGLER_HIDE_BANNER: 'true', NO_COLOR: '1', CI: '1' },
+    encoding: 'utf8',
+  });
+  if (res.status !== 0) {
+    throw new Error(`migrasi state kosong gagal: ${res.status}\n${res.stdout ?? ''}\n${res.stderr ?? ''}`);
+  }
+  return stateDir;
+}
+
+function executeSqlFile(stateDir, filePath) {
+  const bin = join(ROOT, 'node_modules', '.bin', IS_WIN ? 'wrangler.cmd' : 'wrangler');
+  const res = spawnSync(
+    bin,
+    ['d1', 'execute', 'aliasfarm', '--local', '--persist-to', stateDir, '--file', filePath],
+    {
+      cwd: ROOT,
+      shell: IS_WIN,
+      env: { ...process.env, WRANGLER_HIDE_BANNER: 'true', NO_COLOR: '1', CI: '1' },
+      encoding: 'utf8',
+    },
+  );
+  if (res.status !== 0) {
+    throw new Error(`restore file SQL gagal: ${res.status}\n${res.stdout ?? ''}\n${res.stderr ?? ''}`);
+  }
+  return res.stdout ?? '';
+}
+
+function sqliteRowCounts(stateDir) {
+  const { db } = openDatabaseAt(stateDir);
+  try {
+    const tables = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name <> 'd1_migrations' ORDER BY name")
+      .all()
+      .map((r) => r.name);
+    const counts = {};
+    for (const table of tables) counts[table] = Number(db.prepare(`SELECT COUNT(*) AS n FROM "${table}"`).get().n);
+    return { tables, counts };
+  } finally {
+    db.close();
+  }
+}
 
 async function waitForHealth(timeoutMs = 90_000) {
   const deadline = Date.now() + timeoutMs;
@@ -3733,6 +3856,30 @@ try {
     return `dashboard=${dash.status} mesin_cookie=${machineNoKey.status} mesin_key=${machineKey.status} mesin_bearer=${machineBearer.status}`;
   });
 
+  await check('F12 closure proof (1): cookie valid TANPA x-api-key -> 200 di /monitor, /api/stream, dan satu mutasi dashboard (CSRF)', async () => {
+    // /monitor: hanya cookie sesi.
+    const mon = await fetch(`${BASE}/monitor`, { headers: { cookie: f12.sessionPair } });
+    const monHtml = await mon.text();
+    expect(mon.status === 200 && monHtml.includes('aliasfarm monitor'), `/monitor cookie-only: ${mon.status}`);
+    // /api/stream: hanya cookie sesi (tanpa x-api-key/Bearer).
+    const s = await openSse(f12.sessionPair);
+    expect(
+      s.res.status === 200 && (s.res.headers.get('content-type') || '').includes('text/event-stream'),
+      `/api/stream cookie-only: ${s.res.status} ${s.res.headers.get('content-type')}`,
+    );
+    s.abort();
+    // Mutasi dashboard: cookie + CSRF, tanpa x-api-key/Bearer.
+    const mut = await fetch(`${BASE}/api/dashboard/flags`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', cookie: f12.cookieHeader, 'x-csrf': f12.csrf },
+      body: JSON.stringify({ maintenance: false }),
+    });
+    const mutRaw = await mut.text();
+    const mutBody = parseJson(mutRaw);
+    expect(mut.status === 200 && mutBody?.flags?.maintenance === false, `mutasi cookie-only: ${mut.status} ${mutRaw.slice(0, 200)}`);
+    return `monitor=${mon.status} html_len=${monHtml.length} stream=${s.res.status} content_type=${s.res.headers.get('content-type')} mutation=${mut.status} flags.maintenance=${mutBody.flags.maintenance} header_auth=x-api-key:absent`;
+  });
+
   await check('F12 editor model_map: buat via sesi+CSRF -> tampil /v1/models; disable -> hilang; tombol test adapter -> 200', async () => {
     const created = await f12Mutate('/api/dashboard/model_map', 'POST', {
       alias: 'f12-mm/m1',
@@ -3883,6 +4030,15 @@ try {
     expect(aThrow.status === 201, `akun throwaway: ${aThrow.status} ${aThrow.raw.slice(0, 200)}`);
     runSql("UPDATE accounts SET state = 'dormant', dormant_at = datetime('now', '-100 days') WHERE id = ?", [aThrow.body.account.id]);
     f13.throwId = aThrow.body.account.id;
+    // Orphan yang harus ikut terhapus dalam transaksi yang sama dengan akun.
+    runSql(
+      "INSERT INTO requests (client, model_alias, provider_slug, account_id, attempt, status, latency_ms, prompt_tokens, completion_tokens, cached, err, ts) VALUES ('f13-smoke', 'f13-m/m1', ?, ?, 1, 200, 12, 10, 5, 0, '', datetime('now'))",
+      [F13_PROVIDER, f13.throwId],
+    );
+    runSql(
+      "INSERT INTO otps (alias, provider_slug, code, subject, raw, score, received_at) VALUES ('f13-acc-throw@f13.test', ?, '123456', 'f13 otp', 'raw f13 otp', 90, datetime('now'))",
+      [F13_PROVIDER],
+    );
     const aDurable = await postJson('/api/accounts', {
       alias: 'f13-acc-durable@f13.test',
       provider_slug: F13_DURABLE,
@@ -3892,6 +4048,15 @@ try {
     expect(aDurable.status === 201, `akun durable: ${aDurable.status} ${aDurable.raw.slice(0, 200)}`);
     runSql("UPDATE accounts SET state = 'dormant', dormant_at = datetime('now', '-100 days') WHERE id = ?", [aDurable.body.account.id]);
     f13.durableId = aDurable.body.account.id;
+    // Penjaga: baris milik akun durable tidak boleh ikut terhapus.
+    runSql(
+      "INSERT INTO requests (client, model_alias, provider_slug, account_id, attempt, status, latency_ms, prompt_tokens, completion_tokens, cached, err, ts) VALUES ('f13-smoke', 'f13-m/m1', ?, ?, 1, 200, 12, 10, 5, 0, '', datetime('now'))",
+      [F13_DURABLE, f13.durableId],
+    );
+    runSql(
+      "INSERT INTO otps (alias, provider_slug, code, subject, raw, score, received_at) VALUES ('f13-keep@f05-primary.test', ?, '654321', 'f13 keep otp', 'raw f13 keep otp', 90, datetime('now'))",
+      [F13_PROVIDER],
+    );
     const aActive = await postJson('/api/accounts', {
       alias: F13_EXPIRED_ALIAS,
       provider_slug: F13_PROVIDER,
@@ -3911,7 +4076,8 @@ try {
     runSql("UPDATE accounts SET state = 'dormant', dormant_at = datetime('now', '-10 days') WHERE id = ?", [aRecent.body.account.id]);
     f13.recentId = aRecent.body.account.id;
     runSql("UPDATE settings SET value = '0' WHERE key = 'purge_enabled'");
-    return `throw_id=${f13.throwId} durable_id=${f13.durableId} active_id=${f13.activeId} recent_id=${f13.recentId} expired_alias=${F13_EXPIRED_ALIAS}`;
+    runSql("INSERT INTO settings (key, value) VALUES ('purge_once', '0') ON CONFLICT(key) DO UPDATE SET value = '0'");
+    return `throw_id=${f13.throwId} durable_id=${f13.durableId} active_id=${f13.activeId} recent_id=${f13.recentId} expired_alias=${F13_EXPIRED_ALIAS} orphan_requests=1 orphan_otps=1`;
   });
 
   await check('F13 dry-run POST /api/purge: kandidat benar (alias kedaluwarsa + akun throwaway dormant >90h), D1 & R2 tidak berubah', async () => {
@@ -3931,7 +4097,17 @@ try {
     return `alias_candidates=${res.body.alias_candidates} account_candidates=${res.body.account_candidates} bytes_estimate=${res.body.bytes_estimate} d1_sama=true r2_ada=false`;
   });
 
-  await check('F13 cron 03:30 purge_enabled=0: hanya menulis purge.report, tidak menghapus apa pun', async () => {
+  await check('F13 alias manual: format salah -> 422 VALIDATION; sudah ada -> 409 CONFLICT; (tombstoned diuji terpisah) 409 ALIAS_TOMBSTONED', async () => {
+    const bad = await postJson('/api/alias', { provider: F13_PROVIDER, alias: 'bukan alias' });
+    expect(bad.status === 422 && bad.body?.code === 'VALIDATION' && bad.body?.detail?.field === 'alias', `format salah: ${bad.status} ${bad.raw.slice(0, 200)}`);
+    const dup = await postJson('/api/alias', { provider: F13_PROVIDER, alias: F13_KEEP_ALIAS });
+    expect(dup.status === 409 && dup.body?.code === 'CONFLICT' && dup.body?.detail?.field === 'alias', `sudah ada: ${dup.status} ${dup.raw.slice(0, 200)}`);
+    const before = allSql('SELECT COUNT(*) AS n FROM aliases WHERE alias = ?', [F13_KEEP_ALIAS])[0].n;
+    expect(before === 1, `alias duplikat berubah: ${before}`);
+    return `bad_format=${bad.status}/${bad.body.code}/field=${bad.body.detail.field} already_exists=${dup.status}/${dup.body.code}/field=${dup.body.detail.field} aliases=${before}`;
+  });
+
+  await check('F13 cron 03:30 purge_enabled=0, purge_once=0: hanya menulis purge.report, tidak menghapus apa pun', async () => {
     const before = allSql("SELECT (SELECT COUNT(*) FROM accounts) AS accounts, (SELECT COUNT(*) FROM aliases) AS aliases, (SELECT COUNT(*) FROM tombstones) AS tombstones")[0];
     const beforeDone = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'purge.done'")[0].n;
     const res = await runCron('30 3 * * *');
@@ -3939,7 +4115,7 @@ try {
     const reports = allSql("SELECT body FROM events WHERE kind = 'purge.report' ORDER BY rowid DESC LIMIT 1");
     expect(reports.length === 1, 'event purge.report tidak ada');
     const body = parseJson(reports[0].body);
-    expect(body?.alias_candidates === 1 && body?.account_candidates === 1 && body?.purge_enabled === false, `report: ${reports[0].body}`);
+    expect(body?.alias_candidates === 1 && body?.account_candidates === 1 && body?.purge_enabled === false && body?.purge_once === false, `report: ${reports[0].body}`);
     const after = allSql("SELECT (SELECT COUNT(*) FROM accounts) AS accounts, (SELECT COUNT(*) FROM aliases) AS aliases, (SELECT COUNT(*) FROM tombstones) AS tombstones")[0];
     expect(JSON.stringify(before) === JSON.stringify(after), `baris berubah: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
     const afterDone = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'purge.done'")[0].n;
@@ -3952,8 +4128,10 @@ try {
     expect(res.status === 200 && res.body?.applied === true, `apply: ${res.status} ${res.raw.slice(0, 240)}`);
     expect(res.body?.accounts_purged === 1 && res.body?.aliases_purged === 1, `hitungan apply: ${res.raw.slice(0, 300)}`);
     expect(Array.isArray(res.body?.failed) && res.body.failed.length === 0, `failed: ${res.raw.slice(0, 300)}`);
+    expect(res.body?.requests_deleted === 1 && res.body?.otps_deleted === 1, `orphan deleted: ${res.raw.slice(0, 300)}`);
     const arch = res.body?.archived?.find((a) => a.id === f13.throwId);
     expect(arch && /^archive\/\d{4}-\d{2}-\d{2}\/account-\d+\.json$/.test(arch.archive_key), `archived: ${JSON.stringify(res.body?.archived)}`);
+    expect(arch.requests_deleted === 1 && arch.otps_deleted === 1, `archived orphan counts: ${JSON.stringify(arch)}`);
     const r2 = await getJson(`/api/internal/r2-check?key=${encodeURIComponent(arch.archive_key)}`);
     expect(r2.status === 200 && r2.body?.exists === true, `r2-check: ${r2.status} ${r2.raw.slice(0, 200)}`);
     expect(r2.body.sha256 === arch.sha256 && r2.body.metadata_sha256 === arch.sha256, `sha256 beda: apply=${arch.sha256} r2=${r2.body.sha256} meta=${r2.body.metadata_sha256}`);
@@ -3975,9 +4153,50 @@ try {
     const done = allSql("SELECT body FROM events WHERE kind = 'purge.done' ORDER BY rowid DESC LIMIT 1")[0];
     const doneBody = parseJson(done?.body);
     expect(doneBody?.accounts_purged === 1 && doneBody?.aliases_purged === 1 && doneBody?.failed === 0, `purge.done: ${done?.body}`);
+    expect(doneBody?.requests_deleted === 1 && doneBody?.otps_deleted === 1, `purge.done orphan: ${done?.body}`);
+    // Orphan milik akun terhapus harus 0; milik akun durable tetap utuh.
+    const orphanReq = allSql('SELECT COUNT(*) AS n FROM requests WHERE account_id = ?', [f13.throwId])[0].n;
+    const orphanOtp = allSql('SELECT COUNT(*) AS n FROM otps WHERE alias = ?', ['f13-acc-throw@f13.test'])[0].n;
+    const keepReq = allSql('SELECT COUNT(*) AS n FROM requests WHERE account_id = ?', [f13.durableId])[0].n;
+    const keepOtp = allSql('SELECT COUNT(*) AS n FROM otps WHERE alias = ?', [F13_KEEP_ALIAS])[0].n;
+    expect(orphanReq === 0 && orphanOtp === 0, `orphan tersisa: requests=${orphanReq} otps=${orphanOtp}`);
+    expect(keepReq === 1 && keepOtp === 1, `baris akun durable ikut terhapus: requests=${keepReq} otps=${keepOtp}`);
     f13.archiveKey = arch.archive_key;
     f13.archiveSha = arch.sha256;
-    return `accounts_purged=${res.body.accounts_purged} aliases_purged=${res.body.aliases_purged} archive_key=${arch.archive_key} sha256_match=true bytes=${r2.body.bytes} durable=ada active=ada recent=ada tombstone_archive_key=ada`;
+    return `accounts_purged=${res.body.accounts_purged} aliases_purged=${res.body.aliases_purged} archive_key=${arch.archive_key} sha256_match=true bytes=${r2.body.bytes} requests_deleted=${res.body.requests_deleted} otps_deleted=${res.body.otps_deleted} orphan_requests_sisa=${orphanReq} orphan_otps_sisa=${orphanOtp} keep_rows=1/1 durable=ada active=ada recent=ada tombstone_archive_key=ada`;
+  });
+
+  await check('F13 R2 write gagal (mock): apply -> akun tetap ada, masuk failed[], tidak ada tombstone, orphan tetap utuh', async () => {
+    const failAlias = 'f13-acc-fail@f13.test';
+    const ac = await postJson('/api/accounts', { alias: failAlias, provider_slug: F13_PROVIDER, email: failAlias, health: 'unknown' });
+    expect(ac.status === 201, `akun fail: ${ac.status} ${ac.raw.slice(0, 200)}`);
+    const failId = ac.body.account.id;
+    runSql("UPDATE accounts SET state = 'dormant', dormant_at = datetime('now', '-100 days') WHERE id = ?", [failId]);
+    runSql(
+      "INSERT INTO requests (client, model_alias, provider_slug, account_id, attempt, status, latency_ms, prompt_tokens, completion_tokens, cached, err, ts) VALUES ('f13-fail', 'f13-m/m1', ?, ?, 1, 200, 12, 10, 5, 0, '', datetime('now'))",
+      [F13_PROVIDER, failId],
+    );
+    runSql(
+      "INSERT INTO otps (alias, provider_slug, code, subject, raw, score, received_at) VALUES (?, ?, '777777', 'f13 fail otp', 'raw f13 fail otp', 90, datetime('now'))",
+      [failAlias, F13_PROVIDER],
+    );
+    const tombBefore = allSql('SELECT COUNT(*) AS n FROM tombstones WHERE alias = ?', [failAlias])[0].n;
+    const res = await postJson('/api/internal/purge-apply-r2-fail', {});
+    expect(res.status === 200 && res.body?.applied === true, `apply gagal-r2: ${res.status} ${res.raw.slice(0, 240)}`);
+    expect(res.body?.accounts_purged === 0 && res.body?.failed?.length === 1, `hitungan gagal-r2: ${res.raw.slice(0, 300)}`);
+    expect(res.body.failed[0].id === failId && String(res.body.failed[0].error).includes('simulated R2'), `failed entry: ${JSON.stringify(res.body.failed)}`);
+    const accAfter = allSql('SELECT id, state FROM accounts WHERE id = ?', [failId]);
+    expect(accAfter.length === 1 && accAfter[0].state === 'dormant', `akun harus tetap ada: ${JSON.stringify(accAfter)}`);
+    const tombAfter = allSql('SELECT COUNT(*) AS n FROM tombstones WHERE alias = ?', [failAlias])[0].n;
+    expect(tombAfter === tombBefore, `tombstone tidak boleh bertambah: ${tombBefore} -> ${tombAfter}`);
+    const reqLeft = allSql('SELECT COUNT(*) AS n FROM requests WHERE account_id = ?', [failId])[0].n;
+    const otpLeft = allSql('SELECT COUNT(*) AS n FROM otps WHERE alias = ?', [failAlias])[0].n;
+    expect(reqLeft === 1 && otpLeft === 1, `orphan harus utuh saat R2 gagal: requests=${reqLeft} otps=${otpLeft}`);
+    // Bersihkan fixture manual (bukan bagian purge).
+    runSql('DELETE FROM requests WHERE account_id = ?', [failId]);
+    runSql('DELETE FROM otps WHERE alias = ?', [failAlias]);
+    runSql('DELETE FROM accounts WHERE id = ?', [failId]);
+    return `failed=${res.body.failed.length} failed_id=${res.body.failed[0].id} err="${res.body.failed[0].error}" akun_tetap=true tombstone_tetap=${tombAfter} orphan_utuh=${reqLeft}/${otpLeft}`;
   });
 
   await check('F13 tombstone alias: 409 ALIAS_TOMBSTONED dalam 30 hari; back-date 31 hari -> 201 alias sama', async () => {
@@ -3992,7 +4211,7 @@ try {
     return `blocked=${blocked.status}/${blocked.body.code} after_backdate=${ok.status} alias=${ok.body.alias}`;
   });
 
-  await check('F13 cron 03:30 purge_enabled=1: menerapkan purge + menulis purge.done; flag dikembalikan ke 0', async () => {
+  await check('F13 cron 03:30 purge_once=1: apply sekali lalu purge_once=0; purge_enabled tidak disentuh. purge_enabled=1: tetap 1 sesudah apply', async () => {
     const exp2 = `f13-exp2@${F13_DOMAIN}`;
     const al = await postJson('/api/alias', { provider: F13_PROVIDER, alias: exp2 });
     expect(al.status === 201, `alias exp2: ${al.status} ${al.raw.slice(0, 200)}`);
@@ -4000,10 +4219,13 @@ try {
     const ac = await postJson('/api/accounts', { alias: 'f13-acc-throw2@f13.test', provider_slug: F13_PROVIDER, email: 'f13-acc-throw2@f13.test' });
     expect(ac.status === 201, `akun throw2: ${ac.status} ${ac.raw.slice(0, 200)}`);
     runSql("UPDATE accounts SET state = 'dormant', dormant_at = datetime('now', '-100 days') WHERE id = ?", [ac.body.account.id]);
-    runSql("UPDATE settings SET value = '1' WHERE key = 'purge_enabled'");
+
+    // (a) purge_once=1, purge_enabled=0 -> apply sekali; purge_once kembali 0; purge_enabled tetap 0.
+    runSql("UPDATE settings SET value = '0' WHERE key = 'purge_enabled'");
+    runSql("UPDATE settings SET value = '1' WHERE key = 'purge_once'");
     const beforeDone = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'purge.done'")[0].n;
     const res = await runCron('30 3 * * *');
-    expect(res.status === 200, `cron enabled: ${res.status} ${res.raw.slice(0, 200)}`);
+    expect(res.status === 200, `cron once: ${res.status} ${res.raw.slice(0, 200)}`);
     const afterDone = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'purge.done'")[0].n;
     expect(afterDone === beforeDone + 1, `purge.done bertambah: ${beforeDone} -> ${afterDone}`);
     const done = allSql("SELECT body FROM events WHERE kind = 'purge.done' ORDER BY rowid DESC LIMIT 1")[0];
@@ -4011,9 +4233,292 @@ try {
     expect(body?.accounts_purged === 1 && body?.aliases_purged === 1, `purge.done body: ${done?.body}`);
     expect(allSql('SELECT 1 AS x FROM aliases WHERE alias = ?', [exp2]).length === 0, 'alias exp2 masih ada');
     expect(allSql('SELECT 1 AS x FROM accounts WHERE id = ?', [ac.body.account.id]).length === 0, 'akun throw2 masih ada');
+    const onceAfter = allSql("SELECT value FROM settings WHERE key = 'purge_once'")[0]?.value;
+    const enabledAfterOnce = allSql("SELECT value FROM settings WHERE key = 'purge_enabled'")[0]?.value;
+    expect(onceAfter === '0', `purge_once harus dikonsumsi: ${onceAfter}`);
+    expect(enabledAfterOnce === '0', `purge_enabled tidak boleh berubah: ${enabledAfterOnce}`);
+
+    // (b) purge_enabled=1, purge_once=0 -> apply; purge_enabled TETAP 1 (tidak direset).
+    const exp3 = `f13-exp3@${F13_DOMAIN}`;
+    const al3 = await postJson('/api/alias', { provider: F13_PROVIDER, alias: exp3 });
+    expect(al3.status === 201, `alias exp3: ${al3.status} ${al3.raw.slice(0, 200)}`);
+    runSql("UPDATE aliases SET expires_at = datetime('now', '-1 hour') WHERE alias = ?", [exp3]);
+    const ac3 = await postJson('/api/accounts', { alias: 'f13-acc-throw3@f13.test', provider_slug: F13_PROVIDER, email: 'f13-acc-throw3@f13.test' });
+    expect(ac3.status === 201, `akun throw3: ${ac3.status} ${ac3.raw.slice(0, 200)}`);
+    runSql("UPDATE accounts SET state = 'dormant', dormant_at = datetime('now', '-100 days') WHERE id = ?", [ac3.body.account.id]);
+    runSql("UPDATE settings SET value = '0' WHERE key = 'purge_once'");
+    runSql("UPDATE settings SET value = '1' WHERE key = 'purge_enabled'");
+    const beforeDone2 = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'purge.done'")[0].n;
+    const res2 = await runCron('30 3 * * *');
+    expect(res2.status === 200, `cron enabled: ${res2.status} ${res2.raw.slice(0, 200)}`);
+    const afterDone2 = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'purge.done'")[0].n;
+    expect(afterDone2 === beforeDone2 + 1, `purge.done bertambah (2): ${beforeDone2} -> ${afterDone2}`);
+    const enabledAfter = allSql("SELECT value FROM settings WHERE key = 'purge_enabled'")[0]?.value;
+    expect(enabledAfter === '1', `purge_enabled tidak boleh direset: ${enabledAfter}`);
+    expect(allSql('SELECT 1 AS x FROM aliases WHERE alias = ?', [exp3]).length === 0, 'alias exp3 masih ada');
+    expect(allSql('SELECT 1 AS x FROM accounts WHERE id = ?', [ac3.body.account.id]).length === 0, 'akun throw3 masih ada');
+    // Kembalikan fixture global ke nonaktif untuk kebersihan run berikut.
     runSql("UPDATE settings SET value = '0' WHERE key = 'purge_enabled'");
-    return `purge_done_bertambah=1 accounts_purged=${body.accounts_purged} aliases_purged=${body.aliases_purged} flag_reset=0`;
+    runSql("UPDATE settings SET value = '0' WHERE key = 'purge_once'");
+    return `once_trigger: accounts_purged=${body.accounts_purged} aliases_purged=${body.aliases_purged} purge_once_after=${onceAfter} purge_enabled_after=${enabledAfterOnce} | enabled_trigger: purge_enabled_after=${enabledAfter} (tidak direset)`;
   });
+
+  // ================= Fase 14 — M18 backup & DR =================
+
+  const f14 = {};
+  const F14_PROVIDER = 'f14-t';
+  const F14_ALIAS = 'f14-alias@f05-primary.test';
+  const F14_ACC_ALIAS = 'f14-acc@f14.test';
+  const F14_STATE_IMPORT = join(ROOT, '.wrangler', 'f14-import-state');
+  const F14_STATE_RESTORE = join(ROOT, '.wrangler', 'f14-restore-state');
+  const F14_SQL_TMP = join(ROOT, '.wrangler', 'f14-restore.sql');
+  const F14_AUX_IMPORT_PORT = 8790;
+  const F14_AUX_RESTORE_PORT = 8791;
+
+  async function fetchExportAt(base) {
+    const res = await fetch(`${base}/api/export`, { headers: authHeaders() });
+    const buf = new Uint8Array(await res.arrayBuffer());
+    return {
+      res,
+      buf,
+      checksum: res.headers.get('x-checksum') ?? '',
+      text: new TextDecoder().decode(buf),
+    };
+  }
+
+  async function importAt(base, text, checksum) {
+    const res = await fetch(`${base}/api/import`, {
+      method: 'POST',
+      headers: authHeaders({ 'content-type': 'application/json', 'x-checksum': checksum }),
+      body: text,
+    });
+    const raw = await res.text();
+    return { status: res.status, raw, body: parseJson(raw) };
+  }
+
+  function countDiffs(a, b) {
+    const diffs = [];
+    const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+    for (const key of keys) {
+      if (Number(a[key] ?? 0) !== Number(b[key] ?? 0)) {
+        diffs.push(`${key}:${a[key] ?? 0}!=${b[key] ?? 0}`);
+      }
+    }
+    return diffs;
+  }
+
+  await check('F14 fixture: provider f14-t + alias + akun dengan secret vault; ciphertext tersimpan', async () => {
+    const p = await postJson('/api/providers', { slug: F14_PROVIDER, name: 'F14 Backup', trial_kind: 'durable', status: 'active', score: 80, window_days: 2 });
+    expect(p.status === 201 || p.status === 409, `provider f14: ${p.status} ${p.raw.slice(0, 200)}`);
+    if (p.status === 409) {
+      const up = await patchJson(`/api/providers/${F14_PROVIDER}`, { status: 'active', score: 80, window_days: 2 });
+      expect(up.status === 200, `update f14: ${up.status} ${up.raw.slice(0, 200)}`);
+    }
+    const al = await postJson('/api/alias', { provider: F14_PROVIDER, alias: F14_ALIAS });
+    expect(al.status === 201 && al.body?.alias === F14_ALIAS, `alias f14: ${al.status} ${al.raw.slice(0, 200)}`);
+    const acc = await postJson('/api/accounts', { alias: F14_ACC_ALIAS, provider_slug: F14_PROVIDER, email: F14_ACC_ALIAS });
+    expect(acc.status === 201 && acc.body?.account?.id, `akun f14: ${acc.status} ${acc.raw.slice(0, 200)}`);
+    f14.accountId = acc.body.account.id;
+    f14.secrets = acc.body.secrets;
+    const row = allSql('SELECT password_ct, totp_secret_ct FROM accounts WHERE id = ?', [f14.accountId])[0];
+    expect(row?.password_ct && row.password_ct !== f14.secrets.password && row.totp_secret_ct !== f14.secrets.totp_secret, 'ciphertext vault tidak tersimpan');
+    runSql(
+      "INSERT INTO requests (client, model_alias, provider_slug, account_id, attempt, status, latency_ms, prompt_tokens, completion_tokens, cached, err, ts) VALUES ('f14-smoke', 'f14-m/m1', ?, ?, 1, 200, 11, 10, 5, 0, '', datetime('now'))",
+      [F14_PROVIDER, f14.accountId],
+    );
+    return `provider=${F14_PROVIDER} alias=${F14_ALIAS} account_id=${f14.accountId} password_ct_len=${row.password_ct.length} ciphertext_ok=true`;
+  });
+
+  await check('F14 cron tiap jam: objek inc/YYYY-MM-DDTHH.sql + manifest JSON, sha256 manifest = sha256 object = sha256 row', async () => {
+    const res = await runCron('0 * * * *');
+    expect(res.status === 200, `cron inc: ${res.status} ${res.raw.slice(0, 200)}`);
+    const row = allSql("SELECT key, size, sha256, created_at, kind, drill_at FROM backups WHERE kind = 'inc' ORDER BY created_at DESC, key DESC LIMIT 1")[0];
+    expect(row && /^inc\/\d{4}-\d{2}-\d{2}T\d{2}\.sql$/.test(row.key), `row inc: ${JSON.stringify(row)}`);
+    const obj = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(row.key)}`);
+    expect(obj.status === 200 && obj.body?.exists === true, `objek inc tidak ada: ${obj.raw.slice(0, 240)}`);
+    expect(obj.body.sha256 === row.sha256 && obj.body.metadata_sha256 === row.sha256 && obj.body.bytes === row.size, `sha/ukuran objek beda: ${JSON.stringify({ obj: obj.body, row })}`);
+    const man = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(`${row.key}.manifest.json`)}`);
+    expect(man.status === 200 && man.body?.exists === true && man.body?.json, `manifest tidak ada: ${man.raw.slice(0, 240)}`);
+    const m = man.body.json;
+    expect(m.format === 'aliasfarm-backup-manifest/v1' && m.kind === 'inc' && m.key === row.key, `manifest header: ${man.raw.slice(0, 240)}`);
+    expect(Array.isArray(m.files) && m.files.length === 1 && m.files[0].key === row.key && m.files[0].sha256 === row.sha256 && m.files[0].size === row.size, `manifest files: ${JSON.stringify(m.files)}`);
+    expect(m.total_files === 1 && m.total_bytes === row.size && man.body.sha256 === man.body.metadata_sha256, `manifest total: ${JSON.stringify({ total_files: m.total_files, total_bytes: m.total_bytes, size: row.size })}`);
+    expect(typeof m.tables === 'number' && m.tables === 29 && m.row_counts && Object.keys(m.row_counts).length === 29, `manifest tables: ${m.tables}/${Object.keys(m.row_counts ?? {}).length}`);
+    f14.incKey = row.key;
+    return `key=${row.key} kind=${row.kind} size=${row.size} sha256=${row.sha256.slice(0, 16)}… object_sha_match=true manifest_sha_match=true manifest_kind=${m.kind} manifest_tables=${m.tables} total_bytes=${m.total_bytes}`;
+  });
+
+  await check('F14 cron 04:00: objek backup/YYYY-MM-DD.sql kind=full + manifest, sha256 cocok', async () => {
+    const res = await runCron('0 4 * * *');
+    expect(res.status === 200, `cron full: ${res.status} ${res.raw.slice(0, 200)}`);
+    const row = allSql("SELECT key, size, sha256, created_at, kind, drill_at FROM backups WHERE kind = 'full' ORDER BY created_at DESC, key DESC LIMIT 1")[0];
+    expect(row && /^backup\/\d{4}-\d{2}-\d{2}\.sql$/.test(row.key), `row full: ${JSON.stringify(row)}`);
+    expect(row.kind === 'full', `kind harus full: ${row.kind}`);
+    const obj = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(row.key)}`);
+    expect(obj.status === 200 && obj.body?.exists === true, `objek full tidak ada: ${obj.raw.slice(0, 240)}`);
+    expect(obj.body.sha256 === row.sha256 && obj.body.metadata_sha256 === row.sha256 && obj.body.bytes === row.size, `sha/ukuran full beda`);
+    const man = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(`${row.key}.manifest.json`)}`);
+    const m = man.body?.json;
+    expect(man.status === 200 && man.body?.exists === true && m?.kind === 'full' && m?.key === row.key, `manifest full: ${man.raw.slice(0, 240)}`);
+    expect(m.files?.length === 1 && m.files[0].sha256 === row.sha256 && m.files[0].size === row.size && m.total_bytes === row.size, `manifest full files: ${JSON.stringify(m.files)}`);
+    f14.fullKey = row.key;
+    return `key=${row.key} kind=${row.kind} size=${row.size} sha256=${row.sha256.slice(0, 16)}… manifest_kind=${m.kind} manifest_tables=${m.tables} sha_match=true`;
+  });
+
+  await check('F14 GET /api/export: JSON 29 tabel, ciphertext utuh, x-checksum SHA-256 body, row_counts = hitungan DB', async () => {
+    const exp = await fetchExportAt(BASE);
+    expect(exp.res.status === 200, `export status: ${exp.res.status}`);
+    expect(/^[0-9a-f]{64}$/.test(exp.checksum), `x-checksum tidak valid: ${exp.checksum}`);
+    const computed = createHash('sha256').update(exp.buf).digest('hex');
+    expect(computed === exp.checksum, `x-checksum tidak sama dengan SHA-256 body: ${computed} != ${exp.checksum}`);
+    const payload = parseJson(exp.text);
+    expect(payload?.format === 'aliasfarm-export/v1' && payload?.tables && typeof payload.tables === 'object', `payload: ${exp.text.slice(0, 200)}`);
+    const tables = Object.keys(payload.tables);
+    expect(tables.length === 29 && payload.row_counts && Object.keys(payload.row_counts).length === 29, `jumlah tabel export: ${tables.length}`);
+    expect(!tables.includes('d1_migrations'), 'd1_migrations ikut terekspor');
+    const accRow = allSql('SELECT password_ct, totp_secret_ct FROM accounts WHERE id = ?', [f14.accountId])[0];
+    const expAcc = payload.tables.accounts?.find((r) => Number(r.id) === f14.accountId);
+    expect(expAcc && expAcc.password_ct === accRow.password_ct && expAcc.totp_secret_ct === accRow.totp_secret_ct, 'ciphertext berubah di export');
+    expect(expAcc.password_ct !== f14.secrets.password && !exp.text.includes(f14.secrets.password), 'plaintext password bocor di export');
+    for (const table of tables) {
+      const n = Number(allSql(`SELECT COUNT(*) AS n FROM "${table}"`)[0].n);
+      expect(Number(payload.row_counts[table]) === n && payload.tables[table].length === n, `row_counts ${table}: ${payload.row_counts[table]} vs ${n}`);
+    }
+    f14.exportText = exp.text;
+    f14.exportChecksum = exp.checksum;
+    f14.exportCounts = payload.row_counts;
+    const totalRows = Object.values(payload.row_counts).reduce((a, b) => a + Number(b), 0);
+    return `status=200 tables=${tables.length} total_rows=${totalRows} checksum=${exp.checksum.slice(0, 16)}… checksum_match=true ciphertext_utuh=true plaintext_bocor=false`;
+  });
+
+  await check('F14 export -> import ke DB kosong: 29 tabel, row_counts identik, satu reveal sama; import kedua tidak mengubah jumlah', async () => {
+    prepareEmptyState(F14_STATE_IMPORT);
+    const aux = startAuxDev(F14_AUX_IMPORT_PORT, F14_STATE_IMPORT);
+    try {
+      await waitForHealthAt(aux.base);
+      const first = await importAt(aux.base, f14.exportText, f14.exportChecksum);
+      expect(first.status === 200 && first.body?.imported === true, `import pertama: ${first.status} ${first.raw.slice(0, 300)}`);
+      expect(first.body.tables === 29 && first.body.checksum === f14.exportChecksum, `import header: ${JSON.stringify({ tables: first.body.tables, checksum: first.body.checksum })}`);
+      const diffs1 = countDiffs(f14.exportCounts, first.body.row_counts ?? {});
+      expect(diffs1.length === 0, `row_counts beda: ${diffs1.slice(0, 5).join(', ')}`);
+      const sqlCounts1 = sqliteRowCounts(F14_STATE_IMPORT).counts;
+      const diffsSql = countDiffs(f14.exportCounts, sqlCounts1);
+      expect(diffsSql.length === 0, `sqlite counts beda: ${diffsSql.slice(0, 5).join(', ')}`);
+      const total1 = Object.values(first.body.row_counts).reduce((a, b) => a + Number(b), 0);
+
+      const rev = await fetch(`${aux.base}/api/accounts/${f14.accountId}/reveal?field=password`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: '{}',
+      });
+      const revRaw = await rev.text();
+      const revBody = parseJson(revRaw);
+      expect(rev.status === 200 && revBody?.password === f14.secrets.password, `reveal DB hasil import: ${rev.status} ${revRaw.slice(0, 200)}`);
+
+      const second = await importAt(aux.base, f14.exportText, f14.exportChecksum);
+      expect(second.status === 200 && second.body?.imported === true, `import kedua: ${second.status} ${second.raw.slice(0, 240)}`);
+      const diffs2 = countDiffs(f14.exportCounts, second.body.row_counts ?? {});
+      expect(diffs2.length === 0, `import kedua mengubah jumlah: ${diffs2.slice(0, 5).join(', ')}`);
+      const sqlCounts2 = sqliteRowCounts(F14_STATE_IMPORT).counts;
+      const diffsSql2 = countDiffs(f14.exportCounts, sqlCounts2);
+      expect(diffsSql2.length === 0, `sqlite counts setelah import kedua beda: ${diffsSql2.slice(0, 5).join(', ')}`);
+
+      // Checksum salah: payload diubah (tambah settings f14-ghost) tapi header tetap checksum lama.
+      const tampered = parseJson(f14.exportText);
+      tampered.tables.settings.push({ key: 'f14-ghost', value: '1' });
+      const wrong = await importAt(aux.base, JSON.stringify(tampered), f14.exportChecksum);
+      expect(wrong.status === 422 && wrong.body?.code === 'CHECKSUM_MISMATCH', `checksum salah: ${wrong.status} ${wrong.raw.slice(0, 240)}`);
+      const afterWrongSql = sqliteRowCounts(F14_STATE_IMPORT).counts;
+      const diffsWrong = countDiffs(f14.exportCounts, afterWrongSql);
+      expect(diffsWrong.length === 0, `baris berubah saat checksum salah: ${diffsWrong.slice(0, 5).join(', ')}`);
+      const auxExp = await fetchExportAt(aux.base);
+      const auxPayload = parseJson(auxExp.text);
+      expect(!auxPayload.tables.settings.some((r) => r.key === 'f14-ghost'), 'baris ghost tertulis walau checksum salah');
+      return `import1_status=${first.status} tables=${first.body.tables} rows=${total1} diffs=0 reveal_sama=true import2_status=${second.status} rows_after_import2=${Object.values(second.body.row_counts).reduce((a, b) => a + Number(b), 0)} wrong_checksum=${wrong.status}/${wrong.body.code} ghost_written=false`;
+    } finally {
+      stopAuxDev(aux.child);
+      await waitForAuxExit(aux.child);
+      await sleep(500);
+    }
+  });
+
+  await check('F14 retensi: backup inc 8 hari & full 31 hari dipangkas (objek+manifest+baris), backup segar tetap', async () => {
+    const oldIncAt = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    const oldFullAt = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000);
+    const seedInc = await postJson(`/api/backup?kind=inc&at=${encodeURIComponent(oldIncAt.toISOString())}&prune=0`, {});
+    expect(seedInc.status === 200 && seedInc.body?.kind === 'inc', `seed inc lama: ${seedInc.status} ${seedInc.raw.slice(0, 200)}`);
+    const oldIncKey = seedInc.body.key;
+    const seedFull = await postJson(`/api/backup?kind=full&at=${encodeURIComponent(oldFullAt.toISOString())}&prune=0`, {});
+    expect(seedFull.status === 200 && seedFull.body?.kind === 'full', `seed full lama: ${seedFull.status} ${seedFull.raw.slice(0, 200)}`);
+    const oldFullKey = seedFull.body.key;
+    const beforeInc = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(oldIncKey)}`);
+    const beforeFull = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(oldFullKey)}`);
+    expect(beforeInc.body?.exists === true && beforeFull.body?.exists === true, 'objek lama harus ada sebelum prune');
+
+    const res = await runCron('0 * * * *');
+    expect(res.status === 200, `cron prune: ${res.status} ${res.raw.slice(0, 200)}`);
+    expect(allSql('SELECT 1 AS x FROM backups WHERE key = ?', [oldIncKey]).length === 0, `baris inc lama tersisa: ${oldIncKey}`);
+    expect(allSql('SELECT 1 AS x FROM backups WHERE key = ?', [oldFullKey]).length === 0, `baris full lama tersisa: ${oldFullKey}`);
+    for (const key of [oldIncKey, oldFullKey]) {
+      const obj = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(key)}`);
+      const man = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(`${key}.manifest.json`)}`);
+      expect(obj.body?.exists === false && man.body?.exists === false, `objek/manifest lama masih ada: ${key}`);
+    }
+    const freshInc = allSql("SELECT key FROM backups WHERE kind = 'inc' ORDER BY created_at DESC, key DESC LIMIT 1")[0];
+    const freshObj = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(freshInc.key)}`);
+    expect(freshObj.body?.exists === true, 'backup inc segar hilang');
+    const done = parseJson(allSql("SELECT body FROM events WHERE kind = 'backup.done' ORDER BY rowid DESC LIMIT 1")[0]?.body);
+    expect(Number(done?.pruned_inc) >= 1 && Number(done?.pruned_full) >= 1, `event prune: ${JSON.stringify(done)}`);
+    return `old_inc=${oldIncKey} (8 hari) prune=true | old_full=${oldFullKey} (31 hari) prune=true | fresh_inc=${freshInc.key} tetap_ada=true pruned_inc=${done.pruned_inc} pruned_full=${done.pruned_full}`;
+  });
+
+  await check('F14 drill restore dari file backup full ke DB kosong: 29 tabel row_counts cocok manifest, satu reveal sama, drill_at terisi', async () => {
+    const fullRow = allSql("SELECT key, size, sha256 FROM backups WHERE kind = 'full' ORDER BY created_at DESC, key DESC LIMIT 1")[0];
+    expect(fullRow && f14.fullKey && fullRow.key === f14.fullKey, `backup full acuan: ${JSON.stringify(fullRow)}`);
+    const obj = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(fullRow.key)}`);
+    expect(obj.status === 200 && obj.body?.exists === true && obj.body.sha256 === fullRow.sha256, 'objek SQL backup tidak cocok');
+    expect(typeof obj.body.text === 'string' && obj.body.text.includes('INSERT INTO "accounts"'), 'teks SQL backup tidak valid');
+    const man = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(`${fullRow.key}.manifest.json`)}`);
+    const manifest = man.body?.json;
+    expect(manifest?.row_counts && Object.keys(manifest.row_counts).length === 29, 'manifest row_counts tidak lengkap');
+
+    prepareEmptyState(F14_STATE_RESTORE);
+    writeFileSync(F14_SQL_TMP, obj.body.text, 'utf8');
+    executeSqlFile(F14_STATE_RESTORE, F14_SQL_TMP);
+    const restored = sqliteRowCounts(F14_STATE_RESTORE);
+    expect(restored.tables.length === 29, `tabel hasil restore: ${restored.tables.length}`);
+    const diffs = countDiffs(manifest.row_counts, restored.counts);
+    expect(diffs.length === 0, `row_counts hasil restore beda manifest: ${diffs.slice(0, 5).join(', ')}`);
+
+    const aux = startAuxDev(F14_AUX_RESTORE_PORT, F14_STATE_RESTORE);
+    try {
+      await waitForHealthAt(aux.base);
+      const rev = await fetch(`${aux.base}/api/accounts/${f14.accountId}/reveal?field=password`, {
+        method: 'POST',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: '{}',
+      });
+      const revRaw = await rev.text();
+      const revBody = parseJson(revRaw);
+      expect(rev.status === 200 && revBody?.password === f14.secrets.password, `reveal hasil drill: ${rev.status} ${revRaw.slice(0, 200)}`);
+    } finally {
+      stopAuxDev(aux.child);
+      await waitForAuxExit(aux.child);
+      await sleep(500);
+    }
+
+    const marked = await postJson('/api/internal/backup-drill', { key: fullRow.key });
+    expect(marked.status === 200 && typeof marked.body?.drill_at === 'string' && marked.body.drill_at.length > 0, `backup-drill: ${marked.status} ${marked.raw.slice(0, 200)}`);
+    const dbRow = allSql('SELECT drill_at FROM backups WHERE key = ?', [fullRow.key])[0];
+    expect(dbRow?.drill_at === marked.body.drill_at, `drill_at DB beda: ${JSON.stringify(dbRow)}`);
+    f14.drillAt = dbRow.drill_at;
+    const totalRows = Object.values(manifest.row_counts).reduce((a, b) => a + Number(b), 0);
+    return `file=${fullRow.key} restored_tables=${restored.tables.length} total_rows=${totalRows} counts_match_manifest=true reveal_sama=true drill_at=${dbRow.drill_at}`;
+  });
+
+  rmSync(F14_STATE_IMPORT, { recursive: true, force: true });
+  rmSync(F14_STATE_RESTORE, { recursive: true, force: true });
+  rmSync(F14_SQL_TMP, { force: true });
 
   stopMock(mockChild);
 
@@ -4043,7 +4548,7 @@ try {
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 
-console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10 + Fase 11 + Fase 12 + Fase 13) =====');
+console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10 + Fase 11 + Fase 12 + Fase 13 + Fase 14) =====');
 for (const [index, result] of results.entries()) {
   console.log(`${result.ok ? 'PASS' : 'FAIL'} [${index + 1}] ${result.name}`);
   console.log(`     -> ${String(result.detail).split('\n')[0]}`);

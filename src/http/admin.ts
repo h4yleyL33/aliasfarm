@@ -9,6 +9,7 @@ import {
   verifySessionToken,
 } from '../lib/session.js';
 import { AppError } from '../lib/errors.js';
+import { recordEvent } from '../lib/events.js';
 import {
   optionalBool,
   optionalEnum,
@@ -109,6 +110,7 @@ import {
 } from '../modules/model-map.js';
 import { getOverview, setFlags, type FlagsPatch } from '../modules/dashboard.js';
 import { purgeApply, purgeDryRun } from '../modules/purge.js';
+import { buildExport, importExport, runBackup, type BackupKind } from '../modules/backup.js';
 import { probeAccountNow } from '../modules/probes.js';
 import { listCircuits, resetCircuit } from '../modules/circuits.js';
 import { clearCache } from '../modules/cache.js';
@@ -726,6 +728,43 @@ admin.post('/purge', async (c) => {
   return c.json(result);
 });
 
+// ---------- M18: backup & DR (Fase 14) ----------
+
+/** Ekspor JSON semua tabel; `x-checksum` = SHA-256 byte body untuk /api/import. */
+admin.get('/export', async (c) => {
+  const exported = await buildExport(c.env.DB);
+  return c.body(exported.json, 200, {
+    'content-type': 'application/json; charset=UTF-8',
+    'x-checksum': exported.checksum,
+    'x-export-format': exported.payload.format,
+  });
+});
+
+/** Impor JSON; wajib header `x-checksum` (SHA-256 body). Idempoten. */
+admin.post('/import', async (c) => {
+  const result = await importExport(c.env.DB, c.get('bodyBytes'), c.req.header('x-checksum'));
+  return c.json(result);
+});
+
+/**
+ * Backup manual (operator/acceptance): `?kind=inc|full&at=<ISO>&prune=0|1`.
+ * Dipakai juga untuk menyemai fixture retensi dengan `at` mundur + `prune=0`.
+ */
+admin.post('/backup', async (c) => {
+  const kindRaw = c.req.query('kind') ?? 'full';
+  if (kindRaw !== 'inc' && kindRaw !== 'full') throw new AppError('VALIDATION', { field: 'kind' });
+  const atRaw = c.req.query('at');
+  let at = new Date();
+  if (atRaw !== undefined) {
+    const parsed = new Date(atRaw);
+    if (Number.isNaN(parsed.getTime())) throw new AppError('VALIDATION', { field: 'at' });
+    at = parsed;
+  }
+  const prune = c.req.query('prune') !== '0';
+  const result = await runBackup(c.env, kindRaw as BackupKind, at, { prune });
+  return c.json(result);
+});
+
 // ---------- M4: OTP & parsers ----------
 
 admin.get('/otp/:alias', async (c) => {
@@ -921,6 +960,21 @@ admin.post('/internal/probe-500', async () => {
   throw internal;
 });
 
+/**
+ * Fase 13 (perbaikan): apply purge dengan ARCHIVE yang selalu gagal menulis.
+ * Dipakai acceptance untuk membuktikan akun tetap ada, masuk `failed[]`, dan
+ * tidak ada tombstone saat R2 gagal.
+ */
+admin.post('/internal/purge-apply-r2-fail', async (c) => {
+  const failingArchive = {
+    put: async () => {
+      throw new Error('simulated R2 write failure');
+    },
+  } as unknown as R2Bucket;
+  const result = await purgeApply(c.env, failingArchive);
+  return c.json(result);
+});
+
 /** Fase 13: verifikasi objek R2 (khusus tes/support, Bearer API_KEY). */
 admin.get('/internal/r2-check', async (c) => {
   const key = c.req.query('key');
@@ -947,6 +1001,58 @@ admin.get('/internal/r2-check', async (c) => {
     metadata_sha256: obj.customMetadata?.sha256 ?? null,
     row,
   });
+});
+
+/** Fase 14: baca objek BACKUP (SQL/manifest) untuk verifikasi & drill. */
+admin.get('/internal/backup-check', async (c) => {
+  const key = c.req.query('key');
+  if (!key) throw new AppError('VALIDATION', { field: 'key' });
+  const obj = await c.env.BACKUP.get(key);
+  if (!obj) {
+    return c.json({ exists: false, bytes: 0, sha256: null, metadata_sha256: null, text: null, json: null });
+  }
+  const buffer = await obj.arrayBuffer();
+  const digest = await crypto.subtle.digest('SHA-256', buffer);
+  const sha256 = Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  const text = new TextDecoder().decode(buffer);
+  let json: unknown = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = null;
+  }
+  return c.json({
+    exists: true,
+    bytes: obj.size,
+    sha256,
+    metadata_sha256: obj.customMetadata?.sha256 ?? null,
+    key,
+    text: c.req.query('text') === '0' ? null : text,
+    json,
+  });
+});
+
+/**
+ * Fase 14: tandai drill restore selesai untuk satu backup
+ * (`backups.drill_at = datetime('now')`). Dipanggil setelah restore ke DB
+ * kosong terbukti cocok (jumlah baris per tabel + satu reveal).
+ */
+admin.post('/internal/backup-drill', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const key = typeof body.key === 'string' ? body.key.trim() : '';
+  if (key === '') throw new AppError('VALIDATION', { field: 'key' });
+  const row = await c.env.DB.prepare('SELECT key, kind, size, sha256, created_at, drill_at FROM backups WHERE key = ?')
+    .bind(key)
+    .first<{ key: string; kind: string; size: number; sha256: string; created_at: string; drill_at: string | null }>();
+  if (!row) throw new AppError('NOT_FOUND');
+  await c.env.DB.prepare("UPDATE backups SET drill_at = datetime('now') WHERE key = ?").bind(key).run();
+  const updated = await c.env.DB.prepare('SELECT key, kind, size, sha256, created_at, drill_at FROM backups WHERE key = ?')
+    .bind(key)
+    .first<{ key: string; kind: string; size: number; sha256: string; created_at: string; drill_at: string | null }>();
+  await recordEvent(c.env.DB, 'backup.drill', key, { drill_at: updated?.drill_at ?? null });
+  return c.json({ key, drill_at: updated?.drill_at ?? null, row: updated ?? null });
 });
 
 // ---------- M14: client key & pagar (Fase 11) ----------

@@ -3,7 +3,7 @@
  * Verifikasi Fase 1 terhadap D1 lokal (sqlite file milik wrangler/miniflare).
  *
  * Yang dilakukan, berurutan:
- *   A. daftar tabel + jumlah (harus 27 tabel aplikasi)
+ *   A. daftar tabel + jumlah (harus 29 tabel aplikasi)
  *   B. PRAGMA table_info untuk setiap tabel
  *   C. PRAGMA index_list untuk setiap tabel
  *   D. seed 002 dijalankan ulang -> jumlah baris harus sama
@@ -168,6 +168,24 @@ for (const required of ['ux_accounts_persona', 'idx_accounts_pick', 'idx_account
     .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='ix_tombstones_alias'")
     .all();
   line(`cek index ix_tombstones_alias -> ${idx.length === 1 ? 'ADA' : fail('ix_tombstones_alias', 'tidak ada')}`);
+}
+
+// Fase 14: backups kind + drill_at (migrasi 012).
+{
+  const cols = db.prepare('PRAGMA table_info(backups)').all();
+  const byName = Object.fromEntries(cols.map((c) => [c.name, c]));
+  const kind = byName.kind;
+  const drill = byName.drill_at;
+  const shapeOk =
+    kind && kind.type === 'TEXT' && kind.notnull === 1 && String(kind.dflt_value ?? '').includes('full') &&
+    drill && drill.type === 'TEXT';
+  line(
+    `cek tabel backups (F14) -> ${
+      shapeOk
+        ? `ADA (kind TEXT NOT NULL DEFAULT 'full', drill_at TEXT)`
+        : fail('backups', JSON.stringify(cols))
+    }`,
+  );
 }
 
 // ---------- D. seed idempoten ----------

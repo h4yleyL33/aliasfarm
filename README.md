@@ -11,7 +11,7 @@ Sumber kebenaran tunggal: PRD `aliasfarm v2.0`. Peta eksekusi: `PLAN.md` di dire
 
 ## Status
 
-Fase 0–13 selesai (lihat `docs/acceptance/F00.md`–`F13.md`).
+Fase 0–14 selesai (lihat `docs/acceptance/F00.md`–`F14.md`).
 Skema 29 tabel + seed ada; vault kriptografi hidup; admin API untuk
 `personas`, `providers`, `domains` (termasuk cek MX via DNS-over-HTTPS) sudah
 berjalan; pembuatan alias + rantai pemulihan (`POST /api/alias`,
@@ -106,7 +106,8 @@ Fase 12 (M15 dashboard): ada **dua kelas auth yang tidak saling menembus**:
   `/api/accounts*`, `/api/model_map*`, `/api/adapters*`, `/api/alias*`,
   `/api/providers*`, `/api/domains*`, `/api/personas*`, `/api/client_keys*`,
   `/api/circuits*`, `/api/cache*`, `/api/vault*`, `/api/parsers*`, `/api/otp*`,
-  `/api/migrations*`, `/api/purge` (Fase 13). Cookie sesi saja **tidak** diterima
+  `/api/migrations*`, `/api/purge` (Fase 13), `/api/export`, `/api/import`,
+  `/api/backup` (Fase 14). Cookie sesi saja **tidak** diterima
   di rute mesin (401 `UNAUTHORIZED`); API_KEY mesin tidak perlu CSRF.
 - **Aplikasi dashboard** (hanya cookie sesi `af_session`; `x-api-key` tidak
   diterima): `GET /api/dashboard/overview`, `PATCH /api/dashboard/flags`,
@@ -153,6 +154,42 @@ dan apply (event `purge.done` berisi hitungan) hanya bila `purge_enabled=1`.
 `GET /api/internal/r2-check?key=...` (Bearer) memeriksa objek arsip untuk tes.
 `POST /api/alias` menerima `alias` opsional untuk meminta alamat eksplisit.
 
+Closure Fase 13: `purge_enabled` tidak pernah direset; ada flag sekali pakai
+`purge_once` (di-set lewat dashboard/mesin, dikonsumsi cron 03:30 menjadi `0`
+setelah apply; `purge_enabled` tetap). Apply menghapus baris orphan `requests`
+(`account_id`) dan `otps` (`alias`) milik akun terpurge dalam `db.batch` yang
+sama dengan `DELETE accounts` + `INSERT tombstones`; bila tulis R2 gagal, tidak
+ada baris yang dihapus, akun tetap ada, masuk `failed[]`, tanpa tombstone.
+Alias manual: format salah → `422 VALIDATION` (`detail.field='alias'`), sudah
+ada → `409 CONFLICT`, tombstoned → `409 ALIAS_TOMBSTONED`.
+
+Fase 14 (M18 backup & DR):
+
+- Cron `0 * * * *` (selain cache purge) menulis backup inkremental
+  `inc/YYYY-MM-DDTHH.sql` + manifest JSON `inc/YYYY-MM-DDTHH.sql.manifest.json`
+  (retensi 7 hari). Cron `0 4 * * *` menulis backup penuh
+  `backup/YYYY-MM-DD.sql` + manifest (`kind='full'`, retensi 30 hari). Setiap
+  manifest `aliasfarm-backup-manifest/v1` memuat `files[]` (key/size/sha256),
+  `total_files`, `total_bytes`, `tables`, `row_counts`; objek SQL disimpan di
+  R2 `BACKUP` dengan `customMetadata.sha256` = sha256 file; baris
+  `backups(key, size, sha256, created_at, kind, drill_at)` di-upsert. Retensi
+  memangkas objek SQL + manifest + baris `backups` untuk `inc` > 7 hari dan
+  `full` > 30 hari. Dump SQL bersifat data-only (semua 29 tabel, ciphertext
+  vault apa adanya).
+- `GET /api/export` mengembalikan JSON semua tabel (`aliasfarm-export/v1`)
+  dengan ciphertext utuh dan header `x-checksum` (SHA-256 body). `POST /api/import`
+  wajib header `x-checksum`; verifikasi checksum dilakukan sebelum menulis apa
+  pun (salah → `422 CHECKSUM_MISMATCH`, tidak ada baris tertulis); tabel ber-PK
+  memakai `INSERT OR REPLACE`, tabel tanpa PK diganti utuh, satu batch D1 —
+  impor berulang idempoten. `POST /api/backup?kind=inc|full&at=<ISO>&prune=0|1`
+  untuk backup manual/penyemaian fixture.
+- `RESTORE.md` berisi langkah pemulihan lengkap (buat DB baru, migrasi,
+  restore file backup SQL atau impor JSON, verifikasi row count + satu reveal,
+  isi `drill_at`). `POST /api/internal/backup-drill {key}` mengisi
+  `backups.drill_at` dan mencatat event `backup.drill`;
+  `GET /api/internal/backup-check?key=...` membaca objek SQL/manifest R2 untuk
+  verifikasi sha256/bytes/isi.
+
 ## Perintah
 
 ```bash
@@ -185,6 +222,7 @@ src/
   modules/adapters.ts  # M12: CRUD adapter, validasi base_url/auth_style/auth_name/extra_headers/timeout_ms, testAdapter
   modules/model-map.ts # M12: model_map + alias enabled untuk /v1/models
   modules/purge.ts     # M11: kandidat purge, dry-run, arsip R2 + sha256, tombstone, cron 03:30
+  modules/backup.ts    # M18: backup inc/full + manifest sha256, export/import JSON, retensi, drill
   modules/probes.ts    # M9: probe akun, cron */15, cooling/recovered/dormant, alert latensi
   modules/accounts.ts  # tulis/baca akun, segel rahasia, transisi state, warmup, eligible, cron warmup
   modules/personas.ts  # CRUD persona + usage + proteksi hapus
@@ -225,7 +263,7 @@ mailfarm/           # Worker lama yang masih live - tidak disentuh sampai Fase 1
 `code` adalah enum tertutup: `UNAUTHORIZED, FORBIDDEN, NOT_FOUND, MODEL_NOT_FOUND, VALIDATION, CONFLICT,
 ILLEGAL_TRANSITION, SAME_STATE, NEED_TEST, PROVIDER_SKIP, PROVIDER_LOW_SCORE, PERSONA_REUSED,
 ALIAS_TOMBSTONED, NEED_SECOND_DOMAIN, PAYLOAD_TOO_LARGE, ROUTER_OFF, MAINTENANCE, NO_ACCOUNT, NO_DOMAIN,
-ALL_FAILED, BUDGET, INTERNAL`. Tidak ada stack trace dan tidak ada pesan internal Cloudflare yang bocor ke respons.
+CHECKSUM_MISMATCH, ALL_FAILED, BUDGET, INTERNAL`. Tidak ada stack trace dan tidak ada pesan internal Cloudflare yang bocor ke respons.
 
 ## Secret
 
@@ -461,3 +499,22 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
     cek tombstone). (g) `r2-check` adalah rute support/tes berpagar Bearer
     `API_KEY` (preseden `POST /api/internal/probe-500`). Bukti di
     `docs/acceptance/F13.md`.
+31. Closure Fase 13 menambah `purge_once` (sekali pakai, `purge_enabled` tidak
+    direset), `db.batch` hapus orphan `requests` + `otps` bersama akun +
+    tombstone, mock kegagalan R2 (`POST /api/internal/purge-apply-r2-fail`),
+    dan validasi alias manual. Fase 14 (M18 backup & DR) menambah migrasi
+    `012_backups_dr.sql` (`backups.kind TEXT NOT NULL DEFAULT 'full'`,
+    `backups.drill_at TEXT`; tabel `backups` sudah ada sejak `001`, total tetap
+    29 tabel), `src/modules/backup.ts`, rute `GET /api/export`,
+    `POST /api/import`, `POST /api/backup`,
+    `GET /api/internal/backup-check`, `POST /api/internal/backup-drill`,
+    cron `0 * * * *` (inc) + `0 4 * * *` (full), kode error
+    `CHECKSUM_MISMATCH` (422), dan `RESTORE.md`. Keputusan/deviasi:
+    (a) dump SQL data-only (tanpa DDL) karena restore selalu menerapkan migrasi
+    dulu ke DB kosong; (b) manifest disimpan terpisah sebagai
+    `<key>.manifest.json` dengan `files[0].sha256` = sha256 file SQL;
+    (c) `importExport` memverifikasi sha256 atas byte body mentah sebelum
+    menulis; (d) retensi berjalan di setiap `runBackup`; (e) snapshot diambil
+    sebelum upsert baris `backups` milik backup itu sendiri; (f) backup manual
+    menerima `at` + `prune=0` untuk fixture retensi; (g) dua rute internal baru
+    berpagar Bearer `API_KEY`. Bukti di `docs/acceptance/F14.md`.

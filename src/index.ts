@@ -13,6 +13,7 @@ import { runProbeCron } from './modules/probes.js';
 import { purgeExpiredCache } from './modules/cache.js';
 import { resetClientKeyTokens } from './modules/client-keys.js';
 import { runPurgeCron } from './modules/purge.js';
+import { runBackupCron } from './modules/backup.js';
 
 const app = new Hono<AppEnv>();
 
@@ -61,9 +62,12 @@ async function email(message: ForwardableEmailMessage, env: Env): Promise<void> 
 }
 
 /**
- * Cron: slot sudah dideklarasikan di wrangler.jsonc. Fase 5 menjalankan
- * pelacak warmup di setiap slot (`onboarded→warm`, `warmup_day > 7` → `warm→active`);
- * slot probe/rollup/purge/MX menyusul di fase berikutnya.
+ * Cron: slot dideklarasikan di wrangler.jsonc.
+ * - setiap slot: pelacak warmup (`onboarded→warm`, `warmup_day > 7` → `warm→active`)
+ * - `0 * * * *`: bersihkan cache kedaluwarsa + backup inkremental per jam (retensi 7 hari)
+ * - `0 4 * * *`: backup penuh harian (retensi 30 hari)
+ * - `30 3 * * *`: laporan purge; apply bila purge_enabled=1 atau purge_once=1
+ * - `0 0 * * *`: reset token bucket client key + used_today
  */
 async function scheduled(controller: ScheduledController, env: Env): Promise<void> {
   console.log('cron', controller.cron);
@@ -78,6 +82,14 @@ async function scheduled(controller: ScheduledController, env: Env): Promise<voi
   if (controller.cron === '0 * * * *') {
     const removed = await purgeExpiredCache(env.DB);
     console.log('cron_cache_purge', JSON.stringify({ removed }));
+    // M18: backup per jam ke inc/YYYY-MM-DDTHH.sql + manifest, prune > 7 hari.
+    const inc = await runBackupCron(env, 'inc');
+    console.log('cron_backup_inc', JSON.stringify({ key: inc.key, size: inc.size, sha256: inc.sha256, pruned: inc.pruned }));
+  }
+  if (controller.cron === '0 4 * * *') {
+    // M18: backup penuh harian ke backup/YYYY-MM-DD.sql + manifest, prune > 30 hari.
+    const full = await runBackupCron(env, 'full');
+    console.log('cron_backup_full', JSON.stringify({ key: full.key, size: full.size, sha256: full.sha256, pruned: full.pruned }));
   }
   if (controller.cron === '0 0 * * *') {
     // M14: reset token bucket client key ke min(daily_cap, 5) + used_today 00:00 UTC.
@@ -86,7 +98,8 @@ async function scheduled(controller: ScheduledController, env: Env): Promise<voi
     console.log('cron_daily_reset', JSON.stringify({ client_keys: clientKeys, accounts }));
   }
   if (controller.cron === '30 3 * * *') {
-    // M11: selalu dry-run + `purge.report`; apply hanya bila purge_enabled=1.
+    // M11: selalu dry-run + `purge.report`; apply bila purge_enabled=1
+    // (permanen, tidak direset) atau purge_once=1 (sekali pakai).
     const purge = await runPurgeCron(env);
     console.log('cron_purge', JSON.stringify(purge));
   }
