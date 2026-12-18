@@ -1574,7 +1574,7 @@ admin.patch('/rescue/:id', (c) => rescuePatchHandler(c));
 function parseWebhookCreate(body: Json): WebhookCreateInput {
   const url = requireString(body, 'url', { min: 1, max: 2048 });
   if (!isAllowedWebhookUrl(url)) throw new AppError('VALIDATION', { field: 'url' });
-  const secret = requireString(body, 'secret', { min: 1, max: 256 });
+  const secret = requireString(body, 'secret', { min: 16, max: 128 });
   const raw = body.events;
   if (!Array.isArray(raw) || raw.length === 0) throw new AppError('VALIDATION', { field: 'events' });
   const events: string[] = [];

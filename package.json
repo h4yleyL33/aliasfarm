@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "smoke": "node scripts/smoke.mjs",
     "check": "npm run typecheck && node scripts/smoke.mjs",
+    "verify": "npm run typecheck && npm run smoke && npm run db:verify",
     "db:create": "wrangler d1 create aliasfarm",
     "db:migrate:local": "wrangler d1 migrations apply aliasfarm --local",
     "db:migrate:remote": "wrangler d1 migrations apply aliasfarm --remote",

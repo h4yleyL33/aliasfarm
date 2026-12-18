@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Reset database lokal (migrasi 001-020 + seed)
+        run: npm run db:reset:local
+
+      - name: Typecheck + smoke
+        run: npm run check
+
+      - name: Verifikasi skema
+        run: npm run db:verify

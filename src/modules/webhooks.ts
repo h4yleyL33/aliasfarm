@@ -159,8 +159,14 @@ export interface WebhookCreateInput {
   events: string[];
 }
 
+export const WEBHOOK_SECRET_MIN = 16;
+export const WEBHOOK_SECRET_MAX = 128;
+
 export async function createWebhook(db: D1Database, input: WebhookCreateInput): Promise<PublicWebhook> {
   if (!isAllowedWebhookUrl(input.url)) throw new AppError('VALIDATION', { field: 'url' });
+  if (input.secret.length < WEBHOOK_SECRET_MIN || input.secret.length > WEBHOOK_SECRET_MAX) {
+    throw new AppError('VALIDATION', { field: 'secret' });
+  }
   if (input.events.length === 0) throw new AppError('VALIDATION', { field: 'events' });
   for (const event of input.events) {
     if (!(WEBHOOK_EVENTS as readonly string[]).includes(event)) {
@@ -198,6 +204,8 @@ export async function patchWebhook(
 export async function deleteWebhook(db: D1Database, id: number): Promise<boolean> {
   const existing = await getWebhook(db, id);
   if (!existing) return false;
+  // Baris antrean milik webhook dihapus; baris dlq sengaja dibiarkan dengan
+  // webhook_id menggantung (tanpa FK) sebagai jejak kegagalan.
   await db.batch([
     db.prepare('DELETE FROM webhook_queue WHERE webhook_id = ?').bind(id),
     db.prepare('DELETE FROM webhooks WHERE id = ?').bind(id),
@@ -363,14 +371,17 @@ export async function runWebhookCron(env: Env): Promise<WebhookCronResult> {
     }
 
     const delayMin = WEBHOOK_RETRY_DELAYS_MIN[attempts - 1] ?? 16;
+    // signature_ts menyimpan ts percobaan terakhir; percobaan berikutnya
+    // selalu menghitung ulang x-ts/x-sig.
     await db.batch([
       db
         .prepare(
           `UPDATE webhook_queue
-              SET attempts = ?, last_error = ?, next_attempt_at = datetime('now', ?)
+              SET attempts = ?, last_error = ?, next_attempt_at = datetime('now', ?),
+                  signature_ts = ?
             WHERE id = ?`,
         )
-        .bind(attempts, result.error, `+${delayMin} minutes`, row.id),
+        .bind(attempts, result.error, `+${delayMin} minutes`, String(ts), row.id),
       db.prepare('UPDATE webhooks SET fails = fails + 1 WHERE id = ?').bind(row.webhook_id),
     ]);
     retried += 1;
@@ -398,6 +409,7 @@ export async function replayDlq(env: Env, id: number): Promise<ReplayResult> {
   const db = env.DB;
   const row = await db.prepare(`${SELECT_DLQ} WHERE id = ?`).bind(id).first<DlqRow>();
   if (!row) throw new AppError('NOT_FOUND');
+  if (row.status === 'replayed') throw new AppError('ALREADY_REPLAYED');
 
   await db.prepare('UPDATE dlq SET attempts = 0, last_error = NULL WHERE id = ?').bind(id).run();
 
@@ -416,6 +428,7 @@ export async function replayDlq(env: Env, id: number): Promise<ReplayResult> {
     const result = await deliverOnce(webhook.url, webhook.secret, row.body_json, ts);
     delivered = result.ok;
     error = result.error;
+    await db.prepare('UPDATE dlq SET signature_ts = ? WHERE id = ?').bind(String(ts), id).run();
   }
 
   if (delivered) {

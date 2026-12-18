@@ -12,7 +12,7 @@ Sumber kebenaran tunggal: PRD `aliasfarm v2.0`. Peta eksekusi: `PLAN.md` di dire
 ## Status
 
 Fase 0–14 selesai (lihat `docs/acceptance/F00.md`–`F14.md`).
-Skema 29 tabel + seed ada; vault kriptografi hidup; admin API untuk
+Skema 30 tabel + seed ada; vault kriptografi hidup; admin API untuk
 `personas`, `providers`, `domains` (termasuk cek MX via DNS-over-HTTPS) sudah
 berjalan; pembuatan alias + rantai pemulihan (`POST /api/alias`,
 `POST /api/alias/backfill-recovery`), parser OTP (`/api/parsers`), pembacaan OTP
@@ -430,10 +430,13 @@ Fase 21 (M20 webhook & DLQ):
   `dlq.replayed_at`.
 - CRUD webhook (Bearer `API_KEY`): `POST /api/webhooks {url, secret, events[]}`
   → `201` (`url` wajib `https`; `http` hanya diterima untuk localhost/127.0.0.1
-  saat pengembangan; `events` subset `otp.received`, `account.cooling`,
-  `account.dormant`, `budget.warn`, `purge.done`, tidak kosong; pelanggaran →
-  `422 VALIDATION` field `url`/`events`), `GET /api/webhooks` (secret tidak
-  dikembalikan), `PATCH /api/webhooks/:id {enabled}`, `DELETE /api/webhooks/:id`.
+  saat pengembangan; `secret` wajib 16..128 karakter; `events` subset
+  `otp.received`, `account.cooling`, `account.dormant`, `budget.warn`,
+  `purge.done`, tidak kosong; pelanggaran → `422 VALIDATION` field
+  `url`/`secret`/`events`), `GET /api/webhooks` (secret tidak dikembalikan),
+  `PATCH /api/webhooks/:id {enabled}`, `DELETE /api/webhooks/:id` (baris
+  `webhook_queue` miliknya ikut dihapus; baris `dlq` tetap disimpan dengan
+  `webhook_id` menggantung).
 - Event dicatat ke `webhook_queue` hanya untuk webhook `enabled=1` yang
   berlangganan event tersebut. Sumber event: OTP masuk (`otp.received`),
   transisi akun `cooling`/`dormant` (`account.cooling`/`account.dormant`),
@@ -441,18 +444,20 @@ Fase 21 (M20 webhook & DLQ):
   (`purge.done`).
 - Pengiriman oleh cron `* * * * *`: body JSON, header `x-ts` (detik epoch) dan
   `x-sig` = hex HMAC-SHA256(`secret`, `${x-ts}.${body}`), timeout 10 detik.
-  Gagal → retry berjenjang 1, 2, 4, 8, 16 menit (maks 5 percobaan); setelah
-  percobaan ke-5 gagal, baris pindah ke `dlq` (`status='dead'`, `attempts=5`)
-  dan event `webhook.dead` dicatat. Webhook `enabled=0` tidak diantrekan dan
-  tidak dikirim.
+  `x-ts`/`x-sig` dihitung ulang pada setiap percobaan dan `signature_ts`
+  diperbarui per percobaan. Gagal → retry berjenjang 1, 2, 4, 8, 16 menit
+  (maks 5 percobaan); setelah percobaan ke-5 gagal, baris pindah ke `dlq`
+  (`status='dead'`, `attempts=5`) dan event `webhook.dead` dicatat. Webhook
+  `enabled=0` tidak diantrekan dan tidak dikirim.
 - DLQ (Bearer `API_KEY`): `GET /api/dlq` → `{items, count}`;
   `POST /api/dlq/:id/replay` me-nol-kan `attempts` lalu mengirim ulang sekali;
-  sukses menandai `status='replayed'` + `replayed_at`.
+  sukses menandai `status='replayed'` + `replayed_at`; replay ulang item yang
+  sudah `replayed` → `409 ALREADY_REPLAYED`.
 - Mock provider (`scripts/mock-provider.mjs`): `POST /__hook` memverifikasi
-  `x-ts` (±300 detik) dan `x-sig` (HMAC hex secret `s3cret` atas
+  `x-ts` (±300 detik) dan `x-sig` (HMAC hex secret `s3cret-webhook-01` atas
   `${x-ts}.${rawBody}`) → `200` valid / `401` tidak; `POST /__hook_fail?n=5`
   memaksa 5 kegagalan (500) lalu sukses; counter di `/__stats` (ikut di-reset
-  dengan `?reset=1`).
+  dengan `?reset=1`, termasuk `last_hook_ts`/`last_hook_sig`).
 - Bukti di `docs/acceptance/F21.md`.
 
 ## Perintah
@@ -461,10 +466,13 @@ Fase 21 (M20 webhook & DLQ):
 npm install                # hono + wrangler + typescript + workers-types
 npm run dev                # wrangler dev --local
 npm run check              # tsc --noEmit && node scripts/smoke.mjs
+npm run verify             # typecheck + smoke + db:verify (satu rangkaian)
 npm run smoke              # harness acceptance saja
 npm run typecheck          # tsc --noEmit
 npm run db:create          # buat D1 aliasfarm (sekali, sudah dijalankan)
+npm run db:reset:local     # hapus .wrangler/state lalu migrasi 001-020 + seed dari nol
 npm run db:migrate:local   # apply migrasi ke D1 lokal (Fase 1+)
+npm run db:verify          # assertion skema (30 tabel + indeks/kolom kunci)
 npm run deploy             # wrangler deploy
 ```
 
@@ -532,8 +540,9 @@ mailfarm/           # Worker lama yang masih live - tidak disentuh sampai Fase 1
 
 `code` adalah enum tertutup: `UNAUTHORIZED, FORBIDDEN, NOT_FOUND, MODEL_NOT_FOUND, VALIDATION, CONFLICT,
 ILLEGAL_TRANSITION, SAME_STATE, NEED_TEST, PROVIDER_SKIP, PROVIDER_LOW_SCORE, PERSONA_REUSED,
-ALIAS_TOMBSTONED, NEED_SECOND_DOMAIN, PAYLOAD_TOO_LARGE, ROUTER_OFF, MAINTENANCE, NO_ACCOUNT, NO_DOMAIN,
-CHECKSUM_MISMATCH, ALL_FAILED, BUDGET, INTERNAL`. Tidak ada stack trace dan tidak ada pesan internal Cloudflare yang bocor ke respons.
+ALIAS_TOMBSTONED, NEED_SECOND_DOMAIN, INSUFFICIENT_CREDIT, ALREADY_REPLAYED, PAYLOAD_TOO_LARGE, ROUTER_OFF,
+MAINTENANCE, NO_ACCOUNT, NO_DOMAIN, CHECKSUM_MISMATCH, DECRYPT_FAILED, ALL_FAILED, BUDGET, INTERNAL`.
+Tidak ada stack trace dan tidak ada pesan internal Cloudflare yang bocor ke respons.
 
 ## Secret
 
@@ -545,6 +554,28 @@ Hanya di `wrangler secret` (produksi) dan `.dev.vars` (lokal, gitignored):
 Non-secret: `MAIL_DOMAINS` (JSON array di `wrangler.jsonc` `vars`).
 `min_score`, `router_enabled`, `purge_enabled`, `maintenance` tinggal di tabel `settings`
 supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
+
+## CI
+
+`.github/workflows/ci.yml` berjalan pada `push` ke `main` dan **semua**
+`pull_request`. Langkah berurutan (gagal di langkah mana pun = job gagal):
+
+1. `actions/checkout`
+2. `actions/setup-node` Node 20 (cache npm)
+3. `npm ci`
+4. `npm run db:reset:local` — menghapus `.wrangler/state`, apply migrasi
+   `001`–`020` dari nol, lalu seed `002` (idempoten, `INSERT OR IGNORE`)
+5. `npm run check` — `tsc --noEmit` + `node scripts/smoke.mjs`
+6. `npm run db:verify` — assertion skema (30 tabel aplikasi + indeks/kolom kunci)
+
+`npm run verify` menjalankan rangkaian yang sama secara lokal dalam satu
+perintah (`typecheck` + `smoke` + `db:verify`), setelah `db:reset:local`.
+
+**Syarat hijau sebelum merge:** CI harus hijau seluruhnya (keenam langkah exit
+0). Smoke butuh port bebas di `127.0.0.1`: `8787` (wrangler dev, bisa digeser
+lewat `SMOKE_PORT`), `8788` (mock provider), serta `8790`/`8791` untuk server
+aux Fase 14; jangan jalankan dua smoke bersamaan di mesin yang sama. Smoke
+membuat `.dev.vars` dari `.dev.vars.example` bila belum ada (gitignored).
 
 ## Deviasi yang dicatat
 
@@ -873,3 +904,14 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
     `webhook.dead`; replay me-nol-kan `attempts`, mengirim ulang sekali, dan
     menandai `replayed`/`replayed_at`; (g) webhook disabled tidak diantrekan
     maupun dikirim. Bukti di `docs/acceptance/F21.md`.
+39. Catatan drift skema pasca-Fase 21: `webhook_queue` (tabel ke-30) dan kolom
+    `dlq.status`/`dlq.replayed_at` ditambahkan lewat migrasi `020`, di luar
+    daftar 29 tabel awal di `PLAN.md` §4.3; `db-verify` dan smoke memakai
+    angka 30. `x-ts`/`x-sig` dihitung ulang tiap percobaan retry (kolom
+    `webhook_queue.signature_ts` menyimpan ts percobaan terakhir). `DELETE
+    /api/webhooks/:id` menghapus antrean milik webhook tetapi membiarkan baris
+    `dlq` dengan `webhook_id` menggantung (tanpa FK). Replay DLQ kedua →
+    `409 ALREADY_REPLAYED`. Secret webhook wajib 16..128 karakter (mock
+    memakai `s3cret-webhook-01`). Seed `002_seed.sql` tetap idempoten; CI
+    (`ci.yml`, `npm run verify`) menjaga migrasi dari nol + smoke + db:verify.
+    Bukti di `docs/acceptance/F22.md`.

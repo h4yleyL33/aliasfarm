@@ -197,7 +197,7 @@ function purgeFixtures(label) {
         ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f20-%'],
         // Fase 21: webhook & DLQ fixtures.
         ['DELETE FROM webhook_queue WHERE webhook_id IN (SELECT id FROM webhooks WHERE url LIKE ?)', '%f21%'],
-        ['DELETE FROM dlq WHERE webhook_id IN (SELECT id FROM webhooks WHERE url LIKE ?)', '%f21%'],
+        ['DELETE FROM dlq WHERE body_json LIKE ?', '%f21-%'],
         ['DELETE FROM webhooks WHERE url LIKE ?', '%f21%'],
         ['DELETE FROM rescue_queue WHERE account_id IN (SELECT id FROM accounts WHERE alias LIKE ?)', 'f21-%'],
         ['DELETE FROM alerts WHERE ref LIKE ?', 'f21-%'],
@@ -3349,19 +3349,33 @@ try {
     // Body sebagai ReadableStream -> undici memakai Transfer-Encoding: chunked
     // (tanpa Content-Length). Guard harus membaca bertahap dan melempar 413
     // begitu total melewati 1 MB, tanpa menunggu seluruh body terkirim.
-    const res = await fetch(`${BASE}/api/accounts`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${API_KEY}` },
-      body: new ReadableStream({
-        start(controller) {
-          controller.enqueue(new Uint8Array(1024 * 1024));
-          controller.enqueue(new Uint8Array(1024 * 1024));
-          controller.close();
-        },
-      }),
-      duplex: 'half',
-    });
-    const raw = await res.text();
+    // Server boleh menutup koneksi begitu guard melempar 413 (sebelum seluruh
+    // body terkirim); undici kadang melaporkan itu sebagai "terminated".
+    // Ulangi permintaan yang sama supaya tidak flaky tanpa melonggarkan assertion.
+    let res = null;
+    let raw = '';
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 3 && res === null; attempt++) {
+      try {
+        res = await fetch(`${BASE}/api/accounts`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${API_KEY}` },
+          body: new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array(1024 * 1024));
+              controller.enqueue(new Uint8Array(1024 * 1024));
+              controller.close();
+            },
+          }),
+          duplex: 'half',
+        });
+        raw = await res.text();
+      } catch (error) {
+        lastErr = error;
+        res = null;
+      }
+    }
+    expect(res !== null, `chunked 2MB: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
     expect(res.status === 413, `chunked 2MB: ${res.status} ${raw.slice(0, 200)}`);
     const body = parseJson(raw);
     expect(body?.code === 'PAYLOAD_TOO_LARGE', `code: ${raw.slice(0, 200)}`);
@@ -5811,9 +5825,11 @@ try {
     return allSql('SELECT id FROM accounts WHERE alias = ? ORDER BY id DESC LIMIT 1', [alias])[0]?.id;
   };
 
+  const F21_SECRET = 's3cret-webhook-01';
+
   const f21ClearWebhooks = () => {
     runSql("DELETE FROM webhook_queue WHERE webhook_id IN (SELECT id FROM webhooks WHERE url LIKE '%f21%')");
-    runSql("DELETE FROM dlq WHERE webhook_id IN (SELECT id FROM webhooks WHERE url LIKE '%f21%')");
+    runSql("DELETE FROM dlq WHERE body_json LIKE '%f21-%'");
     runSql("DELETE FROM webhooks WHERE url LIKE '%f21%'");
   };
 
@@ -5821,7 +5837,7 @@ try {
     f21ClearWebhooks();
     const created = await postJson('/api/webhooks', {
       url: `${F6_MOCK_BASE}/__hook?tag=f21-crud`,
-      secret: 's3cret',
+      secret: F21_SECRET,
       events: ['otp.received', 'account.cooling'],
     });
     expect(created.status === 201 && !!created.body?.webhook?.id, `POST webhooks: ${created.status} ${created.raw.slice(0, 200)}`);
@@ -5844,11 +5860,13 @@ try {
     return `id=${wh.id} events=${JSON.stringify(wh.events)} enabled=false_ok=true secret_bocor=false delete=${del.status}`;
   });
 
-  await check('F21 validasi: http non-lokal 422; events kosong / di luar daftar 422', async () => {
+  await check('F21 validasi: http non-lokal 422; events kosong / di luar daftar 422; secret <16 / >128 422', async () => {
     const cases = [
-      [{ url: 'http://example.com/hook?f21=1', secret: 's3cret', events: ['otp.received'] }, 'url'],
-      [{ url: `${F6_MOCK_BASE}/__hook?tag=f21-val`, secret: 's3cret', events: [] }, 'events'],
-      [{ url: `${F6_MOCK_BASE}/__hook?tag=f21-val`, secret: 's3cret', events: ['otp.received', 'nope'] }, 'events'],
+      [{ url: 'http://example.com/hook?f21=1', secret: F21_SECRET, events: ['otp.received'] }, 'url'],
+      [{ url: `${F6_MOCK_BASE}/__hook?tag=f21-val`, secret: F21_SECRET, events: [] }, 'events'],
+      [{ url: `${F6_MOCK_BASE}/__hook?tag=f21-val`, secret: F21_SECRET, events: ['otp.received', 'nope'] }, 'events'],
+      [{ url: `${F6_MOCK_BASE}/__hook?tag=f21-val`, secret: 'terlalu-pendek', events: ['otp.received'] }, 'secret'],
+      [{ url: `${F6_MOCK_BASE}/__hook?tag=f21-val`, secret: 'x'.repeat(129), events: ['otp.received'] }, 'secret'],
     ];
     const observed = [];
     for (const [payload, field] of cases) {
@@ -5869,7 +5887,7 @@ try {
     await mockStats(true);
     const a = await postJson('/api/webhooks', {
       url: `${F6_MOCK_BASE}/__hook?tag=f21-filter`,
-      secret: 's3cret',
+      secret: F21_SECRET,
       events: ['purge.done'],
     });
     expect(a.status === 201, `buat filter: ${a.status} ${a.raw.slice(0, 160)}`);
@@ -5883,7 +5901,7 @@ try {
     expect(stats.hook_calls === 0, `hook terpanggil untuk event di luar filter: ${JSON.stringify(stats)}`);
     const b = await postJson('/api/webhooks', {
       url: `${F6_MOCK_BASE}/__hook?tag=f21-disabled`,
-      secret: 's3cret',
+      secret: F21_SECRET,
       events: ['account.cooling'],
     });
     expect(b.status === 201, `buat disabled: ${b.status} ${b.raw.slice(0, 160)}`);
@@ -5906,7 +5924,7 @@ try {
     await mockStats(true);
     const created = await postJson('/api/webhooks', {
       url: `${F6_MOCK_BASE}/__hook?tag=f21-deliver`,
-      secret: 's3cret',
+      secret: F21_SECRET,
       events: ['account.cooling'],
     });
     expect(created.status === 201, `buat deliver: ${created.status} ${created.raw.slice(0, 160)}`);
@@ -5932,7 +5950,7 @@ try {
     expect(left === 0, `antrean tidak dibersihkan setelah sukses: ${left}`);
     const rawBody = JSON.stringify({ event: 'direct.test', ref: 'f21-direct' });
     const now = Math.floor(Date.now() / 1000);
-    const goodSig = createHmac('sha256', 's3cret').update(`${now}.${rawBody}`).digest('hex');
+    const goodSig = createHmac('sha256', F21_SECRET).update(`${now}.${rawBody}`).digest('hex');
     const directGood = await fetch(`${F6_MOCK_BASE}/__hook?tag=f21-direct`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-ts': String(now), 'x-sig': goodSig },
@@ -5946,7 +5964,7 @@ try {
     });
     expect(directBad.status === 401, `sig salah harus 401: ${directBad.status}`);
     const oldTs = now - 301;
-    const oldSig = createHmac('sha256', 's3cret').update(`${oldTs}.${rawBody}`).digest('hex');
+    const oldSig = createHmac('sha256', F21_SECRET).update(`${oldTs}.${rawBody}`).digest('hex');
     const directOld = await fetch(`${F6_MOCK_BASE}/__hook?tag=f21-direct`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-ts': String(oldTs), 'x-sig': oldSig },
@@ -5964,7 +5982,7 @@ try {
     await mockStats(true);
     const created = await postJson('/api/webhooks', {
       url: `${F6_MOCK_BASE}/__hook_fail?n=5&tag=f21-fail`,
-      secret: 's3cret',
+      secret: F21_SECRET,
       events: ['account.cooling'],
     });
     expect(created.status === 201, `buat fail: ${created.status} ${created.raw.slice(0, 160)}`);
@@ -6011,8 +6029,106 @@ try {
     const listAfter = await getJson('/api/dlq');
     const listedAfter = (listAfter.body?.items ?? []).find((x) => x.id === dlqRow.id);
     expect(listedAfter?.status === 'replayed' && !!listedAfter?.replayed_at, `GET dlq setelah replay: ${JSON.stringify(listedAfter)}`);
+    const replayAgain = await postJson(`/api/dlq/${dlqRow.id}/replay`, {});
+    expect(
+      replayAgain.status === 409 && replayAgain.body?.code === 'ALREADY_REPLAYED',
+      `replay kedua harus 409 ALREADY_REPLAYED: ${replayAgain.status} ${replayAgain.raw.slice(0, 200)}`,
+    );
     f21ClearWebhooks();
-    return `gagal=5 jeda=[${observedDelays.join(',')}] menit queue_sisa=${qLeft} dlq_id=${dlqRow.id} attempts=${dlqRow.attempts} event=webhook.dead replay=${replay.body.delivered} status=${replay.body.dlq.status} replayed_at=${replay.body.dlq.replayed_at}`;
+    return `gagal=5 jeda=[${observedDelays.join(',')}] menit queue_sisa=${qLeft} dlq_id=${dlqRow.id} attempts=${dlqRow.attempts} event=webhook.dead replay=${replay.body.delivered} status=${replay.body.dlq.status} replayed_at=${replay.body.dlq.replayed_at} replay_ulang=${replayAgain.status}:${replayAgain.body.code}`;
+  });
+
+  await check('F21 retry: x-ts dihitung ulang & x-sig ditandatangani ulang; ts lama >300s tetap diterima 200', async () => {
+    f21ClearWebhooks();
+    await mockStats(true);
+    const created = await postJson('/api/webhooks', {
+      url: `${F6_MOCK_BASE}/__hook_fail?n=1&tag=f21-retry`,
+      secret: F21_SECRET,
+      events: ['account.cooling'],
+    });
+    expect(created.status === 201, `buat retry: ${created.status} ${created.raw.slice(0, 160)}`);
+    const wh = created.body.webhook;
+    const accId = f21Acc('f21-retry@f21.test');
+    const tr = await postJson(`/api/accounts/${accId}/transition`, { to: 'cooling', reason: 'f21-retry' });
+    expect(tr.status === 200, `transisi retry: ${tr.status} ${tr.raw.slice(0, 160)}`);
+    const now0 = Math.floor(Date.now() / 1000);
+    const firstCron = await runCron('* * * * *');
+    expect(firstCron.status === 200, `cron retry #1: ${firstCron.status} ${firstCron.raw.slice(0, 160)}`);
+    const row1 = allSql('SELECT id, attempts, signature_ts FROM webhook_queue WHERE webhook_id = ?', [wh.id])[0];
+    expect(row1 && row1.attempts === 1, `antrean setelah gagal #1: ${JSON.stringify(row1)}`);
+    const ts1 = Number(row1.signature_ts);
+    expect(Number.isFinite(ts1) && Math.abs(ts1 - now0) <= 30, `signature_ts percobaan #1: ${row1.signature_ts}`);
+    // Majukan next_attempt_at dan backdate signature_ts melewati 300 detik.
+    runSql("UPDATE webhook_queue SET next_attempt_at = datetime('now', '-1 minute'), signature_ts = ? WHERE id = ?", [
+      String(ts1 - 400),
+      row1.id,
+    ]);
+    const secondCron = await runCron('* * * * *');
+    expect(secondCron.status === 200, `cron retry #2: ${secondCron.status} ${secondCron.raw.slice(0, 160)}`);
+    const left = allSql('SELECT COUNT(*) AS n FROM webhook_queue WHERE webhook_id = ?', [wh.id])[0].n;
+    expect(left === 0, `antrean tidak kosong setelah retry sukses: ${left}`);
+    const stats = await mockStats();
+    const now2 = Math.floor(Date.now() / 1000);
+    expect(
+      stats.hook_ok === 1 &&
+        stats.last_hook_event === 'account.cooling' &&
+        stats.hook_bad_ts === 0 &&
+        stats.hook_bad_sig === 0 &&
+        Number.isFinite(stats.last_hook_ts) &&
+        Math.abs(now2 - stats.last_hook_ts) <= 30,
+      `receiver stats retry: ${JSON.stringify(stats)}`,
+    );
+    const whAfter = (await getJson('/api/webhooks')).body.webhooks.find((w) => w.id === wh.id);
+    expect(whAfter?.fails === 0, `fails webhook setelah sukses: ${JSON.stringify(whAfter)}`);
+    f21ClearWebhooks();
+    return `gagal_ke1=1 signature_ts_awal=${row1.signature_ts} backdate=${ts1 - 400} percobaan_ke2: hook_ok=${stats.hook_ok} x_ts_baru=${stats.last_hook_ts} selisih_dari_now=${Math.abs(now2 - stats.last_hook_ts)}s bad_ts=${stats.hook_bad_ts} bad_sig=${stats.hook_bad_sig} queue_sisa=${left}`;
+  });
+
+  await check('F21 DELETE webhook: antrean miliknya dihapus, dlq tetap dengan webhook_id menggantung', async () => {
+    f21ClearWebhooks();
+    await mockStats(true);
+    const created = await postJson('/api/webhooks', {
+      url: `${F6_MOCK_BASE}/__hook_fail?n=5&tag=f21-del`,
+      secret: F21_SECRET,
+      events: ['account.cooling'],
+    });
+    expect(created.status === 201, `buat delete: ${created.status} ${created.raw.slice(0, 160)}`);
+    const wh = created.body.webhook;
+    const accId = f21Acc('f21-del-dlq@f21.test');
+    const tr = await postJson(`/api/accounts/${accId}/transition`, { to: 'cooling', reason: 'f21-del-dlq' });
+    expect(tr.status === 200, `transisi delete dlq: ${tr.status} ${tr.raw.slice(0, 160)}`);
+    for (let i = 1; i <= 5; i++) {
+      const cron = await runCron('* * * * *');
+      expect(cron.status === 200, `cron delete-dlq #${i}: ${cron.status} ${cron.raw.slice(0, 120)}`);
+      if (i < 5) {
+        runSql("UPDATE webhook_queue SET next_attempt_at = datetime('now', '-1 minute') WHERE webhook_id = ?", [wh.id]);
+      }
+    }
+    const dlqBefore = allSql('SELECT id, webhook_id, status FROM dlq WHERE webhook_id = ?', [wh.id]);
+    expect(dlqBefore.length === 1 && dlqBefore[0].status === 'dead', `dlq sebelum delete: ${JSON.stringify(dlqBefore)}`);
+    // Baris antrean baru yang belum terkirim.
+    const acc2 = f21Acc('f21-del-queue@f21.test');
+    const tr2 = await postJson(`/api/accounts/${acc2}/transition`, { to: 'cooling', reason: 'f21-del-queue' });
+    expect(tr2.status === 200, `transisi delete queue: ${tr2.status} ${tr2.raw.slice(0, 160)}`);
+    const queuedBefore = allSql('SELECT COUNT(*) AS n FROM webhook_queue WHERE webhook_id = ?', [wh.id])[0].n;
+    expect(queuedBefore === 1, `antrean sebelum delete: ${queuedBefore}`);
+    const del = await deleteJson(`/api/webhooks/${wh.id}`);
+    expect(del.status === 200, `DELETE webhook: ${del.status} ${del.raw.slice(0, 160)}`);
+    const queuedAfter = allSql('SELECT COUNT(*) AS n FROM webhook_queue WHERE webhook_id = ?', [wh.id])[0].n;
+    const dlqAfter = allSql('SELECT id, webhook_id, status FROM dlq WHERE id = ?', [dlqBefore[0].id]);
+    expect(queuedAfter === 0, `antrean tidak terhapus saat DELETE: ${queuedAfter}`);
+    expect(
+      dlqAfter.length === 1 && dlqAfter[0].webhook_id === wh.id && dlqAfter[0].status === 'dead',
+      `dlq setelah DELETE: ${JSON.stringify(dlqAfter)}`,
+    );
+    const list = await getJson('/api/dlq');
+    const listed = (list.body?.items ?? []).find((x) => x.id === dlqBefore[0].id);
+    expect(listed?.webhook_id === wh.id, `GET dlq setelah DELETE: ${JSON.stringify(listed)}`);
+    const webhooksAfter = (await getJson('/api/webhooks')).body.webhooks;
+    const gone = !webhooksAfter.some((w) => w.id === wh.id);
+    expect(gone, 'webhook masih ada di list setelah DELETE');
+    f21ClearWebhooks();
+    return `webhook_id=${wh.id} antrean_sebelum=${queuedBefore} antrean_sesudah=${queuedAfter} dlq_id=${dlqAfter[0].id} dlq_webhook_id=${dlqAfter[0].webhook_id} dlq_status=${dlqAfter[0].status} webhook_terhapus=${gone}`;
   });
 
   stopMock(mockChild);
@@ -6043,7 +6159,7 @@ try {
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 
-console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10 + Fase 11 + Fase 12 + Fase 13 + Fase 14 + Fase 15 + Fase 16 + Fase 17) =====');
+console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10 + Fase 11 + Fase 12 + Fase 13 + Fase 14 + Fase 15 + Fase 16 + Fase 17 + Fase 18 + Fase 19 + Fase 20 + Fase 21) =====');
 for (const [index, result] of results.entries()) {
   console.log(`${result.ok ? 'PASS' : 'FAIL'} [${index + 1}] ${result.name}`);
   console.log(`     -> ${String(result.detail).split('\n')[0]}`);

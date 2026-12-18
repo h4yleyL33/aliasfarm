@@ -28,7 +28,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 const PORT = Number(process.env.MOCK_PORT ?? 8788);
 const HOST = process.env.MOCK_HOST ?? '127.0.0.1';
 const EXPECTED_UA = process.env.MOCK_UA ?? 'mock/1';
-const HOOK_SECRET = 's3cret';
+const HOOK_SECRET = 's3cret-webhook-01';
 
 const stats = {
   health_calls: 0,
@@ -53,6 +53,8 @@ const stats = {
   hook_fail_calls: 0,
   hook_fail_remaining: 0,
   hook_fail_initialized: false,
+  last_hook_ts: null,
+  last_hook_sig: null,
   hook_payloads: [],
   last_hook_event: null,
 };
@@ -108,6 +110,8 @@ const server = createServer((req, res) => {
       stats.hook_fail_initialized = false;
       stats.hook_payloads = [];
       stats.last_hook_event = null;
+      stats.last_hook_ts = null;
+      stats.last_hook_sig = null;
     }
     send(200, { ...stats });
     return;
@@ -155,7 +159,7 @@ const server = createServer((req, res) => {
   }
 
   // Fase 21 (M20): receiver webhook.
-  //   POST /__hook      -> verifikasi x-ts (±300s) + x-sig (HMAC hex secret "s3cret")
+  //   POST /__hook      -> verifikasi x-ts (±300s) + x-sig (HMAC hex secret "s3cret-webhook-01")
   //                        atas `${x-ts}.${rawBody}`; 200 valid / 401 tidak.
   //   POST /__hook_fail -> ?n=5 memaksa n kegagalan (500) lalu sukses.
   if (req.method === 'POST' && (url.pathname === '/__hook' || url.pathname === '/__hook_fail')) {
@@ -206,6 +210,8 @@ const server = createServer((req, res) => {
       stats.hook_payloads.push(payload);
       if (stats.hook_payloads.length > 100) stats.hook_payloads.shift();
       stats.last_hook_event = typeof payload.event === 'string' ? payload.event : null;
+      stats.last_hook_ts = ts;
+      stats.last_hook_sig = typeof sigRaw === 'string' ? sigRaw.trim().toLowerCase() : null;
       send(200, { ok: true, event: stats.last_hook_event });
     });
     return;
