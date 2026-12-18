@@ -1,7 +1,13 @@
 import { Hono } from 'hono';
+import { deleteCookie, getCookie } from 'hono/cookie';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { Env } from '../env.js';
-import { assertBearer } from '../lib/secure.js';
+import { bearerMatches, timingSafeEqual } from '../lib/secure.js';
+import {
+  CSRF_COOKIE,
+  SESSION_COOKIE,
+  verifySessionToken,
+} from '../lib/session.js';
 import { AppError } from '../lib/errors.js';
 import {
   optionalBool,
@@ -98,8 +104,15 @@ import {
   createModelMap,
   listModelMap,
   toPublicModelMap,
+  updateModelMap,
   type ModelTier,
 } from '../modules/model-map.js';
+import {
+  getOverview,
+  openRequestStream,
+  setFlags,
+  type FlagsPatch,
+} from '../modules/dashboard.js';
 import { probeAccountNow } from '../modules/probes.js';
 import { listCircuits, resetCircuit } from '../modules/circuits.js';
 import { clearCache } from '../modules/cache.js';
@@ -126,8 +139,28 @@ export type AppEnv = {
  */
 export const admin = new Hono<AppEnv>();
 
+/**
+ * Auth admin: Bearer API_KEY (klien) atau cookie sesi dashboard.
+ * Sesi dashboard yang melakukan mutasi wajib menyertakan `x-csrf` yang cocok
+ * dengan cookie `af_csrf` (Bearer API_KEY tidak perlu CSRF).
+ */
 admin.use('*', async (c, next) => {
-  await assertBearer(c.req.header('authorization'), c.env.API_KEY);
+  if (await bearerMatches(c.req.header('authorization'), c.env.API_KEY)) {
+    await next();
+    return;
+  }
+  const token = getCookie(c, SESSION_COOKIE);
+  if (!(await verifySessionToken(c.env.API_KEY, token))) {
+    throw new AppError('UNAUTHORIZED');
+  }
+  const method = c.req.method.toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    const cookieCsrf = getCookie(c, CSRF_COOKIE);
+    const headerCsrf = c.req.header('x-csrf');
+    if (!cookieCsrf || !headerCsrf || !(await timingSafeEqual(cookieCsrf, headerCsrf))) {
+      throw new AppError('FORBIDDEN', { reason: 'csrf' });
+    }
+  }
   await next();
 });
 
@@ -746,6 +779,32 @@ admin.get('/model_map', async (c) => {
   return c.json({ models, count: models.length });
 });
 
+/** M15: editor model_map — ubah enabled / upstream_model / tier / cache_ttl. */
+admin.patch('/model_map/:provider/:model', async (c) => {
+  const provider = c.req.param('provider').toLowerCase();
+  const model = c.req.param('model');
+  if (!SLUG_RE.test(provider) || model.length === 0 || model.length > 80) {
+    throw new AppError('VALIDATION', { field: 'alias' });
+  }
+  const body = readJsonObject(c.get('bodyBytes'));
+  const enabled = optionalBool(body, 'enabled');
+  const upstreamRaw = optionalString(body, 'upstream_model', { min: 1, max: 200 });
+  if (upstreamRaw === null) throw new AppError('VALIDATION', { field: 'upstream_model' });
+  const upstreamModel = upstreamRaw;
+  const tier = optionalEnum(body, 'tier', MODEL_TIERS);
+  const cacheTtl = optionalInt(body, 'cache_ttl', { min: 0, max: 86400 });
+  if (enabled === undefined && upstreamModel === undefined && tier === undefined && cacheTtl === undefined) {
+    throw new AppError('VALIDATION', { field: 'body' });
+  }
+  const updated = await updateModelMap(c.env.DB, `${provider}/${model}`, {
+    enabled,
+    upstream_model: upstreamModel,
+    tier: tier as ModelTier | undefined,
+    cache_ttl: cacheTtl,
+  });
+  return c.json({ model: updated });
+});
+
 // ---------- M14/M15: circuit breaker & cache (Fase 9) ----------
 
 admin.get('/circuits', async (c) => {
@@ -833,6 +892,35 @@ admin.delete('/client_keys/:key', async (c) => {
   const revoked = await revokeClientKey(c.env.DB, raw ?? '');
   if (!revoked) throw new AppError('NOT_FOUND');
   return c.json({ revoked: true, client_key: revoked });
+});
+
+// ---------- M15: dashboard (Fase 12) ----------
+
+admin.post('/logout', (c) => {
+  deleteCookie(c, SESSION_COOKIE, { path: '/' });
+  deleteCookie(c, CSRF_COOKIE, { path: '/' });
+  return c.json({ ok: true });
+});
+
+admin.get('/dashboard/overview', async (c) => {
+  return c.json(await getOverview(c.env.DB));
+});
+
+admin.patch('/dashboard/flags', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const patch: FlagsPatch = {};
+  for (const key of ['router_enabled', 'purge_enabled', 'maintenance'] as const) {
+    const value = optionalBool(body, key);
+    if (value !== undefined) patch[key] = value;
+  }
+  const flags = await setFlags(c.env.DB, patch);
+  return c.json({ flags });
+});
+
+/** SSE: 50 request terakhir lalu aliran langsung; 1 koneksi per sesi. */
+admin.get('/stream', (c) => {
+  const key = getCookie(c, SESSION_COOKIE) ?? 'bearer';
+  return openRequestStream(c.env.DB, key, c.req.raw.signal);
 });
 
 admin.all('*', () => {

@@ -266,22 +266,31 @@ export async function consumeClientKeyToken(
   const rate = cap / 86400;
   const lastRefill = parseUtc(row.refilled_at);
   const elapsed = lastRefill === null ? 0 : Math.max(0, (nowMs - lastRefill) / 1000);
-  const available = Math.min(cap, Math.max(0, row.tokens) + elapsed * rate);
-  const nowText = formatUtc(nowMs);
-  if (available < 1) {
+  const raw = Math.min(cap, Math.max(0, row.tokens) + elapsed * rate);
+  // Kolom `tokens` selalu bilangan bulat (floor). Sisa pecahan tidak disimpan
+  // sebagai angka desimal, melainkan digeser ke `refilled_at` (waktu mulai
+  // token yang sedang berjalan), sehingga tidak ada drift lama.
+  const whole = Math.floor(raw);
+  const keepFraction = (remaining: number): string => {
+    const frac = remaining - Math.floor(remaining);
+    const adjustedMs = nowMs - (frac / rate) * 1000;
+    return formatUtc(adjustedMs);
+  };
+  if (whole < 1) {
     await db
       .prepare('UPDATE client_keys SET tokens = ?, refilled_at = ? WHERE key = ?')
-      .bind(available, nowText, row.key)
+      .bind(0, keepFraction(raw), row.key)
       .run();
-    const retryAfter = Math.max(1, Math.ceil((1 - available) / rate));
-    return { ok: false, tokens: available, retryAfter };
+    const retryAfter = Math.max(1, Math.ceil((1 - raw) / rate));
+    return { ok: false, tokens: 0, retryAfter };
   }
-  const next = available - 1;
+  const nextRaw = raw - 1;
+  const next = Math.floor(nextRaw);
   await db
     .prepare(
       'UPDATE client_keys SET tokens = ?, refilled_at = ?, used_today = used_today + 1 WHERE key = ?',
     )
-    .bind(next, nowText, row.key)
+    .bind(next, keepFraction(nextRaw), row.key)
     .run();
   return { ok: true, tokens: next, retryAfter: 0 };
 }

@@ -136,6 +136,15 @@ function purgeFixtures(label) {
         ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f11-%'],
         ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f11-%'],
         ['DELETE FROM providers WHERE slug LIKE ?', 'f11-%'],
+        // Fase 12: dashboard fixtures.
+        ['DELETE FROM client_keys WHERE label LIKE ?', 'f12-%'],
+        ['DELETE FROM requests WHERE provider_slug LIKE ?', 'f12-%'],
+        ['DELETE FROM events WHERE ref LIKE ?', 'f12-%'],
+        ['DELETE FROM model_map WHERE alias LIKE ?', 'f12-%'],
+        ['DELETE FROM model_map WHERE provider_slug LIKE ?', 'f12-%'],
+        ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f12-%'],
+        ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f12-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f12-%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
@@ -3015,7 +3024,7 @@ try {
       const reveal = await postJson(`/api/accounts/${f10.ids[99]}/reveal?field=password`, {});
       expect(reveal.status === 200 && typeof reveal.body.password === 'string', `reveal setelah rotate: ${reveal.status} ${reveal.raw.slice(0, 200)}`);
       expect(reveal.body.password === plaintextBefore, `plaintext berubah setelah rotate: ${reveal.body.password} !== ${plaintextBefore}`);
-      return `calls=${calls} remaining=0 version=2 ct_before=${beforeCt} ct_after=${afterCt} reveal_same=true`;
+      return `calls=${calls} remaining=0 version=2 rows_v2=${rows.length} ct_before=${beforeCt} ct_after=${afterCt} reveal_same=true`;
     } finally {
       // Pulihkan .dev.vars dan restart bahkan bila assertion gagal.
       await restartWith(original, devVarsPath);
@@ -3076,31 +3085,25 @@ try {
     expect(rot.status === 200 && typeof rot.body.router_key === 'string', `rotate-router: ${rot.status} ${rot.raw.slice(0, 200)}`);
     const newKey = rot.body.router_key;
     expect(newKey !== oldKey, `kunci baru sama dengan lama: ${newKey}`);
-    // Kunci baru works.
-    const healthNew = await fetch(`${BASE}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${newKey}` },
-      body: JSON.stringify({ model: 'nonexist', messages: [] }),
+    // Kunci baru works: /v1/models dengan ROUTER_KEY wajib 200 (bukan sekadar != 401).
+    const healthNew = await fetch(`${BASE}/v1/models`, {
+      headers: { authorization: `Bearer ${newKey}` },
     });
-    expect(healthNew.status !== 401, `kunci baru harus accepted: ${healthNew.status}`);
-    // Kunci lama masih valid (24h grace).
-    const healthOld = await fetch(`${BASE}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${oldKey}` },
-      body: JSON.stringify({ model: 'nonexist', messages: [] }),
+    expect(healthNew.status === 200, `kunci baru harus 200: ${healthNew.status}`);
+    // Kunci lama masih valid (24h grace) -> 200.
+    const healthOld = await fetch(`${BASE}/v1/models`, {
+      headers: { authorization: `Bearer ${oldKey}` },
     });
-    expect(healthOld.status !== 401, `kunci lama harus valid dalam grace: ${healthOld.status}`);
+    expect(healthOld.status === 200, `kunci lama harus 200 dalam grace: ${healthOld.status}`);
     // Back-date expiration ke masa lalu -> kunci lama 401.
     runSql("UPDATE settings SET value = datetime('now', '-1 second') WHERE key = 'router_key_prev_expires'");
-    const healthExpired = await fetch(`${BASE}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${oldKey}` },
-      body: JSON.stringify({ model: 'nonexist', messages: [] }),
+    const healthExpired = await fetch(`${BASE}/v1/models`, {
+      headers: { authorization: `Bearer ${oldKey}` },
     });
     expect(healthExpired.status === 401, `kunci lama setelah expired: ${healthExpired.status}`);
     // Pulihkan ROUTER_KEY di settings supaya test lain tidak terpengaruh.
     runSql("DELETE FROM settings WHERE key IN ('router_key', 'router_key_prev', 'router_key_prev_expires')");
-    return `new_key=accepted old_key_grace=ok old_key_expired=401 advanced_setting=settings.router_key_prev_expires`;
+    return `new_key=200 old_key_grace=200 old_key_expired=401 advanced_setting=settings.router_key_prev_expires`;
   });
 
   await check('F10 forced throw -> 500 INTERNAL tanpa stack/nama internal', async () => {
@@ -3334,6 +3337,67 @@ try {
     return `req1=${first.status} req2=${second.status} reason=${second.body.detail.reason}`;
   });
 
+  await check('F11 ROUTER_KEY tetap kena providers.daily_cap -> 503 NO_ACCOUNT reason=provider_cap', async () => {
+    // Provider f11-cap masih di cap (daily_cap=1, used_today=1) dari tes sebelumnya.
+    const res = await f11Chat(f11Body(F11_CAP_ALIAS), ROUTER_KEY);
+    expect(
+      res.status === 503 && res.body?.code === 'NO_ACCOUNT' && res.body?.detail?.reason === 'provider_cap',
+      `ROUTER_KEY di cap: ${res.status} ${res.raw.slice(0, 240)}`,
+    );
+    return `status=${res.status} code=${res.body.code} reason=${res.body.detail.reason}`;
+  });
+
+  await check('F11 GET /v1/models tidak memakai token bucket (tokens & used_today tetap, integer)', async () => {
+    const key = await f11CreateKey({ label: 'f11-models-bucket', scopes: ['models'], model_allow: ['*'], daily_cap: 2 });
+    const before = allSql("SELECT tokens, used_today, typeof(tokens) AS ttype, refilled_at FROM client_keys WHERE key = ?", [key])[0];
+    expect(before && before.ttype === 'integer' && before.tokens === 2 && before.used_today === 0, `awal: ${JSON.stringify(before)}`);
+    for (let i = 0; i < 2; i += 1) {
+      const res = await fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${key}` } });
+      expect(res.status === 200, `GET /v1/models #${i + 1}: ${res.status}`);
+    }
+    const after = allSql("SELECT tokens, used_today, typeof(tokens) AS ttype, refilled_at FROM client_keys WHERE key = ?", [key])[0];
+    expect(
+      after &&
+        after.tokens === before.tokens &&
+        after.used_today === before.used_today &&
+        after.ttype === 'integer' &&
+        after.refilled_at === before.refilled_at,
+      `berubah setelah /v1/models: before=${JSON.stringify(before)} after=${JSON.stringify(after)}`,
+    );
+    return `before={tokens:${before.tokens},used_today:${before.used_today},type:${before.ttype}} after={tokens:${after.tokens},used_today:${after.used_today},type:${after.ttype}} refilled_at_sama=true`;
+  });
+
+  await check('F11 token bucket selalu integer (floor) tanpa drift pecahan', async () => {
+    const key = await f11CreateKey({ label: 'f11-floor', scopes: ['chat'], model_allow: ['*'], daily_cap: 3 });
+    // daily_cap=3 => rate 3/86400 per detik. 12 jam lalu => raw = 1.5 token.
+    runSql("UPDATE client_keys SET tokens = 0, used_today = 0, refilled_at = datetime('now', '-12 hours') WHERE key = ?", [key]);
+    const ok = await f11Chat(f11Body(F11_ALIAS_1), key);
+    expect(ok.status === 200, `floor req 1: ${ok.status} ${ok.raw.slice(0, 200)}`);
+    const row = allSql(
+      "SELECT tokens, used_today, typeof(tokens) AS ttype, refilled_at, (julianday('now') - julianday(refilled_at)) * 86400 AS elapsed FROM client_keys WHERE key = ?",
+      [key],
+    )[0];
+    expect(
+      row && row.ttype === 'integer' && Number.isInteger(Number(row.tokens)) && Number(row.tokens) === 0 && row.used_today === 1,
+      `setelah consume 1.5: ${JSON.stringify(row)}`,
+    );
+    // Sisa 0.5 token disimpan sebagai waktu mulai (refilled_at mundur ~14400 dtk), bukan pecahan.
+    expect(row.elapsed > 14000 && row.elapsed < 15000, `refilled_at tidak membawa sisa 0.5 token: elapsed=${row.elapsed}`);
+
+    // raw = 0.125 (<1) => 429 BUDGET; tokens tetap integer 0.
+    runSql("UPDATE client_keys SET tokens = 0, used_today = 0, refilled_at = datetime('now', '-1 hour') WHERE key = ?", [key]);
+    const denied = await f11Chat(f11Body(F11_ALIAS_1), key);
+    const retry = denied.headers.get('retry-after');
+    expect(denied.status === 429 && denied.body?.code === 'BUDGET', `floor req 2: ${denied.status} ${denied.raw.slice(0, 200)}`);
+    expect(retry !== null && /^\d+$/.test(retry) && Number(retry) > 0, `Retry-After: ${retry}`);
+    const row2 = allSql("SELECT tokens, used_today, typeof(tokens) AS ttype FROM client_keys WHERE key = ?", [key])[0];
+    expect(
+      row2 && row2.ttype === 'integer' && Number.isInteger(Number(row2.tokens)) && Number(row2.tokens) === 0 && row2.used_today === 0,
+      `setelah 429: ${JSON.stringify(row2)}`,
+    );
+    return `consume1.5->tokens=${row.tokens}(type=${row.ttype}) elapsed_sisa=${Math.round(row.elapsed)} 429={tokens:${row2.tokens},type:${row2.ttype},retry:${retry}}`;
+  });
+
   await check('F11 cron 0 0 * * * reset token ke min(daily_cap,5) + used_today=0', async () => {
     runSql('UPDATE client_keys SET tokens = 0, used_today = 7, refilled_at = ? WHERE key = ?', ['2026-01-01 00:00:00', f11.budget]);
     const cron = await runCron('0 0 * * *');
@@ -3358,9 +3422,367 @@ try {
     return `delete=${del.status} revoked_db=${row.revoked} after=${after.status}`;
   });
 
+  // ================= Fase 12 — M15 dashboard =================
+
+  const F12_PROVIDER = 'f12-p';
+  const F12_ALIAS = 'f12-p/m1';
+  const f12 = {};
+
+  const readSetCookies = (res) => {
+    if (typeof res.headers.getSetCookie === 'function') return res.headers.getSetCookie();
+    const raw = res.headers.get('set-cookie') || '';
+    return raw.split(/,(?=\s*(?:af_session|af_csrf)=)/);
+  };
+  const f12Mutate = async (path, method, payload) => {
+    const headers = { cookie: f12.cookieHeader, 'x-csrf': f12.csrf };
+    if (payload !== undefined) headers['content-type'] = 'application/json';
+    const res = await fetch(`${BASE}${path}`, {
+      method,
+      headers,
+      body: payload !== undefined ? JSON.stringify(payload) : undefined,
+    });
+    const raw = await res.text();
+    return { status: res.status, raw, body: parseJson(raw) };
+  };
+  const f12Get = async (path) => {
+    const res = await fetch(`${BASE}${path}`, { headers: { cookie: f12.sessionPair } });
+    const raw = await res.text();
+    return { status: res.status, raw, body: parseJson(raw) };
+  };
+  const openSse = async (cookie) => {
+    const controller = new AbortController();
+    const res = await fetch(`${BASE}/api/stream`, {
+      headers: { cookie, accept: 'text/event-stream' },
+      signal: controller.signal,
+    });
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    const st = {
+      res,
+      events: [],
+      ended: false,
+      error: null,
+      controller,
+      abort() {
+        controller.abort();
+      },
+    };
+    let buf = '';
+    (async () => {
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf('\n\n')) >= 0) {
+            const chunk = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            let event = 'message';
+            const data = [];
+            for (const line of chunk.split('\n')) {
+              if (line.startsWith('event: ')) event = line.slice(7).trim();
+              else if (line.startsWith('data: ')) data.push(line.slice(6));
+            }
+            st.events.push({ event, data: data.join('\n') });
+          }
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) st.error = String(err);
+      }
+      st.ended = true;
+    })();
+    return st;
+  };
+  const waitSse = async (pred, timeoutMs = 8000, label = 'SSE') => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (pred()) return;
+      await sleep(50);
+    }
+    throw new Error(`timeout ${label}`);
+  };
+
+  await check('F12 POST /api/login: key salah -> 401; benar -> cookie sesi HttpOnly SameSite=Strict Secure 12 jam + cookie CSRF', async () => {
+    const bad = await postJson('/api/login', { key: 'kunci-salah' }, { noKey: true });
+    expect(bad.status === 401 && bad.body?.code === 'UNAUTHORIZED', `key salah: ${bad.status} ${bad.raw.slice(0, 200)}`);
+    const res = await fetch(`${BASE}/api/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key: API_KEY }),
+    });
+    const raw = await res.text();
+    expect(res.status === 200, `login benar: ${res.status} ${raw.slice(0, 200)}`);
+    const cookies = readSetCookies(res);
+    const sessionSet = cookies.find((c) => c.startsWith('af_session='));
+    const csrfSet = cookies.find((c) => c.startsWith('af_csrf='));
+    expect(sessionSet && csrfSet, `Set-Cookie tidak lengkap: ${JSON.stringify(cookies)}`);
+    expect(
+      sessionSet.includes('HttpOnly') &&
+        sessionSet.includes('SameSite=Strict') &&
+        sessionSet.includes('Secure') &&
+        sessionSet.includes('Max-Age=43200'),
+      `atribut cookie sesi salah: ${sessionSet}`,
+    );
+    expect(!csrfSet.includes('HttpOnly') && csrfSet.includes('SameSite=Strict'), `cookie CSRF salah: ${csrfSet}`);
+    f12.sessionPair = sessionSet.split(';')[0].trim();
+    f12.csrfPair = csrfSet.split(';')[0].trim();
+    f12.csrf = decodeURIComponent(f12.csrfPair.slice('af_csrf='.length));
+    f12.cookieHeader = `${f12.sessionPair}; ${f12.csrfPair}`;
+    const token = decodeURIComponent(f12.sessionPair.slice('af_session='.length));
+    expect(/^\d+\.[0-9a-f]{64}$/.test(token), `format token sesi: ${token}`);
+    return `salah=${bad.status} benar=${res.status} session_attrs=HttpOnly;SameSite=Strict;Secure;Max-Age=43200 csrf_httponly=false token=<ts>.<hmac64>`;
+  });
+
+  await check('F12 /monitor tanpa cookie -> 302 /login; dengan cookie -> 200 HTML; /login -> 200', async () => {
+    const no = await fetch(`${BASE}/monitor`, { redirect: 'manual' });
+    expect(no.status === 302 && no.headers.get('location') === '/login', `tanpa cookie: ${no.status} ${no.headers.get('location')}`);
+    const login = await fetch(`${BASE}/login`);
+    const loginHtml = await login.text();
+    expect(login.status === 200 && loginHtml.includes('login-form'), `GET /login: ${login.status}`);
+    const yes = await fetch(`${BASE}/monitor`, { headers: { cookie: f12.sessionPair } });
+    const html = await yes.text();
+    expect(
+      yes.status === 200 && html.includes('aliasfarm monitor') && html.includes("EventSource('/api/stream')"),
+      `dengan cookie: ${yes.status} len=${html.length}`,
+    );
+    return `no_cookie=${no.status} location=${no.headers.get('location')} with_cookie=${yes.status} htmllen=${html.length} login=${login.status}`;
+  });
+
+  await check('F12 fixture: provider f12-p (2 akun: aktif+cooling), f12-mm, client key, 10 request + 2 failover terkendali', async () => {
+    f11.account = await f11SetupProvider(F12_PROVIDER, [F12_ALIAS]);
+    const activeRow = allSql("SELECT id FROM accounts WHERE provider_slug = ? AND state = 'active' AND alias LIKE ?", [
+      F12_PROVIDER,
+      'f12-p-a1%',
+    ])[0];
+    expect(activeRow, 'akun aktif f12-p tidak ada');
+    f12.accountId = activeRow.id;
+    runSql(
+      'UPDATE accounts SET daily_quota = 20, used_today = 5, used_total = 5, cooldown_until = NULL WHERE id = ?',
+      [f12.accountId],
+    );
+
+    const cooling = await postJson('/api/accounts', {
+      alias: 'f12-p-a2@f12.test',
+      provider_slug: F12_PROVIDER,
+      email: 'f12-p-a2@f12.test',
+      state: 'created',
+      health: 'ok',
+    });
+    expect(cooling.status === 201, `akun cooling: ${cooling.status} ${cooling.raw.slice(0, 200)}`);
+    f12.coolingId = cooling.body.account.id;
+    runSql(
+      "UPDATE accounts SET state = 'cooling', health = 'ok', daily_quota = 10, max_concurrency = 1, used_today = 0, used_total = 0, cooldown_until = datetime('now', '+10 minutes'), access_token = 'f12-token', refresh_token = 'f12-ref' WHERE id = ?",
+      [f12.coolingId],
+    );
+
+    const mmProv = await postJson('/api/providers', { slug: 'f12-mm', name: 'f12-mm' });
+    expect(mmProv.status === 201 || mmProv.status === 409, `provider f12-mm: ${mmProv.status} ${mmProv.raw.slice(0, 200)}`);
+    const keyRes = await postJson('/api/client_keys', {
+      label: 'f12-key',
+      scopes: ['chat', 'models'],
+      model_allow: ['*'],
+      daily_cap: 100,
+    });
+    expect(keyRes.status === 201, `client key f12: ${keyRes.status} ${keyRes.raw.slice(0, 200)}`);
+    f12.key = keyRes.body.key;
+
+    // 10 request terkendali (1 jam terakhir): latency 10..100 ms, 1 error (status 500), token 150/baris.
+    for (let i = 1; i <= 10; i += 1) {
+      const status = i === 10 ? 500 : 200;
+      runSql(
+        "INSERT INTO requests (client, model_alias, provider_slug, account_id, attempt, status, latency_ms, prompt_tokens, completion_tokens, cached, err, ts) VALUES ('f12-smoke', ?, ?, ?, 1, ?, ?, 100, 50, 0, ?, datetime('now', '-10 minutes'))",
+        [F12_ALIAS, F12_PROVIDER, f12.accountId, status, i * 10, status === 500 ? 'err' : ''],
+      );
+    }
+    // Dua baris failover berurutan (attempt 1 -> 2) hari ini.
+    runSql(
+      "INSERT INTO requests (client, model_alias, provider_slug, account_id, attempt, status, latency_ms, prompt_tokens, completion_tokens, cached, err, ts) VALUES ('f12-smoke', 'f12-fa/m1', 'f12-fa', NULL, 1, 200, 5, 0, 0, 0, '', datetime('now'))",
+    );
+    runSql(
+      "INSERT INTO requests (client, model_alias, provider_slug, account_id, attempt, status, latency_ms, prompt_tokens, completion_tokens, cached, err, ts) VALUES ('f12-smoke', 'f12-fb/m1', 'f12-fb', NULL, 2, 200, 7, 0, 0, 0, '', datetime('now'))",
+    );
+    return `active_id=${f12.accountId} cooling_id=${f12.coolingId} rows=10 failover_rows=2 key_af=true`;
+  });
+
+  await check('F12 kartu provider cocok dengan query manual (p50/p95/error/cooling/sisa kuota) + failover + token 30 hari', async () => {
+    const res = await f12Get('/api/dashboard/overview');
+    expect(res.status === 200, `overview: ${res.status} ${res.raw.slice(0, 240)}`);
+    const ov = res.body;
+    const card = ov.providers.find((p) => p.provider_slug === F12_PROVIDER);
+    expect(card, `kartu ${F12_PROVIDER} tidak ada: ${JSON.stringify(ov.providers)}`);
+
+    const agg = allSql(
+      "SELECT COUNT(*) AS n, SUM(CASE WHEN status IS NULL OR status >= 400 THEN 1 ELSE 0 END) AS errs FROM requests WHERE provider_slug = ? AND ts >= datetime('now', '-1 hour')",
+      [F12_PROVIDER],
+    )[0];
+    const lat = allSql(
+      "SELECT latency_ms FROM requests WHERE provider_slug = ? AND ts >= datetime('now', '-1 hour') ORDER BY latency_ms ASC",
+      [F12_PROVIDER],
+    ).map((r) => Number(r.latency_ms));
+    const pct = (arr, p) => (arr.length === 0 ? null : arr[Math.max(0, Math.ceil(p * arr.length) - 1)]);
+    const manualP50 = pct(lat, 0.5);
+    const manualP95 = pct(lat, 0.95);
+    const manualN = Number(agg.n);
+    const manualErrs = Number(agg.errs);
+    const manualRate = manualN === 0 ? 0 : manualErrs / manualN;
+    const cooling = allSql("SELECT COUNT(*) AS n FROM accounts WHERE provider_slug = ? AND state = 'cooling'", [F12_PROVIDER])[0];
+    const quota = allSql(
+      'SELECT COALESCE(SUM(MAX(daily_quota - used_today, 0)), 0) AS remaining, COALESCE(SUM(daily_quota), 0) AS total FROM accounts WHERE provider_slug = ?',
+      [F12_PROVIDER],
+    )[0];
+
+    const cardStr = `{p50:${card.p50_ms},p95:${card.p95_ms},err:${card.errors_1h}/${card.requests_1h},rate:${card.error_rate},cooling:${card.cooling},quota:${card.quota_remaining}/${card.quota_total}}`;
+    const manualStr = `{p50:${manualP50},p95:${manualP95},err:${manualErrs}/${manualN},rate:${manualRate},cooling:${Number(cooling.n)},quota:${Number(quota.remaining)}/${Number(quota.total)}}`;
+    expect(card.requests_1h === manualN && card.errors_1h === manualErrs, `jumlah/error beda: card=${cardStr} manual=${manualStr}`);
+    expect(card.p50_ms === manualP50 && card.p95_ms === manualP95, `persentil beda: card=${cardStr} manual=${manualStr}`);
+    expect(Math.abs(card.error_rate - manualRate) < 1e-12, `error_rate beda: card=${cardStr} manual=${manualStr}`);
+    expect(card.cooling === Number(cooling.n) && card.cooling === 1, `cooling beda: card=${cardStr} manual=${manualStr}`);
+    expect(
+      card.quota_remaining === Number(quota.remaining) &&
+        card.quota_total === Number(quota.total) &&
+        card.quota_remaining === 25 &&
+        card.quota_total === 30,
+      `kuota beda: card=${cardStr} manual=${manualStr}`,
+    );
+    expect(manualP50 === 50 && manualP95 === 100 && manualN === 10 && manualErrs === 1, `nilai manual tak terduga: ${manualStr}`);
+
+    const pair = ov.failover.find((f) => f.from === 'f12-fa' && f.to === 'f12-fb');
+    expect(pair && pair.count === 1, `failover f12-fa->f12-fb tidak cocok: ${JSON.stringify(ov.failover)}`);
+
+    expect(Array.isArray(ov.tokens_daily) && ov.tokens_daily.length === 30, `tokens_daily len=${ov.tokens_daily?.length}`);
+    const todayManual = allSql(
+      "SELECT COALESCE(SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)), 0) AS tokens, COUNT(*) AS reqs FROM requests WHERE date(ts) = date('now')",
+    )[0];
+    const todayCard = ov.tokens_daily[ov.tokens_daily.length - 1];
+    expect(
+      todayCard.tokens === Number(todayManual.tokens) && todayCard.requests === Number(todayManual.reqs),
+      `token hari ini beda: card=${JSON.stringify(todayCard)} manual=${JSON.stringify(todayManual)}`,
+    );
+    expect(Array.isArray(ov.incidents) && ov.incidents.length === 0, `incident banner harus kosong: ${JSON.stringify(ov.incidents)}`);
+    return `card=${cardStr} manual=${manualStr} | failover=${pair.from}->${pair.to}:${pair.count} | tokens_hari_ini card=${todayCard.tokens}/${todayCard.requests} manual=${todayManual.tokens}/${todayManual.reqs} days=${ov.tokens_daily.length} incidents=0`;
+  });
+
+  await check('F12 CSRF: mutasi dengan cookie tanpa x-csrf -> 403; x-csrf salah -> 403; cocok -> 200', async () => {
+    const no = await fetch(`${BASE}/api/dashboard/flags`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', cookie: f12.cookieHeader },
+      body: JSON.stringify({ maintenance: false }),
+    });
+    const noRaw = await no.text();
+    expect(no.status === 403 && parseJson(noRaw)?.code === 'FORBIDDEN', `tanpa x-csrf: ${no.status} ${noRaw.slice(0, 200)}`);
+    const bad = await fetch(`${BASE}/api/dashboard/flags`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', cookie: f12.cookieHeader, 'x-csrf': 'token-salah' },
+      body: JSON.stringify({ maintenance: false }),
+    });
+    const badRaw = await bad.text();
+    expect(bad.status === 403 && parseJson(badRaw)?.code === 'FORBIDDEN', `x-csrf salah: ${bad.status} ${badRaw.slice(0, 200)}`);
+    const ok = await f12Mutate('/api/dashboard/flags', 'PATCH', { maintenance: false });
+    expect(ok.status === 200 && ok.body?.flags?.maintenance === false, `dengan x-csrf: ${ok.status} ${ok.raw.slice(0, 200)}`);
+    return `tanpa=${no.status} salah=${bad.status} cocok=${ok.status} flags=${JSON.stringify(ok.body.flags)}`;
+  });
+
+  await check('F12 editor model_map: buat via sesi+CSRF -> tampil /v1/models; disable -> hilang; tombol test adapter -> 200', async () => {
+    const created = await f12Mutate('/api/model_map', 'POST', {
+      alias: 'f12-mm/m1',
+      provider_slug: 'f12-mm',
+      upstream_model: 'mock-1',
+      tier: 'cheap',
+      cache_ttl: 0,
+    });
+    expect(created.status === 201, `buat model_map: ${created.status} ${created.raw.slice(0, 200)}`);
+    const list = async () => {
+      const res = await fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${f12.key}` } });
+      const body = parseJson(await res.text());
+      return { status: res.status, ids: (body?.data ?? []).map((m) => m.id) };
+    };
+    const before = await list();
+    expect(before.status === 200 && before.ids.includes('f12-mm/m1'), `sebelum disable: ${JSON.stringify(before)}`);
+    const disabled = await f12Mutate('/api/model_map/f12-mm/m1', 'PATCH', { enabled: false });
+    expect(
+      disabled.status === 200 && disabled.body?.model?.enabled === false && disabled.body.model.alias === 'f12-mm/m1',
+      `disable: ${disabled.status} ${disabled.raw.slice(0, 200)}`,
+    );
+    const after = await list();
+    expect(after.status === 200 && !after.ids.includes('f12-mm/m1'), `setelah disable masih tampil: ${JSON.stringify(after)}`);
+    const apiList = await f12Get('/api/model_map');
+    const mm = apiList.body?.models?.find((m) => m.alias === 'f12-mm/m1');
+    expect(mm && mm.enabled === false, `daftar model_map: ${JSON.stringify(mm)}`);
+    const tested = await f12Mutate('/api/adapters/f12-p/test', 'POST', {});
+    expect(tested.status === 200 && tested.body?.status === 200, `test adapter: ${tested.status} ${tested.raw.slice(0, 200)}`);
+    return `create=${created.status} before_models=${before.ids.includes('f12-mm/m1')} disable=${disabled.status} after_models=${after.ids.includes('f12-mm/m1')} adapter_test=${tested.body.status} ms=${tested.body.ms}`;
+  });
+
+  await check('F12 daftar akun tanpa password di list; reveal tombol (sesi+CSRF) mengembalikan password', async () => {
+    const list = await f12Get('/api/accounts');
+    expect(list.status === 200, `GET accounts: ${list.status}`);
+    const acc = list.body?.accounts?.find((a) => a.id === f12.accountId);
+    expect(acc, 'akun f12-p aktif tidak dalam list');
+    expect(!('password' in acc) && !('password_ct' in acc) && !list.raw.includes('password_ct'), 'password bocor di list');
+    const rev = await f12Mutate(`/api/accounts/${f12.accountId}/reveal?field=password`, 'POST', {});
+    expect(
+      rev.status === 200 && typeof rev.body?.password === 'string' && rev.body.password.length > 0,
+      `reveal: ${rev.status} ${rev.raw.slice(0, 200)}`,
+    );
+    expect(!list.raw.includes(rev.body.password), 'password hasil reveal ada di list');
+    return `accounts=${list.body.accounts.length} password_in_list=false reveal_len=${rev.body.password.length}`;
+  });
+
+  await check('F12 kill switch router_enabled via dashboard -> /v1 503 ROUTER_OFF < 1 detik; hidup lagi -> 200', async () => {
+    const on = await f12Mutate('/api/dashboard/flags', 'PATCH', { router_enabled: true });
+    expect(on.status === 200 && on.body?.flags?.router_enabled === true, `nyalakan: ${on.status} ${on.raw.slice(0, 200)}`);
+    const t0 = Date.now();
+    const off = await f12Mutate('/api/dashboard/flags', 'PATCH', { router_enabled: false });
+    expect(off.status === 200 && off.body?.flags?.router_enabled === false, `matikan: ${off.status} ${off.raw.slice(0, 200)}`);
+    const res = await f11Chat(f11Body(F11_ALIAS_1), ROUTER_KEY);
+    const elapsed = Date.now() - t0;
+    expect(res.status === 503 && res.body?.code === 'ROUTER_OFF', `setelah kill switch: ${res.status} ${res.raw.slice(0, 240)}`);
+    expect(elapsed < 1000, `terlalu lama: ${elapsed}ms`);
+    const back = await f12Mutate('/api/dashboard/flags', 'PATCH', { router_enabled: true });
+    expect(back.status === 200 && back.body?.flags?.router_enabled === true, `hidupkan lagi: ${back.status} ${back.raw.slice(0, 200)}`);
+    const after = await f11Chat(f11Body(F11_ALIAS_1), ROUTER_KEY);
+    expect(after.status === 200, `setelah hidup lagi: ${after.status} ${after.raw.slice(0, 200)}`);
+    return `off=${res.status} code=${res.body.code} elapsed_ms=${elapsed} reenable=${back.status} after=${after.status}`;
+  });
+
+  await check('F12 SSE /api/stream: 50 request historis lalu 1 baris live; koneksi kedua memutus yang pertama', async () => {
+    const s1 = await openSse(f12.sessionPair);
+    expect(
+      s1.res.status === 200 && (s1.res.headers.get('content-type') || '').includes('text/event-stream'),
+      `sse1: ${s1.res.status} ${s1.res.headers.get('content-type')}`,
+    );
+    await waitSse(() => s1.events.filter((e) => e.event === 'request').length >= 50, 8000, 'histori sse1');
+    const hist = s1.events.filter((e) => e.event === 'request');
+    expect(hist.length === 50, `histori=${hist.length} (harus 50)`);
+    const maxHistRid = Math.max(...hist.map((e) => parseJson(e.data)?.rid ?? 0));
+
+    const live = await f11Chat(f11Body(F11_ALIAS_1), ROUTER_KEY);
+    expect(live.status === 200, `live chat: ${live.status} ${live.raw.slice(0, 200)}`);
+    await waitSse(
+      () => s1.events.some((e) => e.event === 'request' && (parseJson(e.data)?.rid ?? 0) > maxHistRid),
+      8000,
+      'baris live',
+    );
+    const liveEv = s1.events
+      .map((e) => ({ e, json: parseJson(e.data) }))
+      .find((x) => x.e.event === 'request' && (x.json?.rid ?? 0) > maxHistRid);
+    expect(liveEv && liveEv.json.provider_slug === F11_PROVIDER, `live event salah: ${JSON.stringify(liveEv)}`);
+
+    const s2 = await openSse(f12.sessionPair);
+    expect(s2.res.status === 200, `sse2 status=${s2.res.status}`);
+    await waitSse(() => s1.events.some((e) => e.event === 'replaced') && s1.ended, 5000, 'sse1 replaced');
+    await waitSse(() => s2.events.filter((e) => e.event === 'request').length >= 50, 8000, 'histori sse2');
+    const s2Hist = s2.events.filter((e) => e.event === 'request').length;
+    expect(s2Hist === 50, `histori sse2=${s2Hist}`);
+    s1.abort();
+    s2.abort();
+    return `hist=${hist.length} max_rid=${maxHistRid} live_rid=${liveEv.json.rid} live_provider=${liveEv.json.provider_slug} s1_replaced=true s1_ended=true s2_hist=${s2Hist}`;
+  });
+
   stopMock(mockChild);
 
-  // Server F10/F11 sudah selesai dipakai; matikan sebelum akses DB (purgeFixtures)
+  // Server F10/F11/F12 sudah selesai dipakai; matikan sebelum akses DB (purgeFixtures)
   // dan sebelum report, supaya tidak ada workerd yatim di akhir run.
   stopDev(child);
 
@@ -3386,7 +3808,7 @@ try {
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 
-console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10 + Fase 11) =====');
+console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10 + Fase 11 + Fase 12) =====');
 for (const [index, result] of results.entries()) {
   console.log(`${result.ok ? 'PASS' : 'FAIL'} [${index + 1}] ${result.name}`);
   console.log(`     -> ${String(result.detail).split('\n')[0]}`);

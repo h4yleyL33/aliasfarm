@@ -130,7 +130,7 @@ for (const required of ['ux_accounts_persona', 'idx_accounts_pick', 'idx_account
   const tokens = byName.tokens;
   const refilledAt = byName.refilled_at;
   line(
-    `cek kolom client_keys.tokens -> ${tokens && tokens.type === 'REAL' && tokens.notnull === 1 && String(tokens.dflt_value) === '0' ? 'ADA (REAL NOT NULL DEFAULT 0)' : fail('client_keys.tokens', JSON.stringify(tokens ?? null))}`,
+    `cek kolom client_keys.tokens -> ${tokens && tokens.type === 'INTEGER' && tokens.notnull === 1 && String(tokens.dflt_value) === '0' ? 'ADA (INTEGER NOT NULL DEFAULT 0)' : fail('client_keys.tokens', JSON.stringify(tokens ?? null))}`,
   );
   line(
     `cek kolom client_keys.refilled_at -> ${refilledAt && refilledAt.type === 'TEXT' ? 'ADA (TEXT)' : fail('client_keys.refilled_at', JSON.stringify(refilledAt ?? null))}`,

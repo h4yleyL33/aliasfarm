@@ -84,6 +84,36 @@ export async function createModelMap(
   return toPublicModelMap(row);
 }
 
+export interface UpdateModelMapInput {
+  enabled?: boolean;
+  upstream_model?: string;
+  tier?: ModelTier;
+  cache_ttl?: number;
+}
+
+/** M15: ubah sebagian field model_map; alias 404 bila tidak ada. */
+export async function updateModelMap(
+  db: D1Database,
+  alias: string,
+  patch: UpdateModelMapInput,
+): Promise<PublicModelMap> {
+  const existing = await getModelMap(db, alias);
+  if (!existing) throw new AppError('NOT_FOUND');
+  const next = {
+    upstream_model: patch.upstream_model ?? existing.upstream_model,
+    tier: patch.tier ?? existing.tier,
+    cache_ttl: patch.cache_ttl ?? existing.cache_ttl,
+    enabled: patch.enabled === undefined ? existing.enabled : patch.enabled ? 1 : 0,
+  };
+  await db
+    .prepare('UPDATE model_map SET upstream_model = ?, tier = ?, cache_ttl = ?, enabled = ? WHERE alias = ?')
+    .bind(next.upstream_model, next.tier, next.cache_ttl, next.enabled, alias)
+    .run();
+  const row = await getModelMap(db, alias);
+  if (!row) throw new AppError('INTERNAL', 'model_map');
+  return toPublicModelMap(row);
+}
+
 export async function getModelMap(db: D1Database, alias: string): Promise<ModelMapRow | null> {
   const row = await db
     .prepare('SELECT alias, provider_slug, upstream_model, tier, cache_ttl, enabled FROM model_map WHERE alias = ?')

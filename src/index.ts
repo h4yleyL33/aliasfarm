@@ -1,8 +1,11 @@
 import { Hono } from 'hono';
+import { getCookie } from 'hono/cookie';
 import type { Env } from './env.js';
 import { AppError, errorEnvelope, ERROR_STATUS } from './lib/errors.js';
 import { bodyGuard } from './lib/guard.js';
+import { SESSION_COOKIE, verifySessionToken } from './lib/session.js';
 import { api, v1 } from './http/router.js';
+import { loginPageHtml, monitorPageHtml } from './http/dashboard-page.js';
 import type { AppEnv } from './http/admin.js';
 import { handleInboundEmail } from './modules/mail.js';
 import { resetUsedToday, runWarmupCron } from './modules/accounts.js';
@@ -17,6 +20,16 @@ app.use('/v1/*', bodyGuard);
 
 app.route('/api', api);
 app.route('/v1', v1);
+
+/** M15: halaman dashboard (HTML inline, tanpa framework/CDN). */
+app.get('/login', (c) => c.html(loginPageHtml()));
+app.get('/monitor', async (c) => {
+  const token = getCookie(c, SESSION_COOKIE);
+  if (!(await verifySessionToken(c.env.API_KEY, token))) {
+    return c.redirect('/login', 302);
+  }
+  return c.html(monitorPageHtml());
+});
 
 app.notFound(() => {
   throw new AppError('NOT_FOUND');

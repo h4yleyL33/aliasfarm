@@ -11,7 +11,7 @@ Sumber kebenaran tunggal: PRD `aliasfarm v2.0`. Peta eksekusi: `PLAN.md` di dire
 
 ## Status
 
-Fase 0–11 selesai (lihat `docs/acceptance/F00.md`–`F11.md`).
+Fase 0–12 selesai (lihat `docs/acceptance/F00.md`–`F12.md`).
 Skema 27 tabel + seed ada; vault kriptografi hidup; admin API untuk
 `personas`, `providers`, `domains` (termasuk cek MX via DNS-over-HTTPS) sudah
 berjalan; pembuatan alias + rantai pemulihan (`POST /api/alias`,
@@ -87,12 +87,35 @@ instan). Pemisahan jalur: client key ditolak 401 di `/api/*`, API_KEY ditolak
 `GET /v1/models` wajib scope `models`, `POST /v1/chat/completions` wajib scope
 `chat` (selain itu 403 `FORBIDDEN`); alias di luar `model_allow` → 403
 `FORBIDDEN` `detail.reason=model_not_allowed`. Token bucket per key (`tokens` +
-`refilled_at`, migrasi `008_client_keys.sql`): token awal `min(daily_cap,5)`,
-refill `daily_cap/86400` per detik, habis → 429 `BUDGET` + `Retry-After` detik
-numerik. `providers.daily_cap`: bila jumlah `accounts.used_today` provider ≥ cap,
-provider keluar dari kandidat → 503 `NO_ACCOUNT` `detail.reason=provider_cap`.
-Cron `0 0 * * *` mengembalikan token ke `min(daily_cap,5)` dan me-nol-kan
-`used_today`.
+`refilled_at`, migrasi `008_client_keys.sql`; `tokens` menjadi INTEGER lewat
+migrasi `009_client_key_tokens_int.sql`): `daily_cap` adalah **laju refill**
+`daily_cap/86400` token per detik, token awal `min(daily_cap, 5)`. `tokens`
+selalu bilangan bulat (floor); sisa pecahan disimpan dengan memundurkan
+`refilled_at`, bukan drift di kolom. Habis → 429 `BUDGET` + `Retry-After` detik
+numerik. `providers.daily_cap` berlaku juga untuk `ROUTER_KEY`: bila
+`SUM(accounts.used_today)` provider ≥ cap, provider keluar dari kandidat → 503
+`NO_ACCOUNT` `detail.reason=provider_cap` (`ROUTER_KEY` tetap kena cap provider).
+`GET /v1/models` tidak mengonsumsi token bucket (hanya butuh scope `models`).
+`ROUTER_KEY` adalah master di `/v1/*`: semua scope, tanpa bucket, tanpa
+`model_allow` (tetapi tetap kena `providers.daily_cap`). Cron `0 0 * * *`
+mengembalikan token ke `min(daily_cap,5)` dan me-nol-kan `used_today` key + akun.
+
+Fase 12 (M15 dashboard): `POST /api/login {key}` (dibandingkan timing-safe
+dengan `API_KEY`) → 200 + cookie sesi `af_session` (`HttpOnly`,
+`SameSite=Strict`, `Secure`, `Max-Age=43200`, nilai `HMAC(API_KEY,"sess"+ts)`)
+dan cookie CSRF `af_csrf` (non-HttpOnly); key salah → 401. `/login` dan
+`/monitor` adalah HTML inline tanpa framework/CDN; `/monitor` tanpa cookie sesi
+→ 302 `/login`. Mutasi berbasis sesi wajib header `x-csrf` yang cocok dengan
+cookie `af_csrf` (selain itu 403 `FORBIDDEN`); Bearer `API_KEY` tidak perlu CSRF.
+`GET /api/dashboard/overview` mengembalikan kartu per provider (p50/p95 1 jam,
+error rate, jumlah cooling, sisa kuota agregat), failover (`attempt>1` hari ini),
+token 30 hari, flag kill switch, dan daftar insiden; `PATCH /api/dashboard/flags`
+mengubah `router_enabled`, `purge_enabled`, `maintenance`; `GET /api/stream` SSE
+(50 request terakhir lalu live, heartbeat 15 detik, maksimal 1 koneksi per sesi —
+koneksi lama menerima `event: replaced` lalu ditutup). Halaman monitor memuat
+editor `model_map` (toggle `PATCH /api/model_map/:provider/:model`) + tombol test
+adapter, bar kuota per akun + hitung mundur cooldown, tombol reveal password
+(password tidak pernah dirender di daftar), dan `POST /api/logout`.
 
 ## Perintah
 
@@ -116,6 +139,9 @@ src/
   http/router.ts    # urutan auth: /api/health publik -> /api/* API_KEY -> /v1/* client key
   http/admin.ts     # /api/*  (Fase 2–6: accounts, lifecycle, eligible, personas, providers, domains, alias, parsers, otp, adapters, model_map)
   http/gateway.ts   # /v1/*   (Fase 6/F11: auth client key/ROUTER_KEY; Fase 8: ROUTER_OFF/MAINTENANCE; Fase 11: scope models/chat)
+  http/dashboard-page.ts # M15: HTML inline /login & /monitor (tanpa framework/CDN)
+  lib/session.ts    # M15: token sesi HMAC(API_KEY,"sess"+ts), cookie af_session/af_csrf, CSRF
+  modules/dashboard.ts # M15: overview kartu/failover/token/flag, SSE /api/stream (50 histori + live)
   modules/router.ts    # M13: POST /v1/chat/completions — kandidat §20, failover, refresh 401, streaming, sticky, requests (+ Fase 9: circuit & cache; Fase 11: model_allow, token bucket, provider cap)
   modules/client-keys.ts # M14: client key (af_ + base32), scopes, model_allow, token bucket, revoke, cron reset
   modules/circuits.ts  # M14: circuit breaker per provider (closed/open/half_open), event circuit.*, alert warn
@@ -360,3 +386,18 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
     provider tersebut; cron `0 0 * * *` (ditambahkan ke `wrangler.jsonc`)
     me-reset token key + `used_today` key/akun. Bukti di
     `docs/acceptance/F11.md`.
+29. Fase 11 closure + Fase 12 (M15) menambah migrasi `009_client_key_tokens_int.sql`
+    (rebuild tabel `client_keys` agar `tokens INTEGER NOT NULL DEFAULT 0`; nilai
+    pecahan lama di-floor) dan berkas `src/lib/session.ts`,
+    `src/modules/dashboard.ts`, `src/http/dashboard-page.ts`. Auth admin menerima
+    `Authorization: Bearer API_KEY` (tanpa CSRF; kompatibel dengan tes lama) atau
+    cookie sesi `af_session`; mutasi berbasis sesi wajib `x-csrf` == cookie
+    `af_csrf`. Sesi stateless di cookie (`HMAC(API_KEY,"sess"+ts)`, TTL 12 jam,
+    `Secure` â€” di `wrangler dev` lokal atribut tetap dikirim dan dicek lewat
+    header `Set-Cookie`). SSE memakai polling D1 tiap 1 detik di dalam
+    `ReadableStream` (tanpa Durable Object) dan peta koneksi aktif per sesi di
+    level modul isolate. Toggle `model_map` memakai
+    `PATCH /api/model_map/:provider/:model` agar alias ber-slash tidak perlu
+    di-encode. Endpoint dashboard (`GET /api/dashboard/overview`,
+    `PATCH /api/dashboard/flags`, `GET /api/stream`, `POST /api/logout`) memakai
+    kredensial admin yang sama. Bukti di `docs/acceptance/F12.md`.
