@@ -15,6 +15,7 @@ import { resetClientKeyTokens } from './modules/client-keys.js';
 import { runPurgeCron } from './modules/purge.js';
 import { runBackupCron } from './modules/backup.js';
 import { runDomainHealthCron } from './modules/domains.js';
+import { runAlertCron } from './modules/alerts.js';
 
 const app = new Hono<AppEnv>();
 
@@ -76,6 +77,11 @@ async function scheduled(controller: ScheduledController, env: Env): Promise<voi
   const result = await runWarmupCron(env.DB);
   if (result.warmed > 0 || result.activated > 0) {
     console.log('cron_warmup', JSON.stringify(result));
+  }
+  if (controller.cron === '* * * * *') {
+    // M16: kirim alert yang belum terkirim & memenuhi ambang ke Telegram.
+    const alerts = await runAlertCron(env);
+    console.log('cron_alerts', JSON.stringify(alerts));
   }
   if (controller.cron === '*/15 * * * *') {
     const probe = await runProbeCron(env);

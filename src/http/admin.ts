@@ -117,6 +117,15 @@ import {
   runBackup,
   type BackupKind,
 } from '../modules/backup.js';
+import {
+  ALERT_SEVERITIES,
+  getAlert,
+  listAlerts,
+  recordAlert,
+  silenceAlert,
+  type AlertSeverity,
+} from '../modules/alerts.js';
+import { closeIncident, createIncident, listIncidents } from '../modules/incidents.js';
 import { probeAccountNow } from '../modules/probes.js';
 import { listCircuits, resetCircuit } from '../modules/circuits.js';
 import { clearCache } from '../modules/cache.js';
@@ -775,6 +784,60 @@ admin.post('/backup', async (c) => {
   return c.json(result);
 });
 
+// ---------- M16: alert & insiden (Fase 16) ----------
+
+admin.get('/alerts', async (c) => {
+  const since = c.req.query('since');
+  const alerts = await listAlerts(c.env.DB, since && since.length > 0 ? since : undefined);
+  return c.json({ alerts, count: alerts.length });
+});
+
+admin.post('/alerts', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const kind = requireString(body, 'kind', { min: 1, max: 80 });
+  const severity = requireEnum(body, 'severity', ALERT_SEVERITIES) as AlertSeverity;
+  const ref = optionalString(body, 'ref', { max: 200 }) ?? null;
+  const dedupeKey = optionalString(body, 'dedupe_key', { max: 200 }) ?? null;
+  const payload = 'body' in body ? body.body : undefined;
+  const recorded = await recordAlert(c.env.DB, {
+    kind,
+    severity,
+    ref,
+    body: payload,
+    dedupe_key: dedupeKey,
+  });
+  const alert = await getAlert(c.env.DB, recorded.id);
+  return c.json({ alert, suppressed: recorded.suppressed, suppressed_count: recorded.suppressed_count }, 201 as ContentfulStatusCode);
+});
+
+admin.patch('/alerts/:id/silence', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const body = readJsonObject(c.get('bodyBytes'));
+  const minutes = requireInt(body, 'minutes', { min: 1, max: 10080 });
+  const alert = await silenceAlert(c.env.DB, id, minutes);
+  return c.json({ alert });
+});
+
+admin.get('/incidents', async (c) => {
+  const openOnly = c.req.query('open') === '1';
+  const incidents = await listIncidents(c.env.DB, openOnly);
+  return c.json({ incidents, count: incidents.length });
+});
+
+admin.post('/incidents', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const title = requireString(body, 'title', { min: 1, max: 200 });
+  const severity = requireEnum(body, 'severity', ALERT_SEVERITIES) as AlertSeverity;
+  const incident = await createIncident(c.env.DB, { title, severity });
+  return c.json({ incident }, 201 as ContentfulStatusCode);
+});
+
+admin.patch('/incidents/:id/close', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const incident = await closeIncident(c.env.DB, id);
+  return c.json({ incident });
+});
+
 // ---------- M4: OTP & parsers ----------
 
 admin.get('/otp/:alias', async (c) => {
@@ -1013,6 +1076,24 @@ admin.get('/internal/r2-check', async (c) => {
   });
 });
 
+/**
+ * Fase 15 follow-up: tulis objek mentah ke BACKUP (fixture v1 backward compat
+ * atau objek lain yang perlu diverifikasi). Body: {key, text}.
+ */
+admin.post('/internal/backup-put', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const key = requireString(body, 'key', { min: 1, max: 300 });
+  const text = typeof body.text === 'string' ? body.text : '';
+  if (key.endsWith('.manifest.json')) {
+    await c.env.BACKUP.put(key, text, { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
+  } else {
+    await c.env.BACKUP.put(key, new TextEncoder().encode(text), {
+      httpMetadata: { contentType: 'application/octet-stream' },
+    });
+  }
+  return c.json({ key, bytes: new TextEncoder().encode(text).byteLength });
+});
+
 /** Fase 14: baca objek BACKUP (SQL/manifest) untuk verifikasi & drill. */
 admin.get('/internal/backup-check', async (c) => {
   const key = c.req.query('key');
@@ -1038,19 +1119,57 @@ admin.get('/internal/backup-check', async (c) => {
       json = null;
     }
   } else {
-    // Payload SQL backup dienkripsi AES-GCM; dekripsi dulu sebelum dikembalikan.
-    encrypted = true;
-    try {
-      const plain = await decryptBackupBytes(c.env, rawBytes);
-      text = new TextDecoder().decode(plain);
+    // Fase 15 follow-up: payload v1 (manifest tanpa `crypto`) dibaca apa adanya
+    // tanpa dekripsi; payload v2 (manifest.crypto ada) didekripsi AES-GCM.
+    let treatAsPlaintext = false;
+    const manifestObj = await c.env.BACKUP.get(`${key}.manifest.json`);
+    if (manifestObj) {
+      try {
+        const manifest = JSON.parse(await manifestObj.text()) as { crypto?: unknown; encrypted?: unknown };
+        if (!manifest.crypto && manifest.encrypted !== true) treatAsPlaintext = true;
+      } catch {
+        // manifest rusak -> coba dekripsi lalu fallback plaintext
+      }
+    }
+    if (treatAsPlaintext) {
+      encrypted = false;
+      text = new TextDecoder().decode(rawBytes);
       try {
         json = JSON.parse(text);
       } catch {
         json = null;
       }
-    } catch {
-      text = null;
-      json = null;
+    } else {
+      encrypted = true;
+      try {
+        const plain = await decryptBackupBytes(c.env, rawBytes);
+        text = new TextDecoder().decode(plain);
+        try {
+          json = JSON.parse(text);
+        } catch {
+          json = null;
+        }
+      } catch (error) {
+        // Tanpa manifest (atau manifest rusak): heuristik v1 plaintext.
+        if (!manifestObj) {
+          encrypted = false;
+          text = new TextDecoder().decode(rawBytes);
+        } else {
+          text = null;
+          json = null;
+          return c.json({
+            exists: true,
+            bytes: obj.size,
+            sha256,
+            metadata_sha256: obj.customMetadata?.sha256 ?? null,
+            key,
+            encrypted,
+            text: null,
+            json: null,
+            decrypt_error: error instanceof AppError ? error.code : 'INTERNAL',
+          });
+        }
+      }
     }
   }
   return c.json({
@@ -1078,6 +1197,13 @@ admin.post('/internal/backup-drill', async (c) => {
     .bind(key)
     .first<{ key: string; kind: string; size: number; sha256: string; created_at: string; drill_at: string | null }>();
   if (!row) throw new AppError('NOT_FOUND');
+  // Fase 15 follow-up: verifikasi sha256 eksplisit bila klien menyertakannya.
+  if (typeof body.sha256 === 'string' && body.sha256.length > 0) {
+    const provided = body.sha256.trim().toLowerCase();
+    if (provided !== row.sha256) {
+      throw new AppError('CHECKSUM_MISMATCH', { expected: row.sha256, received: provided });
+    }
+  }
   await c.env.DB.prepare("UPDATE backups SET drill_at = datetime('now') WHERE key = ?").bind(key).run();
   const updated = await c.env.DB.prepare('SELECT key, kind, size, sha256, created_at, drill_at FROM backups WHERE key = ?')
     .bind(key)

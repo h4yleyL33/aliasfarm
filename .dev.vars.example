@@ -4,5 +4,7 @@ ROUTER_KEY=dev_router_key_replace_me
 WEBHOOK_SECRET=dev_webhook_secret_replace_me
 TELEGRAM_TOKEN=000000000:dev-telegram-token-replace-me
 TELEGRAM_CHAT=0
+# Opsional (Fase 16): override URL kirim Telegram, mis. http://127.0.0.1:8788/telegram
+# TELEGRAM_SEND_URL=
 FORWARD_TO=forward@example.com
 MAIL_DOMAINS=["example.com","example.net"]

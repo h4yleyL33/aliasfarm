@@ -14,6 +14,7 @@
  * 401/429/4xx tidak pernah dihitung ke circuit.
  */
 import { recordEvent } from '../lib/events.js';
+import { recordAlert } from './alerts.js';
 
 export type CircuitState = 'closed' | 'open' | 'half_open';
 
@@ -61,16 +62,15 @@ async function openCircuit(db: D1Database, slug: string, reason: string): Promis
   });
   const dedupe = `circuit.open:${slug}:${fresh?.opened_at ?? ''}`;
   try {
-    await db
-      .prepare(
-        `INSERT INTO alerts (kind, severity, ref, body, dedupe_key)
-         VALUES ('circuit.open', 'warn', ?, ?, ?)`,
-      )
-      .bind(slug, JSON.stringify({ provider_slug: slug, reason, fails: fresh?.fails ?? null }), dedupe)
-      .run();
+    await recordAlert(db, {
+      kind: 'circuit.open',
+      severity: 'warn',
+      ref: slug,
+      body: { provider_slug: slug, reason, fails: fresh?.fails ?? null },
+      dedupe_key: dedupe,
+    });
   } catch {
-    // dedupe_key unik tidak wajib; kegagalan pencatatan alert tidak boleh
-    // menggagalkan request klien.
+    // kegagalan pencatatan alert tidak boleh menggagalkan request klien.
   }
 }
 

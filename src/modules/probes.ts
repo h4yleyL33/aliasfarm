@@ -10,6 +10,7 @@ import { AppError } from '../lib/errors.js';
 import { recordEvent } from '../lib/events.js';
 import type { Env } from '../env.js';
 import { transitionAccount } from './accounts.js';
+import { recordAlert, type AlertSeverity } from './alerts.js';
 
 export interface ProbeResult {
   status: number | null;
@@ -161,11 +162,13 @@ async function insertAlert(
   body: unknown,
   dedupeKey: string,
 ): Promise<void> {
-  await env.DB.prepare(
-    'INSERT INTO alerts (kind, severity, ref, body, dedupe_key) VALUES (?, ?, ?, ?, ?)',
-  )
-    .bind(kind, severity, ref, JSON.stringify(body), dedupeKey)
-    .run();
+  await recordAlert(env.DB, {
+    kind,
+    severity: severity as AlertSeverity,
+    ref,
+    body,
+    dedupe_key: dedupeKey,
+  });
 }
 
 async function recordFailure(

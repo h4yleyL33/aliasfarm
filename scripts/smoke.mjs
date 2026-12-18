@@ -13,7 +13,7 @@
  * Exit code 0 hanya bila semua assertion PASS.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { createDecipheriv, createHash } from 'node:crypto';
+import { createDecipheriv, createHash, hkdfSync } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -168,9 +168,17 @@ function purgeFixtures(label) {
         ['DELETE FROM providers WHERE slug LIKE ?', 'f15-%'],
         ['DELETE FROM domains WHERE domain LIKE ?', 'f15-%'],
         ['DELETE FROM domains WHERE domain = ?', 'gmail.com'],
+        // Fase 16: alert & insiden fixtures.
+        ['DELETE FROM alerts WHERE ref LIKE ?', 'f16-%'],
+        ['DELETE FROM alerts WHERE kind LIKE ?', 'f16.%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
+      total += db
+        .prepare("DELETE FROM alerts WHERE kind = 'incident.open' AND ref IN (SELECT 'incident:' || id FROM incidents WHERE title LIKE 'f16-%')")
+        .run().changes;
+      total += db.prepare("DELETE FROM incidents WHERE title LIKE 'f16-%'").run().changes;
+      total += db.prepare("DELETE FROM settings WHERE key = 'f15-v1'").run().changes;
       total += db.prepare("DELETE FROM backups WHERE key LIKE 'inc/%' OR key LIKE 'backup/%'").run().changes;
       // Fase 10: settings rotate progress & router key cleanup.
       const settingsCleanup = [
@@ -195,7 +203,7 @@ function purgeFixtures(label) {
 function startDev() {
   // Sapu workerd yatim dari run/run sebelumnya sebelum start (anti-zombie port).
   if (IS_WIN) spawnSync('taskkill', ['/F', '/IM', 'workerd.exe'], { stdio: 'ignore' });
-  const child = spawn(process.execPath, [WRANGLER_JS, 'dev', '--local', '--port', String(PORT), '--ip', HOST, '--test-scheduled'], {
+  const child = spawn(process.execPath, [WRANGLER_JS, 'dev', '--local', '--port', String(PORT), '--ip', HOST, '--test-scheduled', '--var', `TELEGRAM_SEND_URL:${F6_MOCK_BASE}/telegram`], {
     cwd: ROOT,
     env: { ...process.env, WRANGLER_HIDE_BANNER: 'true', NO_COLOR: '1', CI: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -372,12 +380,19 @@ function parseJson(raw) {
 }
 
 /**
- * Dekripsi payload backup/export (Fase 15): nonce 12 byte + AES-256-GCM
- * dengan kunci turunan SHA-256("aliasfarm:vault:v1:" + VAULT_KEY).
+ * Dekripsi payload backup/export (Fase 15 follow-up): nonce 12 byte +
+ * AES-256-GCM dengan kunci HKDF-SHA256(VAULT_KEY, salt/info "aliasfarm-backup-v2").
  */
-function decryptBackupBytes(buf) {
+const BACKUP_HKDF_SALT = 'aliasfarm-backup-v2';
+const BACKUP_HKDF_INFO = 'aliasfarm-backup-v2';
+
+function backupKeyBytesHkdf() {
   const vaultKey = readDevVars(ROOT).VAULT_KEY ?? '';
-  const key = createHash('sha256').update(`aliasfarm:vault:v1:${vaultKey}`).digest();
+  return Buffer.from(hkdfSync('sha256', Buffer.from(vaultKey), Buffer.from(BACKUP_HKDF_SALT), Buffer.from(BACKUP_HKDF_INFO), 32));
+}
+
+function decryptBackupBytes(buf) {
+  const key = backupKeyBytesHkdf();
   const nonce = buf.subarray(0, 12);
   const rest = buf.subarray(12);
   const ciphertext = rest.subarray(0, rest.length - 16);
@@ -4471,10 +4486,10 @@ try {
       const auxExp = await fetchExportAt(aux.base);
       const auxPayload = parseJson(decryptBackupBytes(auxExp.buf).toString('utf8'));
       expect(!auxPayload.tables.settings.some((r) => r.key === 'f14-ghost'), 'baris ghost tertulis walau checksum salah');
-      // Checksum benar tapi ciphertext rusak (tag GCM gagal) -> 422 VALIDATION, tetap tanpa tulis.
+      // Checksum benar tapi ciphertext rusak (tag GCM gagal) -> 422 DECRYPT_FAILED, tetap tanpa tulis.
       const tamperedChecksum = createHash('sha256').update(tampered).digest('hex');
       const badGcm = await importAt(aux.base, tampered, tamperedChecksum);
-      expect(badGcm.status === 422 && badGcm.body?.code === 'VALIDATION', `GCM rusak: ${badGcm.status} ${badGcm.raw.slice(0, 200)}`);
+      expect(badGcm.status === 422 && badGcm.body?.code === 'DECRYPT_FAILED', `GCM rusak: ${badGcm.status} ${badGcm.raw.slice(0, 200)}`);
       const afterBadGcm = sqliteRowCounts(F14_STATE_IMPORT).counts;
       const diffsBadGcm = countDiffs(f14.exportCounts, afterBadGcm);
       expect(diffsBadGcm.length === 0, `baris berubah saat dekripsi gagal: ${diffsBadGcm.slice(0, 5).join(', ')}`);
@@ -4525,6 +4540,12 @@ try {
     const man = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(`${fullRow.key}.manifest.json`)}`);
     const manifest = man.body?.json;
     expect(manifest?.row_counts && Object.keys(manifest.row_counts).length === 29, 'manifest row_counts tidak lengkap');
+    // Fase 15 follow-up: verifikasi sha256 eksplisit SEBELUM restore, terpisah dari assertion import.
+    const drillShaOk =
+      obj.body.sha256 === fullRow.sha256 &&
+      manifest?.files?.[0]?.sha256 === fullRow.sha256 &&
+      manifest?.files?.[0]?.size === fullRow.size;
+    expect(drillShaOk, `sha256 drill mismatch: obj=${obj.body.sha256} row=${fullRow.sha256} manifest=${manifest?.files?.[0]?.sha256}`);
 
     prepareEmptyState(F14_STATE_RESTORE);
     writeFileSync(F14_SQL_TMP, obj.body.text, 'utf8');
@@ -4551,7 +4572,7 @@ try {
       await sleep(500);
     }
 
-    const marked = await postJson('/api/internal/backup-drill', { key: fullRow.key });
+    const marked = await postJson('/api/internal/backup-drill', { key: fullRow.key, sha256: fullRow.sha256 });
     expect(marked.status === 200 && typeof marked.body?.drill_at === 'string' && marked.body.drill_at.length > 0, `backup-drill: ${marked.status} ${marked.raw.slice(0, 200)}`);
     const dbRow = allSql('SELECT drill_at FROM backups WHERE key = ?', [fullRow.key])[0];
     expect(dbRow?.drill_at === marked.body.drill_at, `drill_at DB beda: ${JSON.stringify(dbRow)}`);
@@ -4686,19 +4707,247 @@ try {
     expect(before === 0, `backup.large sudah ada sebelum tes: ${before}`);
     const bigValue = 'x'.repeat(5_500_000);
     runSql('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', ['f14-big', bigValue]);
-    const res = await postJson('/api/backup?kind=inc&prune=0', {});
+    const bigAt = new Date().toISOString();
+    const res = await postJson(`/api/backup?kind=inc&at=${encodeURIComponent(bigAt)}&prune=0`, {});
     expect(res.status === 200 && res.body?.kind === 'inc', `backup besar: ${res.status} ${res.raw.slice(0, 200)}`);
     expect(res.body.size > 5 * 1024 * 1024, `ukuran inc tidak > 5MB: ${res.body.size}`);
     const evs = allSql("SELECT ref, body FROM events WHERE kind = 'backup.large' ORDER BY rowid ASC");
     expect(evs.length === 1, `event backup.large=${evs.length}`);
+    // Fase 15 follow-up: backup ulang dengan key sama di hari yang sama -> tetap 1 event (dedupe harian).
+    const resAgain = await postJson(`/api/backup?kind=inc&at=${encodeURIComponent(bigAt)}&prune=0`, {});
+    expect(resAgain.status === 200 && resAgain.body?.key === res.body.key, `backup ulang: ${resAgain.status} key=${resAgain.body?.key}`);
+    const evsAgain = allSql("SELECT ref FROM events WHERE kind = 'backup.large' ORDER BY rowid ASC");
+    expect(evsAgain.length === 1, `dedupe backup.large gagal: ${evsAgain.length}`);
     const evBody = parseJson(evs[0].body);
     expect(evs[0].ref === res.body.key && evBody?.kind === 'inc' && evBody?.threshold === 5 * 1024 * 1024 && evBody?.size === res.body.size, `body backup.large: ${evs[0].body}`);
     // sha256 yang dicatat adalah SHA-256 ciphertext, bukan plaintext SQL.
-    const obj = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(res.body.key)}&text=0`);
-    expect(obj.status === 200 && obj.body?.sha256 === res.body.sha256 && obj.body?.encrypted === true, `objek backup besar: ${obj.raw.slice(0, 240)}`);
-    expect(/^[0-9a-f]{64}$/.test(res.body.sha256), `sha256 tidak valid: ${res.body.sha256}`);
+    const obj = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(resAgain.body.key)}&text=0`);
+    expect(obj.status === 200 && obj.body?.sha256 === resAgain.body.sha256 && obj.body?.encrypted === true, `objek backup besar: ${obj.raw.slice(0, 240)}`);
+    expect(/^[0-9a-f]{64}$/.test(resAgain.body.sha256), `sha256 tidak valid: ${resAgain.body.sha256}`);
     runSql('DELETE FROM settings WHERE key = ?', ['f14-big']);
-    return `inc_size=${res.body.size} threshold=${evBody.threshold} event_backup_large=1 key=${res.body.key} sha256_ciphertext_match=true`;
+    return `inc_size=${res.body.size} threshold=${evBody.threshold} event_backup_large=1 key=${res.body.key} sha256_ciphertext_match=true dedupe_harian=true`;
+  });
+
+  // ---------- Fase 15 follow-up: HKDF backup key, v1 compat ----------
+
+  await check('F15-fu kunci backup HKDF-SHA256 beda dari vault key (8 byte awal dicetak); export v2 terdekripsi dengan kunci HKDF', async () => {
+    const vaultKey = readDevVars(ROOT).VAULT_KEY ?? '';
+    const hkdfBytes = backupKeyBytesHkdf();
+    const vaultBytes = createHash('sha256').update(`aliasfarm:vault:v1:${vaultKey}`).digest();
+    const hkdfHex = hkdfBytes.subarray(0, 8).toString('hex');
+    const vaultHex = vaultBytes.subarray(0, 8).toString('hex');
+    expect(hkdfHex !== vaultHex, `kunci backup sama dengan vault key: ${hkdfHex}`);
+    // Bukti tambahan: export v2 yang dibuat Worker bisa didekripsi dengan kunci HKDF.
+    const exp = await fetchExportAt(BASE);
+    expect(exp.res.status === 200, `export status: ${exp.res.status}`);
+    const parsed = parseJson(decryptBackupBytes(exp.buf).toString('utf8'));
+    expect(parsed?.tables && typeof parsed.tables === 'object', 'export tidak terdekripsi dengan HKDF');
+    return `hkdf_key_8byte=${hkdfHex} vault_key_8byte=${vaultHex} beda=true salt=${BACKUP_HKDF_SALT} info=${BACKUP_HKDF_INFO} export_hkdf_ok=true`;
+  });
+
+  await check('F15-fu v1 backward compat: import payload JSON polos tanpa dekripsi -> 200 imported=true encrypted=false', async () => {
+    const v1Payload = JSON.stringify({
+      format: 'aliasfarm-export/v1',
+      created_at: new Date().toISOString(),
+      tables: { settings: [{ key: 'f15-v1', value: 'ok' }] },
+      row_counts: { settings: 1 },
+    });
+    const buf = Buffer.from(v1Payload, 'utf8');
+    const checksum = createHash('sha256').update(buf).digest('hex');
+    const res = await importAt(BASE, buf, checksum);
+    expect(res.status === 200 && res.body?.imported === true, `import v1: ${res.status} ${res.raw.slice(0, 240)}`);
+    expect(res.body.encrypted === false && res.body.tables === 1 && res.body.rows === 1, `import v1 hasil: ${res.raw.slice(0, 240)}`);
+    const row = allSql("SELECT value FROM settings WHERE key = 'f15-v1'")[0];
+    expect(row?.value === 'ok', `baris v1 tidak tersimpan: ${JSON.stringify(row)}`);
+    return `format=v1 bytes=${buf.length} status=${res.status} imported=${res.body.imported} encrypted=${res.body.encrypted} tables=${res.body.tables} rows=${res.body.rows} settings_f15_v1=${row.value}`;
+  });
+
+  await check('F15-fu v1 file tanpa manifest.crypto: backup-check baca plaintext (dekripsi dilewati), sha256 cocok, drill ditandai', async () => {
+    const key = 'inc/f15-v1.sql';
+    const plainText = '-- aliasfarm SQL dump v1 (plaintext)\nDELETE FROM "settings";\nINSERT INTO "settings" ("key", "value") VALUES (\'f15-v1\', \'ok\');\n';
+    const bytes = Buffer.from(plainText, 'utf8');
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    runSql("DELETE FROM backups WHERE key = ?", [key]);
+    runSql(
+      "INSERT INTO backups (key, size, sha256, created_at, kind, drill_at) VALUES (?, ?, ?, datetime('now'), 'inc', NULL)",
+      [key, bytes.length, sha256],
+    );
+    const putPayload = await postJson('/api/internal/backup-put', { key, text: plainText });
+    expect(putPayload.status === 200, `put payload v1: ${putPayload.status} ${putPayload.raw.slice(0, 200)}`);
+    const manifestV1 = JSON.stringify({
+      format: 'aliasfarm-backup-manifest/v1',
+      kind: 'inc',
+      key,
+      created_at: new Date().toISOString(),
+      files: [{ key, size: bytes.length, sha256 }],
+      total_files: 1,
+      total_bytes: bytes.length,
+    });
+    const putManifest = await postJson('/api/internal/backup-put', { key: `${key}.manifest.json`, text: manifestV1 });
+    expect(putManifest.status === 200, `put manifest v1: ${putManifest.status} ${putManifest.raw.slice(0, 200)}`);
+    const obj = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(key)}`);
+    expect(obj.status === 200 && obj.body?.exists === true, `backup-check v1: ${obj.status} ${obj.raw.slice(0, 240)}`);
+    expect(obj.body.encrypted === false && typeof obj.body.text === 'string' && obj.body.text.includes('aliasfarm SQL dump v1'), `v1 harus plaintext tanpa dekripsi: ${obj.raw.slice(0, 240)}`);
+    expect(obj.body.sha256 === sha256, `sha256 v1 beda: ${obj.body.sha256} vs ${sha256}`);
+    const marked = await postJson('/api/internal/backup-drill', { key, sha256 });
+    expect(marked.status === 200 && typeof marked.body?.drill_at === 'string', `drill v1: ${marked.status} ${marked.raw.slice(0, 200)}`);
+    const row = allSql('SELECT drill_at FROM backups WHERE key = ?', [key])[0];
+    expect(row?.drill_at === marked.body.drill_at, `drill_at v1 tidak tersimpan: ${JSON.stringify(row)}`);
+    return `key=${key} manifest_crypto=absent encrypted=${obj.body.encrypted} plaintext_ok=true sha256_match=true drill_at=${row.drill_at}`;
+  });
+
+  // ================= Fase 16 — M16 alert & insiden =================
+
+  const f16 = {};
+  async function mockStats(reset = false) {
+    const r = await fetch(`${F6_MOCK_BASE}/__stats${reset ? '?reset=1' : ''}`);
+    return r.json();
+  }
+  async function setTelegramFail(fail) {
+    const r = await fetch(`${F6_MOCK_BASE}/__telegram_fail`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ fail }),
+    });
+    return r.json();
+  }
+  async function telegramDelta(before) {
+    const now = await mockStats();
+    return { calls: now.telegram_calls - before.telegram_calls, stats: now };
+  }
+  const t0 = await mockStats(true);
+  await setTelegramFail(false);
+  runSql('DELETE FROM alerts');
+  runSql('DELETE FROM incidents');
+  runSql("INSERT OR REPLACE INTO settings (key, value) VALUES ('alert_min_severity', 'warn')");
+
+  await check('F16 alert di bawah ambang: severity info (ambang warn) disimpan, tidak dikirim Telegram', async () => {
+    const before = await mockStats();
+    const created = await postJson('/api/alerts', { kind: 'f16.info', severity: 'info', ref: 'f16-info', dedupe_key: 'f16-info-1', body: { note: 'di bawah ambang' } });
+    expect(created.status === 201 && created.body?.alert?.id, `buat alert info: ${created.status} ${created.raw.slice(0, 200)}`);
+    const id = created.body.alert.id;
+    const cron = await runCron('* * * * *');
+    expect(cron.status === 200, `cron alert: ${cron.status} ${cron.raw.slice(0, 200)}`);
+    const row = allSql('SELECT severity, sent_at, attempts, error, suppressed_count FROM alerts WHERE id = ?', [id])[0];
+    expect(row && row.sent_at === null && row.attempts === 0 && row.error === null, `alert info tidak boleh terkirim: ${JSON.stringify(row)}`);
+    const delta = await telegramDelta(before);
+    expect(delta.calls === 0, `Telegram terpanggil untuk alert di bawah ambang: ${delta.calls}`);
+    const list = await getJson('/api/alerts?since=2000-01-01%2000:00:00');
+    expect(list.status === 200 && Array.isArray(list.body?.alerts) && list.body.alerts.some((a) => a.id === id), `GET /api/alerts: ${list.status} ${list.raw.slice(0, 200)}`);
+    f16.infoId = id;
+    return `min_severity=warn alert_id=${id} severity=${row.severity} tersimpan=true sent_at=null attempts=0 telegram_calls=${delta.calls}`;
+  });
+
+  await check('F16 dedupe 30 menit: alert sama 2x -> 1 baris, 1 kirim, suppressed_count=1; GET /api/alerts?since= mengembalikan daftar', async () => {
+    const before = await mockStats();
+    const first = await postJson('/api/alerts', { kind: 'f16.dedupe', severity: 'warn', ref: 'f16-dedupe', dedupe_key: 'f16-dedupe-1', body: { seq: 1 } });
+    expect(first.status === 201 && first.body?.suppressed === false && first.body?.alert?.id, `alert pertama: ${first.status} ${first.raw.slice(0, 200)}`);
+    const second = await postJson('/api/alerts', { kind: 'f16.dedupe', severity: 'warn', ref: 'f16-dedupe', dedupe_key: 'f16-dedupe-1', body: { seq: 2 } });
+    expect(second.status === 201 && second.body?.suppressed === true && second.body?.suppressed_count === 1 && second.body?.alert?.id === first.body.alert.id, `alert kedua: ${second.status} ${second.raw.slice(0, 240)}`);
+    const rows = allSql("SELECT id, suppressed_count, sent_at FROM alerts WHERE dedupe_key = 'f16-dedupe-1'");
+    expect(rows.length === 1 && rows[0].suppressed_count === 1, `baris dedupe: ${JSON.stringify(rows)}`);
+    const cron = await runCron('* * * * *');
+    expect(cron.status === 200, `cron alert: ${cron.status}`);
+    const delta = await telegramDelta(before);
+    expect(delta.calls === 1 && delta.stats.telegram_payloads.length === 1, `Telegram harus 1 kirim: calls=${delta.calls} payloads=${delta.stats.telegram_payloads.length}`);
+    const payload = delta.stats.telegram_payloads[0];
+    expect(String(payload?.text ?? '').includes('f16.dedupe') && String(payload?.chat_id) === String(readDevVars(ROOT).TELEGRAM_CHAT ?? '0'), `payload Telegram: ${JSON.stringify(payload)}`);
+    const sent = allSql('SELECT sent_at FROM alerts WHERE id = ?', [first.body.alert.id])[0];
+    expect(typeof sent?.sent_at === 'string', `sent_at kosong: ${JSON.stringify(sent)}`);
+    const list = await getJson('/api/alerts?since=2000-01-01%2000:00:00');
+    expect(list.status === 200 && list.body.count >= 2 && list.body.alerts[0].dedupe_key === 'f16-dedupe-1', `list alerts: ${list.status} ${list.raw.slice(0, 200)}`);
+    const sinceFuture = await getJson('/api/alerts?since=2999-01-01%2000:00:00');
+    expect(sinceFuture.status === 200 && sinceFuture.body.count === 0, `since future: ${sinceFuture.raw.slice(0, 200)}`);
+    f16.dedupeId = first.body.alert.id;
+    return `first=${first.status}/suppressed=${first.body.suppressed} second=${second.status}/suppressed=${second.body.suppressed}/suppressed_count=${second.body.suppressed_count} rows=1 telegram_calls_delta=${delta.calls} sent_at=${sent.sent_at}`;
+  });
+
+  await check('F16 silence 5 menit: PATCH silence -> tidak dikirim; setelah silenced_until dimundurkan -> terkirim', async () => {
+    const created = await postJson('/api/alerts', { kind: 'f16.silence', severity: 'warn', ref: 'f16-silence', dedupe_key: 'f16-silence-1', body: { note: 'senyapkan' } });
+    expect(created.status === 201 && created.body?.alert?.id, `buat alert silence: ${created.status} ${created.raw.slice(0, 200)}`);
+    const id = created.body.alert.id;
+    const silenced = await patchJson(`/api/alerts/${id}/silence`, { minutes: 5 });
+    expect(silenced.status === 200 && typeof silenced.body?.alert?.silenced_until === 'string' && silenced.body.alert.silenced_until.length > 0, `PATCH silence: ${silenced.status} ${silenced.raw.slice(0, 240)}`);
+    const before = await mockStats();
+    const cron1 = await runCron('* * * * *');
+    expect(cron1.status === 200, `cron saat silence: ${cron1.status}`);
+    const delta1 = await telegramDelta(before);
+    expect(delta1.calls === 0, `alert disenyapkan masih terkirim: ${delta1.calls}`);
+    const row1 = allSql('SELECT sent_at, silenced_until FROM alerts WHERE id = ?', [id])[0];
+    expect(row1?.sent_at === null && typeof row1?.silenced_until === 'string', `state silence: ${JSON.stringify(row1)}`);
+    runSql("UPDATE alerts SET silenced_until = datetime('now', '-1 minutes') WHERE id = ?", [id]);
+    const cron2 = await runCron('* * * * *');
+    expect(cron2.status === 200, `cron setelah silence lewat: ${cron2.status}`);
+    const delta2 = await telegramDelta(before);
+    expect(delta2.calls === 1, `alert harus terkirim setelah silence lewat: ${delta2.calls}`);
+    const row2 = allSql('SELECT sent_at, silenced_until FROM alerts WHERE id = ?', [id])[0];
+    expect(typeof row2?.sent_at === 'string', `sent_at pasca silence kosong: ${JSON.stringify(row2)}`);
+    return `alert_id=${id} silenced_until=${silenced.body.alert.silenced_until} cron_saat_silence_sent=false calls_delta=${delta1.calls} backdate_silenced_until=${row2.silenced_until} sent_at=${row2.sent_at} calls_delta_setelah=${delta2.calls}`;
+  });
+
+  await check('F16 Telegram gagal 5x: error tercatat, attempts=5, tidak ada retry ke-6; pulih -> tetap tidak dikirim', async () => {
+    await setTelegramFail(true);
+    const created = await postJson('/api/alerts', { kind: 'f16.fail', severity: 'crit', ref: 'f16-fail', dedupe_key: 'f16-fail-1', body: { note: 'gagal kirim' } });
+    expect(created.status === 201 && created.body?.alert?.id, `buat alert gagal: ${created.status} ${created.raw.slice(0, 200)}`);
+    const id = created.body.alert.id;
+    const before = await mockStats();
+    for (let i = 0; i < 6; i++) {
+      const cron = await runCron('* * * * *');
+      expect(cron.status === 200, `cron gagal ke-${i + 1}: ${cron.status}`);
+    }
+    const row = allSql('SELECT sent_at, attempts, error FROM alerts WHERE id = ?', [id])[0];
+    expect(row && row.sent_at === null && row.attempts === 5 && typeof row.error === 'string' && row.error.length > 0, `state gagal: ${JSON.stringify(row)}`);
+    const delta = await telegramDelta(before);
+    expect(delta.calls === 5 && delta.stats.telegram_fail_calls === 5, `jumlah percobaan Telegram: calls=${delta.calls} fail=${delta.stats.telegram_fail_calls}`);
+    await setTelegramFail(false);
+    const beforeRecover = await mockStats();
+    const cronAfter = await runCron('* * * * *');
+    expect(cronAfter.status === 200, `cron pasca pulih: ${cronAfter.status}`);
+    const deltaAfter = await telegramDelta(beforeRecover);
+    const rowAfter = allSql('SELECT sent_at, attempts, error FROM alerts WHERE id = ?', [id])[0];
+    expect(deltaAfter.calls === 0 && rowAfter.attempts === 5 && rowAfter.sent_at === null, `retry ke-6 tidak boleh terjadi: calls=${deltaAfter.calls} row=${JSON.stringify(rowAfter)}`);
+    return `alert_id=${id} attempts=${row.attempts} error=${row.error} sent_at=null telegram_attempts_delta=${delta.calls} max_attempts=5 retry_ke6=false`;
+  });
+
+  await check('F16 insiden: buka -> alert crit terkirim + banner dashboard tampil; tutup -> banner hilang, timeline 2 entri', async () => {
+    const before = await mockStats();
+    const opened = await postJson('/api/incidents', { title: 'f16-insiden', severity: 'crit' });
+    expect(opened.status === 201 && opened.body?.incident?.id && opened.body.incident.timeline?.length === 1, `buka insiden: ${opened.status} ${opened.raw.slice(0, 240)}`);
+    const inc = opened.body.incident;
+    expect(inc.timeline[0].action === 'opened' && typeof inc.timeline[0].at === 'string', `timeline buka: ${JSON.stringify(inc.timeline)}`);
+    const alertRows = allSql("SELECT id, severity, sent_at, dedupe_key FROM alerts WHERE kind = 'incident.open' AND ref = ?", [`incident:${inc.id}`]);
+    expect(alertRows.length === 1 && alertRows[0].severity === 'crit', `alert insiden: ${JSON.stringify(alertRows)}`);
+    const cron = await runCron('* * * * *');
+    expect(cron.status === 200, `cron alert insiden: ${cron.status}`);
+    const delta = await telegramDelta(before);
+    expect(delta.calls === 1, `alert insiden crit harus terkirim: ${delta.calls}`);
+    const lastPayload = delta.stats.telegram_payloads[delta.stats.telegram_payloads.length - 1];
+    expect(String(lastPayload?.text ?? '').includes('incident.open') && String(lastPayload?.text ?? '').includes('f16-insiden'), `payload insiden: ${JSON.stringify(lastPayload)}`);
+    const alertSent = allSql('SELECT sent_at FROM alerts WHERE id = ?', [alertRows[0].id])[0];
+    expect(typeof alertSent?.sent_at === 'string', `sent_at alert insiden kosong: ${JSON.stringify(alertSent)}`);
+
+    // Banner: overview dashboard (cookie sesi) memuat insiden terbuka; /monitor memuat elemen banner.
+    const ovOpen = await fetch(`${BASE}/api/dashboard/overview`, { headers: { cookie: f12.sessionPair } });
+    const ovOpenBody = parseJson(await ovOpen.text());
+    expect(ovOpen.status === 200 && Array.isArray(ovOpenBody?.incidents) && ovOpenBody.incidents.some((i) => Number(i.id) === inc.id), `banner insiden terbuka: ${ovOpen.status} ${JSON.stringify(ovOpenBody?.incidents)}`);
+    const monitor = await fetch(`${BASE}/monitor`, { headers: { cookie: f12.sessionPair } });
+    const monitorHtml = await monitor.text();
+    expect(monitor.status === 200 && monitorHtml.includes('id="incident-banner"'), `halaman monitor tanpa banner: ${monitor.status}`);
+
+    const closed = await patchJson(`/api/incidents/${inc.id}/close`, {});
+    expect(closed.status === 200 && typeof closed.body?.incident?.closed_at === 'string', `tutup insiden: ${closed.status} ${closed.raw.slice(0, 240)}`);
+    const closedInc = closed.body.incident;
+    expect(Array.isArray(closedInc.timeline) && closedInc.timeline.length === 2 && closedInc.timeline[0].action === 'opened' && closedInc.timeline[1].action === 'closed', `timeline tutup: ${JSON.stringify(closedInc.timeline)}`);
+    expect(closedInc.timeline.every((e) => typeof e.at === 'string' && typeof e.action === 'string'), 'timeline harus punya action + timestamp');
+    const ovClosed = await fetch(`${BASE}/api/dashboard/overview`, { headers: { cookie: f12.sessionPair } });
+    const ovClosedBody = parseJson(await ovClosed.text());
+    expect(ovClosed.status === 200 && Array.isArray(ovClosedBody?.incidents) && !ovClosedBody.incidents.some((i) => Number(i.id) === inc.id), `banner tidak hilang: ${JSON.stringify(ovClosedBody?.incidents)}`);
+    const listAll = await getJson('/api/incidents');
+    expect(listAll.status === 200 && listAll.body.incidents.some((i) => i.id === inc.id && i.timeline.length === 2), `GET /api/incidents: ${listAll.raw.slice(0, 240)}`);
+    const listOpen = await getJson('/api/incidents?open=1');
+    expect(listOpen.status === 200 && !listOpen.body.incidents.some((i) => i.id === inc.id), `GET /api/incidents?open=1 masih memuat insiden tertutup: ${listOpen.raw.slice(0, 240)}`);
+    f16.incidentId = inc.id;
+    return `incident_id=${inc.id} alert_severity=${alertRows[0].severity} alert_sent_at=${alertSent.sent_at} telegram_calls_delta=${delta.calls} banner_open=ya banner_closed=tidak timeline=${closedInc.timeline.map((e) => e.action).join('->')} (${closedInc.timeline.length} entri)`;
   });
 
   stopMock(mockChild);
@@ -4729,7 +4978,7 @@ try {
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 
-console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10 + Fase 11 + Fase 12 + Fase 13 + Fase 14 + Fase 15) =====');
+console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10 + Fase 11 + Fase 12 + Fase 13 + Fase 14 + Fase 15 + Fase 16) =====');
 for (const [index, result] of results.entries()) {
   console.log(`${result.ok ? 'PASS' : 'FAIL'} [${index + 1}] ${result.name}`);
   console.log(`     -> ${String(result.detail).split('\n')[0]}`);

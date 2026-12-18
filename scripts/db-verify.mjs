@@ -188,6 +188,24 @@ for (const required of ['ux_accounts_persona', 'idx_accounts_pick', 'idx_account
   );
 }
 
+// Fase 16: alerts error/suppressed_count/attempts/created_at (migrasi 013).
+{
+  const cols = db.prepare('PRAGMA table_info(alerts)').all();
+  const names = cols.map((c) => c.name);
+  const expected = ['error', 'suppressed_count', 'attempts', 'created_at'];
+  const shapeOk = expected.every((name) => names.includes(name));
+  const idx = db
+    .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='ix_alerts_created'")
+    .all();
+  line(
+    `cek tabel alerts (F16) -> ${
+      shapeOk && idx.length === 1
+        ? 'ADA (error, suppressed_count, attempts, created_at + ix_alerts_created)'
+        : fail('alerts', JSON.stringify(cols))
+    }`,
+  );
+}
+
 // ---------- D. seed idempoten ----------
 
 line('');

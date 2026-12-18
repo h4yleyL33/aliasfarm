@@ -21,6 +21,8 @@ export interface Env {
   WEBHOOK_SECRET: string;
   TELEGRAM_TOKEN: string;
   TELEGRAM_CHAT: string;
+  /** Opsional: override URL kirim Telegram (dipakai smoke/mock); default Bot API. */
+  TELEGRAM_SEND_URL?: string;
   FORWARD_TO: string;
 
   // Flag sementara untuk Fase 0. Fase 1 memindahkannya ke tabel `settings`.

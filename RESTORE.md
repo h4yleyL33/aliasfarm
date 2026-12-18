@@ -12,10 +12,15 @@ versi produksi hanya mengganti `--local` menjadi `--remote` (atau memakai
 - Cron harian (`0 4 * * *`) menulis `backup/YYYY-MM-DD.sql` + manifest
   `backup/YYYY-MM-DD.sql.manifest.json` (retensi 30 hari).
 - Payload SQL di R2 **terenkripsi AES-256-GCM** dengan kunci turunan
-  `SHA-256("aliasfarm:vault:v1:" + VAULT_KEY)`. Format objek: 12 byte nonce
+  **HKDF-SHA256** dari `VAULT_KEY` (salt `aliasfarm-backup-v2`, info
+  `aliasfarm-backup-v2`), terpisah dari vault key. Format objek: 12 byte nonce
   pertama, disusul ciphertext + tag GCM 16 byte. `sha256` (objek, manifest
   `files[].sha256`, kolom `backups.sha256`, `customMetadata.sha256`, dan header
   `x-checksum` export) selalu dihitung atas **ciphertext**.
+- Backward compat v1: file lama tanpa `manifest.crypto` (payload JSON/SQL
+  polos) tetap didukung — `backup-check` mengembalikan `encrypted: false` dan
+  teks apa adanya (dekripsi dilewati), drill tetap sukses; `POST /api/import`
+  menerima payload JSON polos v1 (`encrypted: false`) tanpa dekripsi.
 - Manifest JSON tetap plaintext, format `aliasfarm-backup-manifest/v2`, memuat
   `encrypted: true`, `crypto: "aes-256-gcm"`, `nonce_bytes: 12`,
   `files[].sha256` (sha256 ciphertext), `total_bytes`, dan `row_counts` per
@@ -80,7 +85,7 @@ lebih dulu. Verifikasi sha256 ciphertext terhadap manifest/baris `backups`
 Dekripsi manual (VAULT_KEY sama dengan saat backup):
 
 ```bash
-node -e "const c=require('crypto'),f=require('fs');const k=c.createHash('sha256').update('aliasfarm:vault:v1:'+process.env.VAULT_KEY).digest();const b=f.readFileSync('backup.sql');const d=c.createDecipheriv('aes-256-gcm',k,b.subarray(0,12));d.setAuthTag(b.subarray(b.length-16));f.writeFileSync('backup.decrypted.sql',Buffer.concat([d.update(b.subarray(12,b.length-16)),d.final()]));"
+node -e "const c=require('crypto'),f=require('fs');const k=Buffer.from(c.hkdfSync('sha256',Buffer.from(process.env.VAULT_KEY),Buffer.from('aliasfarm-backup-v2'),Buffer.from('aliasfarm-backup-v2'),32));const b=f.readFileSync('backup.sql');const d=c.createDecipheriv('aes-256-gcm',k,b.subarray(0,12));d.setAuthTag(b.subarray(b.length-16));f.writeFileSync('backup.decrypted.sql',Buffer.concat([d.update(b.subarray(12,b.length-16)),d.final()]));"
 ```
 
 Jika tag GCM tidak valid (VAULT_KEY salah atau ciphertext terpotong), perintah
@@ -112,7 +117,8 @@ header `x-checksum` = SHA-256 ciphertext dan `x-export-encrypted: aes-256-gcm`)
 dan kirim body yang sama ke `POST /api/import` dengan header `x-checksum`
 tersebut. Import memverifikasi checksum **sebelum** menulis apa pun lalu
 mendekripsi payload; checksum salah → `422 CHECKSUM_MISMATCH`, ciphertext/tag
-rusak → `422 VALIDATION`, keduanya tanpa menulis satu baris pun. Import
+rusak → `422 DECRYPT_FAILED`, keduanya tanpa menulis satu baris pun. Payload
+JSON polos v1 (tanpa enkripsi) diimpor dengan `encrypted: false`. Import
 idempoten per alias.
 
 ## 4. Verifikasi
@@ -151,10 +157,12 @@ Setelah verifikasi langkah 4 lolos, isi `backups.drill_at`:
 ```bash
 curl.exe -X POST "http://127.0.0.1:8787/api/internal/backup-drill" ^
   -H "Authorization: Bearer <API_KEY>" -H "Content-Type: application/json" ^
-  -d "{\"key\":\"backup/2026-12-18.sql\"}"
+  -d "{\"key\":\"backup/2026-12-18.sql\",\"sha256\":\"<sha256 ciphertext>\"}"
 ```
 
-Respons memuat `drill_at` non-null dan baris `backups` untuk key tersebut
+`sha256` opsional: bila disertakan, server memverifikasinya dengan
+`backups.sha256` sebelum menandai drill dan menolak `422 CHECKSUM_MISMATCH`
+bila berbeda. Respons memuat `drill_at` non-null dan baris `backups` untuk key tersebut
 tersimpan `drill_at = datetime('now')`; event `backup.drill` ikut dicatat.
 
 ## 6. Bersihkan state drill lokal

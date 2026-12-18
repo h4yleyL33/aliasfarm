@@ -39,6 +39,10 @@ const stats = {
   last_chat_authorization: null,
   health_inflight: 0,
   max_health_inflight: 0,
+  telegram_calls: 0,
+  telegram_fail_calls: 0,
+  telegram_fail: false,
+  telegram_payloads: [],
 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -79,8 +83,53 @@ const server = createServer((req, res) => {
       stats.last_chat_authorization = null;
       stats.health_inflight = 0;
       stats.max_health_inflight = 0;
+      stats.telegram_calls = 0;
+      stats.telegram_fail_calls = 0;
+      stats.telegram_fail = false;
+      stats.telegram_payloads = [];
     }
     send(200, { ...stats });
+    return;
+  }
+
+  // Fase 16: kontrol kegagalan Telegram (POST /__telegram_fail {fail:boolean}).
+  if (req.method === 'POST' && url.pathname === '/__telegram_fail') {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      let payload = {};
+      try {
+        payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      } catch {
+        payload = {};
+      }
+      stats.telegram_fail = payload.fail === true;
+      send(200, { telegram_fail: stats.telegram_fail });
+    });
+    return;
+  }
+
+  // Fase 16: mock Telegram Bot API — POST /telegram (atau .../sendMessage).
+  if (req.method === 'POST' && (url.pathname === '/telegram' || url.pathname.endsWith('/sendMessage'))) {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      stats.telegram_calls += 1;
+      let payload = {};
+      try {
+        payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      } catch {
+        payload = {};
+      }
+      stats.telegram_payloads.push(payload);
+      if (stats.telegram_payloads.length > 100) stats.telegram_payloads.shift();
+      if (stats.telegram_fail) {
+        stats.telegram_fail_calls += 1;
+        send(500, { ok: false, description: 'mock telegram failure' });
+        return;
+      }
+      send(200, { ok: true, result: { message_id: stats.telegram_calls } });
+    });
     return;
   }
 

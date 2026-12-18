@@ -13,7 +13,7 @@
  *   `POST /api/import` dengan checksum SHA-256 body di header `x-checksum`.
  */
 import type { Env } from '../env.js';
-import { deriveVaultKey } from '../lib/crypto.js';
+import { deriveBackupKey } from '../lib/crypto.js';
 import { AppError } from '../lib/errors.js';
 import { recordEvent } from '../lib/events.js';
 
@@ -95,6 +95,7 @@ export interface ExportResult {
 export interface ImportResult {
   imported: true;
   checksum: string;
+  encrypted: boolean;
   tables: number;
   rows: number;
   row_counts: Record<string, number>;
@@ -118,10 +119,10 @@ export function exportChecksumOf(bytes: Uint8Array): Promise<string> {
   return sha256Hex(bytes);
 }
 
-/** Kunci enkripsi payload backup/export: AES-GCM dari VAULT_KEY (versi 1). */
+/** Kunci enkripsi payload backup/export: AES-256-GCM via HKDF-SHA256 dari VAULT_KEY. */
 async function backupCryptoKey(env: Env): Promise<CryptoKey> {
   if (!env.VAULT_KEY) throw new AppError('INTERNAL', 'VAULT_KEY belum diset');
-  return deriveVaultKey(env.VAULT_KEY, 1);
+  return deriveBackupKey(env.VAULT_KEY);
 }
 
 /**
@@ -142,7 +143,7 @@ export async function encryptBackupBytes(env: Env, plaintext: Uint8Array): Promi
 
 export async function decryptBackupBytes(env: Env, payload: Uint8Array): Promise<Uint8Array> {
   if (payload.byteLength <= BACKUP_NONCE_BYTES + 16) {
-    throw new AppError('VALIDATION', { field: 'body', reason: 'decrypt_failed' });
+    throw new AppError('DECRYPT_FAILED', { field: 'body', reason: 'too_short' });
   }
   const key = await backupCryptoKey(env);
   const nonce = payload.slice(0, BACKUP_NONCE_BYTES);
@@ -151,7 +152,7 @@ export async function decryptBackupBytes(env: Env, payload: Uint8Array): Promise
     const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, key, cipher);
     return new Uint8Array(plain);
   } catch {
-    throw new AppError('VALIDATION', { field: 'body', reason: 'decrypt_failed' });
+    throw new AppError('DECRYPT_FAILED', { field: 'body', reason: 'gcm_tag' });
   }
 }
 
@@ -343,13 +344,24 @@ export async function runBackup(
   });
 
   // Size guard Fase 15: satu file inc > 5 MB -> event backup.large.
+  // Dedupe: paling banyak satu event backup.large per hari per key backup.
   if (kind === 'inc' && bytes.byteLength > BACKUP_LARGE_BYTES) {
-    await recordEvent(env.DB, 'backup.large', key, {
-      kind,
-      size: bytes.byteLength,
-      threshold: BACKUP_LARGE_BYTES,
-      encrypted: true,
-    });
+    const existing = await env.DB.prepare(
+      `SELECT 1 AS x FROM events
+        WHERE kind = 'backup.large' AND ref = ?
+          AND date(created_at) = date('now')
+        LIMIT 1`,
+    )
+      .bind(key)
+      .first<{ x: number }>();
+    if (!existing) {
+      await recordEvent(env.DB, 'backup.large', key, {
+        kind,
+        size: bytes.byteLength,
+        threshold: BACKUP_LARGE_BYTES,
+        encrypted: true,
+      });
+    }
   }
 
   const row = await env.DB.prepare(
@@ -423,12 +435,26 @@ export async function importExport(
 
   const db = env.DB;
   let parsed: unknown;
-  try {
-    const plain = await decryptBackupBytes(env, bodyBytes);
-    parsed = JSON.parse(new TextDecoder().decode(plain));
-  } catch (error) {
-    if (error instanceof AppError) throw error;
-    throw new AppError('VALIDATION', { field: 'body' });
+  let encrypted = true;
+  // Backward compat v1: payload JSON polos (diawali '{') diimpor tanpa dekripsi.
+  const firstByte = bodyBytes.find((b) => b !== 0x20 && b !== 0x0a && b !== 0x0d && b !== 0x09);
+  if (firstByte === 0x7b) {
+    try {
+      parsed = JSON.parse(new TextDecoder().decode(bodyBytes));
+      encrypted = false;
+    } catch {
+      parsed = undefined;
+    }
+  }
+  if (parsed === undefined) {
+    try {
+      const plain = await decryptBackupBytes(env, bodyBytes);
+      parsed = JSON.parse(new TextDecoder().decode(plain));
+      encrypted = true;
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      throw new AppError('VALIDATION', { field: 'body' });
+    }
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new AppError('VALIDATION', { field: 'body' });
@@ -499,6 +525,7 @@ export async function importExport(
   return {
     imported: true,
     checksum: actual,
+    encrypted,
     tables: Object.keys(tablesInput).length,
     rows: totalRows,
     row_counts: rowCounts,

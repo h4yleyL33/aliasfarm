@@ -226,6 +226,50 @@ Fase 15 (M2 domain pool + policy backup/DR):
 - `domain.mx_ok` dicatat saat domain kembali dipulihkan dan domain otomatis
   dipakai lagi oleh alias baru.
 
+Fase 15 follow-up (backup & v1 compat):
+
+- Kunci backup diturunkan via **HKDF-SHA256** dari `VAULT_KEY` dengan
+  salt/info `aliasfarm-backup-v2` (AES-256-GCM), terpisah dari vault key
+  (`SHA-256("aliasfarm:vault:v1:"+VAULT_KEY)`). Bukti 8 byte awal berbeda
+  dicetak di smoke `[197]`.
+- GCM tag gagal → kode error baru `422 DECRYPT_FAILED` (`detail.reason`
+  `gcm_tag`/`too_short`), menggantikan `VALIDATION`.
+- Backward compat v1: payload JSON polos (diawali `{`) diimpor tanpa
+  dekripsi (`encrypted: false`); file backup tanpa `manifest.crypto` dibaca
+  plaintext oleh `backup-check` (`encrypted: false`) dan drill tetap sukses.
+- Event `backup.large` di-dedupe: maksimal satu per hari per key backup.
+- Drill verifikasi sha256 eksplisit: `POST /api/internal/backup-drill` menerima
+  `sha256` opsional dan mengembalikan `422 CHECKSUM_MISMATCH` bila tidak cocok
+  dengan `backups.sha256`.
+- `POST /api/internal/backup-put {key, text}` (Bearer `API_KEY`) menulis objek
+  mentah ke bucket BACKUP untuk fixture v1/verifikasi.
+
+Fase 16 (M16 alert & insiden):
+
+- Migrasi `013_alerts_m16.sql`: `alerts.error`, `alerts.suppressed_count`,
+  `alerts.attempts`, `alerts.created_at`, indeks `ix_alerts_created`.
+- `src/modules/alerts.ts`: ambang severity dari `settings.alert_min_severity`
+  (`info|warn|crit`, default `warn`); alert di bawah ambang tetap disimpan
+  tetapi tidak dikirim. Dedupe `dedupe_key` 30 menit → tidak menambah baris,
+  `suppressed_count` baris pertama bertambah. `PATCH /api/alerts/:id/silence
+  {minutes}` mengisi `silenced_until` (1–10080 menit). `GET /api/alerts?since=`
+  mengembalikan daftar. `POST /api/alerts {kind, severity, ref?, body?,
+  dedupe_key?}` mencatat alert manual (201; `suppressed`, `suppressed_count`).
+- Cron tiap menit `* * * * *` → `runAlertCron(env)`: memilih alert belum
+  terkirim (`sent_at IS NULL`), tidak disenyapkan (`silenced_until` lewat),
+  memenuhi ambang, `attempts < 5`; kirim Telegram Bot API
+  (`TELEGRAM_TOKEN`/`TELEGRAM_CHAT`, atau `TELEGRAM_SEND_URL` untuk mock).
+  Sukses → `sent_at`; gagal → `error` + `attempts++`, berhenti di 5.
+- `src/modules/incidents.ts`: `POST /api/incidents {title, severity}` membuat
+  insiden (timeline append-only `[{action, at}]`) dan alert `crit`
+  `incident.open`; `PATCH /api/incidents/:id/close` menutup insiden dan
+  menambah timeline `closed`; `GET /api/incidents` (`?open=1` hanya terbuka).
+  Overview dashboard hanya memuat insiden terbuka → banner `#incident-banner`
+  tampil saat insiden terbuka, hilang saat ditutup.
+- `scripts/mock-provider.mjs`: `POST /telegram` (atau `.../sendMessage`)
+  mencatat payload ke `/__stats` (`telegram_calls`, `telegram_payloads`);
+  `POST /__telegram_fail {fail}` untuk mensimulasikan kegagalan (500).
+
 ## Perintah
 
 ```bash
@@ -567,3 +611,15 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
     domain sehat `503 NO_DOMAIN`; domain retired dikecualikan dari pemilihan
     tetapi inbox tetap hidup; (f) `routes :domain` diganti `:id` (nilai tetap
     nama domain). Bukti di `docs/acceptance/F15.md`.
+33. Follow-up Fase 15 + Fase 16 (M16 alert & insiden): (a) kunci backup
+    didekripsi via HKDF-SHA256 (`aliasfarm-backup-v2`, salt=info) sehingga
+    terpisah dari vault key; (b) payload JSON polos v1 diimpor tanpa dekripsi
+    dan file tanpa `manifest.crypto` dibaca plaintext oleh `backup-check`/drill;
+    (c) tag GCM gagal → `422 DECRYPT_FAILED`; (d) `backup.large` dedupe satu
+    per hari per key; (e) drill menerima `sha256` eksplisit → mismatch
+    `422 CHECKSUM_MISMATCH`; (f) `alerts` menambah `error`,
+    `suppressed_count`, `attempts`, `created_at` (migrasi 013); ambang
+    `alert_min_severity`, dedupe 30 menit, silence per-alert, cron tiap menit
+    kirim Telegram max 5 percobaan, insiden membuka alert `crit` + timeline
+    append-only, banner dashboard hanya insiden terbuka. Bukti di
+    `docs/acceptance/F16.md`.
