@@ -3483,6 +3483,7 @@ try {
             for (const line of chunk.split('\n')) {
               if (line.startsWith('event: ')) event = line.slice(7).trim();
               else if (line.startsWith('data: ')) data.push(line.slice(6));
+              else if (line.startsWith(':')) st.events.push({ event: '__comment', data: line.slice(1).trim() });
             }
             st.events.push({ event, data: data.join('\n') });
           }
@@ -3532,6 +3533,30 @@ try {
     const token = decodeURIComponent(f12.sessionPair.slice('af_session='.length));
     expect(/^\d+\.[0-9a-f]{64}$/.test(token), `format token sesi: ${token}`);
     return `salah=${bad.status} benar=${res.status} session_attrs=HttpOnly;SameSite=Strict;Secure;Max-Age=43200 csrf_httponly=false token=<ts>.<hmac64>`;
+  });
+
+  await check('F12 throttle login: 3 gagal cepat (<1000ms); attempt ke-4 gagal >=1000ms; attempt ke-5 sukses >=1000ms + cookie terpasang', async () => {
+    const attempt = async (key) => {
+      const t0 = Date.now();
+      const res = await fetch(`${BASE}/api/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ key }),
+      });
+      const raw = await res.text();
+      return { status: res.status, raw, elapsed: Date.now() - t0, setCookie: res.headers.get('set-cookie') ?? '' };
+    };
+    const a1 = await attempt('kunci-salah-1');
+    const a2 = await attempt('kunci-salah-2');
+    const a3 = await attempt('kunci-salah-3');
+    expect(a1.status === 401 && a2.status === 401 && a3.status === 401, `3 gagal: ${a1.status}/${a2.status}/${a3.status}`);
+    expect(a1.elapsed < 1000 && a2.elapsed < 1000 && a3.elapsed < 1000, `attempt 1-3 harus tanpa delay: ${a1.elapsed}/${a2.elapsed}/${a3.elapsed}ms`);
+    const a4 = await attempt('kunci-salah-4');
+    expect(a4.status === 401 && a4.elapsed >= 1000, `attempt ke-4: ${a4.status} elapsed=${a4.elapsed}ms (harus >= 1000)`);
+    const a5 = await attempt(API_KEY);
+    expect(a5.status === 200 && a5.elapsed >= 1000, `attempt ke-5 sukses: ${a5.status} elapsed=${a5.elapsed}ms (harus >= 1000)`);
+    expect(a5.setCookie.includes('af_session='), `cookie sesi tidak terpasang: ${a5.setCookie.slice(0, 120)}`);
+    return `elapsed=${a1.elapsed}/${a2.elapsed}/${a3.elapsed}/${a4.elapsed}/${a5.elapsed}ms statuses=401,401,401,401,200`;
   });
 
   await check('F12 /monitor tanpa cookie -> 302 /login; dengan cookie -> 200 HTML; /login -> 200', async () => {
@@ -3683,8 +3708,27 @@ try {
     return `tanpa=${no.status} salah=${bad.status} cocok=${ok.status} flags=${JSON.stringify(ok.body.flags)}`;
   });
 
+  await check('F12 route split: cookie valid tanpa x-api-key -> 200 di rute dashboard; cookie saja -> 401 di rute mesin; x-api-key -> 200', async () => {
+    // Rute dashboard: cookie sesi saja, tanpa x-api-key/Bearer -> harus 200.
+    const dash = await fetch(`${BASE}/api/dashboard/accounts`, { headers: { cookie: f12.sessionPair } });
+    const dashRaw = await dash.text();
+    expect(dash.status === 200 && Array.isArray(parseJson(dashRaw)?.accounts), `dashboard tanpa api-key: ${dash.status} ${dashRaw.slice(0, 200)}`);
+    // Rute mesin: cookie sesi saja (tanpa x-api-key) -> harus 401.
+    const machineNoKey = await fetch(`${BASE}/api/accounts`, { headers: { cookie: f12.sessionPair } });
+    const machineNoKeyRaw = await machineNoKey.text();
+    expect(machineNoKey.status === 401 && parseJson(machineNoKeyRaw)?.code === 'UNAUTHORIZED', `mesin dengan cookie saja: ${machineNoKey.status} ${machineNoKeyRaw.slice(0, 200)}`);
+    // Rute mesin dengan x-api-key -> 200.
+    const machineKey = await fetch(`${BASE}/api/accounts`, { headers: { 'x-api-key': API_KEY } });
+    const machineKeyRaw = await machineKey.text();
+    expect(machineKey.status === 200 && Array.isArray(parseJson(machineKeyRaw)?.accounts), `mesin dengan x-api-key: ${machineKey.status} ${machineKeyRaw.slice(0, 200)}`);
+    // Bearer juga tetap diterima di rute mesin.
+    const machineBearer = await fetch(`${BASE}/api/accounts`, { headers: { authorization: `Bearer ${API_KEY}` } });
+    expect(machineBearer.status === 200, `mesin dengan Bearer: ${machineBearer.status}`);
+    return `dashboard=${dash.status} mesin_cookie=${machineNoKey.status} mesin_key=${machineKey.status} mesin_bearer=${machineBearer.status}`;
+  });
+
   await check('F12 editor model_map: buat via sesi+CSRF -> tampil /v1/models; disable -> hilang; tombol test adapter -> 200', async () => {
-    const created = await f12Mutate('/api/model_map', 'POST', {
+    const created = await f12Mutate('/api/dashboard/model_map', 'POST', {
       alias: 'f12-mm/m1',
       provider_slug: 'f12-mm',
       upstream_model: 'mock-1',
@@ -3699,28 +3743,28 @@ try {
     };
     const before = await list();
     expect(before.status === 200 && before.ids.includes('f12-mm/m1'), `sebelum disable: ${JSON.stringify(before)}`);
-    const disabled = await f12Mutate('/api/model_map/f12-mm/m1', 'PATCH', { enabled: false });
+    const disabled = await f12Mutate('/api/dashboard/model_map/f12-mm/m1', 'PATCH', { enabled: false });
     expect(
       disabled.status === 200 && disabled.body?.model?.enabled === false && disabled.body.model.alias === 'f12-mm/m1',
       `disable: ${disabled.status} ${disabled.raw.slice(0, 200)}`,
     );
     const after = await list();
     expect(after.status === 200 && !after.ids.includes('f12-mm/m1'), `setelah disable masih tampil: ${JSON.stringify(after)}`);
-    const apiList = await f12Get('/api/model_map');
+    const apiList = await f12Get('/api/dashboard/model_map');
     const mm = apiList.body?.models?.find((m) => m.alias === 'f12-mm/m1');
     expect(mm && mm.enabled === false, `daftar model_map: ${JSON.stringify(mm)}`);
-    const tested = await f12Mutate('/api/adapters/f12-p/test', 'POST', {});
+    const tested = await f12Mutate('/api/dashboard/adapters/f12-p/test', 'POST', {});
     expect(tested.status === 200 && tested.body?.status === 200, `test adapter: ${tested.status} ${tested.raw.slice(0, 200)}`);
     return `create=${created.status} before_models=${before.ids.includes('f12-mm/m1')} disable=${disabled.status} after_models=${after.ids.includes('f12-mm/m1')} adapter_test=${tested.body.status} ms=${tested.body.ms}`;
   });
 
   await check('F12 daftar akun tanpa password di list; reveal tombol (sesi+CSRF) mengembalikan password', async () => {
-    const list = await f12Get('/api/accounts');
+    const list = await f12Get('/api/dashboard/accounts');
     expect(list.status === 200, `GET accounts: ${list.status}`);
     const acc = list.body?.accounts?.find((a) => a.id === f12.accountId);
     expect(acc, 'akun f12-p aktif tidak dalam list');
     expect(!('password' in acc) && !('password_ct' in acc) && !list.raw.includes('password_ct'), 'password bocor di list');
-    const rev = await f12Mutate(`/api/accounts/${f12.accountId}/reveal?field=password`, 'POST', {});
+    const rev = await f12Mutate(`/api/dashboard/accounts/${f12.accountId}/reveal?field=password`, 'POST', {});
     expect(
       rev.status === 200 && typeof rev.body?.password === 'string' && rev.body.password.length > 0,
       `reveal: ${rev.status} ${rev.raw.slice(0, 200)}`,
@@ -3778,6 +3822,20 @@ try {
     s1.abort();
     s2.abort();
     return `hist=${hist.length} max_rid=${maxHistRid} live_rid=${liveEv.json.rid} live_provider=${liveEv.json.provider_slug} s1_replaced=true s1_ended=true s2_hist=${s2Hist}`;
+  });
+
+  await check('F12 heartbeat SSE: koneksi bertahan 20 detik, >=1 baris ": heartbeat", koneksi tetap hidup', async () => {
+    const s = await openSse(f12.sessionPair);
+    expect(
+      s.res.status === 200 && (s.res.headers.get('content-type') || '').includes('text/event-stream'),
+      `sse heartbeat: ${s.res.status} ${s.res.headers.get('content-type')}`,
+    );
+    await sleep(20000);
+    const hb = s.events.filter((e) => e.event === '__comment' && e.data === 'heartbeat');
+    expect(hb.length >= 1, `heartbeat count=${hb.length} (harus >= 1 dalam 20 detik)`);
+    expect(!s.ended && !s.error, `koneksi harus tetap hidup: ended=${s.ended} error=${s.error}`);
+    s.abort();
+    return `heartbeat=${hb.length} alive=true waited_ms=20000 interval=15000`;
   });
 
   stopMock(mockChild);

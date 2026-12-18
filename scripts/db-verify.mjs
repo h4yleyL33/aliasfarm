@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const D1_DIR = join(ROOT, '.wrangler', 'state', 'v3', 'd1', 'miniflare-D1DatabaseObject');
-const EXPECTED_TABLES = 27;
+const EXPECTED_TABLES = 28;
 
 const failures = [];
 const line = (text = '') => console.log(text);
@@ -135,6 +135,21 @@ for (const required of ['ux_accounts_persona', 'idx_accounts_pick', 'idx_account
   line(
     `cek kolom client_keys.refilled_at -> ${refilledAt && refilledAt.type === 'TEXT' ? 'ADA (TEXT)' : fail('client_keys.refilled_at', JSON.stringify(refilledAt ?? null))}`,
   );
+}
+
+// Fase 12 closure: tabel login_failures (throttle login dashboard).
+{
+  const cols = db.prepare('PRAGMA table_info(login_failures)').all();
+  const byName = Object.fromEntries(cols.map((c) => [c.name, c]));
+  const ip = byName.ip;
+  const ts = byName.ts;
+  const idx = db
+    .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_login_failures_ip_ts'")
+    .all();
+  line(
+    `cek tabel login_failures -> ${ip && ip.type === 'TEXT' && ip.notnull === 1 && ts && ts.type === 'INTEGER' && ts.notnull === 1 ? 'ADA (ip TEXT NOT NULL, ts INTEGER NOT NULL)' : fail('login_failures', JSON.stringify(cols))}`,
+  );
+  line(`cek index idx_login_failures_ip_ts -> ${idx.length === 1 ? 'ADA' : fail('idx_login_failures_ip_ts', 'tidak ada')}`);
 }
 
 // ---------- D. seed idempoten ----------

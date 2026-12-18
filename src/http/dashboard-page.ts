@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Halaman dashboard M15 (Fase 12): HTML + CSS + JS inline, tanpa framework
  * dan tanpa CDN. Semua permintaan data memakai cookie sesi (API_KEY turunan);
  * mutasi menambahkan header `x-csrf` dari cookie `af_csrf`.
@@ -317,7 +317,7 @@ export function monitorPageHtml(): string {
       var btn = el('button', { type: 'button', class: 'ghost' }, 'Reveal');
       var out = el('span', { class: 'mono', id: 'reveal-' + a.id }, '');
       btn.addEventListener('click', function () {
-        api('/api/accounts/' + a.id + '/reveal?field=password', { method: 'POST' }).then(function (data) {
+        api('/api/dashboard/accounts/' + a.id + '/reveal?field=password', { method: 'POST' }).then(function (data) {
           out.textContent = data.password || '(kosong)';
         }).catch(function (e) { out.textContent = 'gagal: ' + e.message; });
       });
@@ -343,7 +343,7 @@ export function monitorPageHtml(): string {
       var toggle = el('button', { type: 'button', class: 'ghost' }, m.enabled ? 'Disable' : 'Enable');
       toggle.addEventListener('click', function () {
         var parts = m.alias.split('/');
-        api('/api/model_map/' + encodeURIComponent(m.provider_slug) + '/' + encodeURIComponent(parts[1] || ''), { method: 'PATCH', body: { enabled: !m.enabled } })
+        api('/api/dashboard/model_map/' + encodeURIComponent(m.provider_slug) + '/' + encodeURIComponent(parts[1] || ''), { method: 'PATCH', body: { enabled: !m.enabled } })
           .then(refresh).catch(function (e) { alert('Gagal ubah model: ' + e.message); });
       });
       wrap.appendChild(toggle); tdA.appendChild(wrap); tr.appendChild(tdA);
@@ -364,19 +364,19 @@ export function monitorPageHtml(): string {
       var tdA = el('td'); var wrap = el('div', { class: 'row-actions' });
       var save = el('button', { type: 'button', class: 'ghost' }, 'Simpan');
       save.addEventListener('click', function () {
-        api('/api/adapters/' + encodeURIComponent(a.provider_slug), { method: 'PATCH', body: { base_url: baseInput.value } })
+        api('/api/dashboard/adapters/' + encodeURIComponent(a.provider_slug), { method: 'PATCH', body: { base_url: baseInput.value } })
           .then(refresh).catch(function (e) { alert('Gagal simpan adapter: ' + e.message); });
       });
       var test = el('button', { type: 'button' }, 'Test');
       test.addEventListener('click', function () {
         test.disabled = true;
-        api('/api/adapters/' + encodeURIComponent(a.provider_slug) + '/test', { method: 'POST' })
+        api('/api/dashboard/adapters/' + encodeURIComponent(a.provider_slug) + '/test', { method: 'POST' })
           .then(function (data) { alert('Test ' + a.provider_slug + ': status=' + data.status + ' ms=' + data.ms); return refresh(); })
           .catch(function (e) { alert('Gagal test: ' + e.message); test.disabled = false; });
       });
       var toggle = el('button', { type: 'button', class: 'ghost' }, a.enabled ? 'Disable' : 'Enable');
       toggle.addEventListener('click', function () {
-        api('/api/adapters/' + encodeURIComponent(a.provider_slug), { method: 'PATCH', body: { enabled: !a.enabled } })
+        api('/api/dashboard/adapters/' + encodeURIComponent(a.provider_slug), { method: 'PATCH', body: { enabled: !a.enabled } })
           .then(refresh).catch(function (e) { alert('Gagal ubah adapter: ' + e.message); });
       });
       wrap.appendChild(save); wrap.appendChild(test); wrap.appendChild(toggle); tdA.appendChild(wrap); tr.appendChild(tdA);
@@ -387,9 +387,9 @@ export function monitorPageHtml(): string {
   function refresh() {
     return Promise.all([
       api('/api/dashboard/overview'),
-      api('/api/accounts'),
-      api('/api/model_map'),
-      api('/api/adapters')
+      api('/api/dashboard/accounts'),
+      api('/api/dashboard/model_map'),
+      api('/api/dashboard/adapters')
     ]).then(function (res) {
       renderOverview(res[0]);
       state.accounts = res[1].accounts || [];
@@ -403,7 +403,7 @@ export function monitorPageHtml(): string {
 
   document.getElementById('mm-form').addEventListener('submit', function (ev) {
     ev.preventDefault();
-    api('/api/model_map', { method: 'POST', body: {
+    api('/api/dashboard/model_map', { method: 'POST', body: {
       alias: document.getElementById('mm-alias').value.trim(),
       provider_slug: document.getElementById('mm-provider').value.trim(),
       upstream_model: document.getElementById('mm-upstream').value.trim(),
@@ -422,7 +422,7 @@ export function monitorPageHtml(): string {
     };
     var name = document.getElementById('ad-authname').value.trim();
     if (name) body.auth_name = name;
-    api('/api/adapters', { method: 'POST', body: body }).then(function () { ev.target.reset(); return refresh(); })
+    api('/api/dashboard/adapters', { method: 'POST', body: body }).then(function () { ev.target.reset(); return refresh(); })
       .catch(function (e) { alert('Gagal tambah adapter: ' + e.message); });
   });
 

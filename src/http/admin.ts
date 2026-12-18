@@ -1,8 +1,8 @@
-import { Hono } from 'hono';
-import { deleteCookie, getCookie } from 'hono/cookie';
+import { Hono, type Context, type MiddlewareHandler } from 'hono';
+import { getCookie } from 'hono/cookie';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { Env } from '../env.js';
-import { bearerMatches, timingSafeEqual } from '../lib/secure.js';
+import { bearerToken, timingSafeEqual } from '../lib/secure.js';
 import {
   CSRF_COOKIE,
   SESSION_COOKIE,
@@ -107,12 +107,7 @@ import {
   updateModelMap,
   type ModelTier,
 } from '../modules/model-map.js';
-import {
-  getOverview,
-  openRequestStream,
-  setFlags,
-  type FlagsPatch,
-} from '../modules/dashboard.js';
+import { getOverview, setFlags, type FlagsPatch } from '../modules/dashboard.js';
 import { probeAccountNow } from '../modules/probes.js';
 import { listCircuits, resetCircuit } from '../modules/circuits.js';
 import { clearCache } from '../modules/cache.js';
@@ -133,22 +128,39 @@ export type AppEnv = {
 };
 
 /**
- * Admin API. Semua rute di sini wajib `API_KEY`.
- * Rute yang belum diimplementasikan jatuh ke fallback 404 NOT_FOUND.
+ * Admin API — RUTE MESIN. Semua rute di sini wajib `API_KEY` lewat header
+ * `x-api-key: <API_KEY>` atau `Authorization: Bearer <API_KEY>` (keduanya
+ * dibandingkan waktu-konstan). Cookie sesi dashboard TIDAK diterima di rute
+ * mesin; cookie hanya sah di rute dashboard (app `dashboard` di bawah).
  * Semua kegagalan input menjadi VALIDATION dengan `detail.field`.
  */
 export const admin = new Hono<AppEnv>();
 
 /**
- * Auth admin: Bearer API_KEY (klien) atau cookie sesi dashboard.
- * Sesi dashboard yang melakukan mutasi wajib menyertakan `x-csrf` yang cocok
- * dengan cookie `af_csrf` (Bearer API_KEY tidak perlu CSRF).
+ * Auth rute mesin: `x-api-key` atau Bearer, keduanya wajib cocok dengan
+ * `API_KEY`. Cookie sesi ditolak (401) supaya automasi dan operator manusia
+ * tidak tercampur.
  */
 admin.use('*', async (c, next) => {
-  if (await bearerMatches(c.req.header('authorization'), c.env.API_KEY)) {
-    await next();
-    return;
+  const headerKey = c.req.header('x-api-key');
+  const token =
+    headerKey !== undefined && headerKey.length > 0
+      ? headerKey
+      : bearerToken(c.req.header('authorization'));
+  if (!token || !(await timingSafeEqual(token, c.env.API_KEY))) {
+    throw new AppError('UNAUTHORIZED');
   }
+  await next();
+});
+
+/**
+ * Dashboard API — RUTE DASHBOARD. Hanya cookie sesi `af_session` yang valid
+ * (hasil `POST /api/login`); header `x-api-key`/Bearer tidak diterima. Mutasi
+ * (non-GET/HEAD/OPTIONS) wajib `x-csrf` yang cocok dengan cookie `af_csrf`
+ * (403 FORBIDDEN bila tidak). Middleware ini juga dipakai rute `/api/logout`
+ * dan `/api/stream` di router.ts.
+ */
+export const dashboardAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   const token = getCookie(c, SESSION_COOKIE);
   if (!(await verifySessionToken(c.env.API_KEY, token))) {
     throw new AppError('UNAUTHORIZED');
@@ -162,7 +174,11 @@ admin.use('*', async (c, next) => {
     }
   }
   await next();
-});
+};
+
+export const dashboard = new Hono<AppEnv>();
+
+dashboard.use('*', dashboardAuth);
 
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const URL_RE = /^https?:\/\/[^\s]+$/i;
@@ -179,6 +195,139 @@ function ensureDatetime(field: string, value: string | null | undefined): void {
   if (value.length === 0 || !DATETIME_RE.test(value)) {
     throw new AppError('VALIDATION', { field });
   }
+}
+
+// ---------- Handler bersama: rute mesin & dashboard (Fase 12 closure) ----------
+// Satu sumber kebenaran untuk operasi yang dipakai kedua app, supaya validasi
+// dan bentuk respons tidak pernah berbeda antara rute mesin dan dashboard.
+
+async function accountsListHandler(c: Context<AppEnv>): Promise<Response> {
+  const rows = await listAccounts(c.env.DB);
+  const accounts = rows.map(toPublicAccount);
+  return c.json({ accounts, count: accounts.length });
+}
+
+async function accountRevealHandler(c: Context<AppEnv>): Promise<Response> {
+  const id = requireIntParam(c.req.param('id'));
+  const field = (c.req.query('field') ?? 'password').toLowerCase();
+  if (field !== 'password' && field !== 'totp' && field !== 'backup_codes') {
+    throw new AppError('VALIDATION', { field: 'field' });
+  }
+  const secrets = await revealAccountSecrets(c.env, id, field);
+  return c.json({ id, ...secrets });
+}
+
+async function modelMapListHandler(c: Context<AppEnv>): Promise<Response> {
+  const rows = await listModelMap(c.env.DB);
+  const models = rows.map(toPublicModelMap);
+  return c.json({ models, count: models.length });
+}
+
+async function modelMapCreateHandler(c: Context<AppEnv>): Promise<Response> {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const alias = requireString(body, 'alias', { min: 3, max: 120 });
+  const providerSlug = requireString(body, 'provider_slug', { min: 1, max: 40 }).toLowerCase();
+  if (!SLUG_RE.test(providerSlug)) throw new AppError('VALIDATION', { field: 'provider_slug' });
+  const upstreamModel = requireString(body, 'upstream_model', { min: 1, max: 200 });
+  const tier = optionalEnum(body, 'tier', MODEL_TIERS) ?? 'standard';
+  const cacheTtl = optionalInt(body, 'cache_ttl', { min: 0, max: 86400 }) ?? 0;
+  const model = await createModelMap(c.env.DB, {
+    alias,
+    provider_slug: providerSlug,
+    upstream_model: upstreamModel,
+    tier: tier as ModelTier,
+    cache_ttl: cacheTtl,
+  });
+  return c.json({ model }, 201 as ContentfulStatusCode);
+}
+
+async function modelMapPatchHandler(c: Context<AppEnv>): Promise<Response> {
+  const provider = (c.req.param('provider') ?? '').toLowerCase();
+  const model = c.req.param('model') ?? '';
+  if (!SLUG_RE.test(provider) || model.length === 0 || model.length > 80) {
+    throw new AppError('VALIDATION', { field: 'alias' });
+  }
+  const body = readJsonObject(c.get('bodyBytes'));
+  const enabled = optionalBool(body, 'enabled');
+  const upstreamRaw = optionalString(body, 'upstream_model', { min: 1, max: 200 });
+  if (upstreamRaw === null) throw new AppError('VALIDATION', { field: 'upstream_model' });
+  const upstreamModel = upstreamRaw;
+  const tier = optionalEnum(body, 'tier', MODEL_TIERS);
+  const cacheTtl = optionalInt(body, 'cache_ttl', { min: 0, max: 86400 });
+  if (enabled === undefined && upstreamModel === undefined && tier === undefined && cacheTtl === undefined) {
+    throw new AppError('VALIDATION', { field: 'body' });
+  }
+  const updated = await updateModelMap(c.env.DB, `${provider}/${model}`, {
+    enabled,
+    upstream_model: upstreamModel,
+    tier: tier as ModelTier | undefined,
+    cache_ttl: cacheTtl,
+  });
+  return c.json({ model: updated });
+}
+
+async function adaptersListHandler(c: Context<AppEnv>): Promise<Response> {
+  const rows = await listAdapters(c.env.DB);
+  const adapters = rows.map(toPublicAdapter);
+  return c.json({ adapters, count: adapters.length });
+}
+
+async function adaptersCreateHandler(c: Context<AppEnv>): Promise<Response> {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const providerSlug = requireString(body, 'provider_slug', { min: 1, max: 40 }).toLowerCase();
+  if (!SLUG_RE.test(providerSlug)) throw new AppError('VALIDATION', { field: 'provider_slug' });
+  const fields = readAdapterFields(body, true);
+  const style = fields.auth_style as AuthStyle;
+  const authName = fields.auth_name ?? null;
+  if ((style === 'header' || style === 'query') && (authName === null || authName.length === 0)) {
+    throw new AppError('VALIDATION', { field: 'auth_name' });
+  }
+  try {
+    const adapter = await createAdapter(c.env.DB, {
+      provider_slug: providerSlug,
+      base_url: fields.base_url as string,
+      auth_style: style,
+      auth_name: authName,
+      extra_headers: fields.extra_headers ?? null,
+      stream_style: fields.stream_style ?? null,
+      timeout_ms: fields.timeout_ms as number,
+      enabled: fields.enabled ?? false,
+      notes: fields.notes ?? null,
+    });
+    return c.json({ adapter }, 201 as ContentfulStatusCode);
+  } catch (error) {
+    if (error instanceof AppError && error.code === 'NEED_TEST') {
+      throw new AppError('NEED_TEST', { field: 'enabled' });
+    }
+    throw error;
+  }
+}
+
+async function adaptersPatchHandler(c: Context<AppEnv>): Promise<Response> {
+  const slug = (c.req.param('slug') ?? '').toLowerCase();
+  if (!SLUG_RE.test(slug)) throw new AppError('VALIDATION', { field: 'slug' });
+  const existing = await getAdapter(c.env.DB, slug);
+  if (!existing) throw new AppError('NOT_FOUND');
+  const body = readJsonObject(c.get('bodyBytes'));
+  const patch = readAdapterFields(body, false);
+  const adapter = await updateAdapter(c.env.DB, slug, patch);
+  if (!adapter) throw new AppError('NOT_FOUND');
+  return c.json({ adapter });
+}
+
+async function adaptersTestHandler(c: Context<AppEnv>): Promise<Response> {
+  const slug = (c.req.param('slug') ?? '').toLowerCase();
+  if (!SLUG_RE.test(slug)) throw new AppError('VALIDATION', { field: 'slug' });
+  const tested = await testAdapter(c.env.DB, slug);
+  if (!tested) throw new AppError('NOT_FOUND');
+  return c.json({
+    adapter: {
+      provider_slug: tested.adapter.provider_slug,
+      last_test_at: tested.adapter.last_test_at,
+      last_test_status: tested.adapter.last_test_status,
+    },
+    ...tested.result,
+  });
 }
 
 // ---------- M1: personas ----------
@@ -250,11 +399,7 @@ admin.delete('/personas/:id', async (c) => {
 
 // ---------- M5/M8: accounts ----------
 
-admin.get('/accounts', async (c) => {
-  const rows = await listAccounts(c.env.DB);
-  const accounts = rows.map(toPublicAccount);
-  return c.json({ accounts, count: accounts.length });
-});
+admin.get('/accounts', (c) => accountsListHandler(c));
 
 // Harus sebelum `/accounts/:id` supaya "eligible" tidak dianggap id.
 admin.get('/accounts/eligible', async (c) => {
@@ -376,15 +521,7 @@ admin.post('/accounts/:id/transition', async (c) => {
   return c.json({ account: result.account, from: result.from, to: result.to });
 });
 
-admin.post('/accounts/:id/reveal', async (c) => {
-  const id = requireIntParam(c.req.param('id'));
-  const field = (c.req.query('field') ?? 'password').toLowerCase();
-  if (field !== 'password' && field !== 'totp' && field !== 'backup_codes') {
-    throw new AppError('VALIDATION', { field: 'field' });
-  }
-  const secrets = await revealAccountSecrets(c.env, id, field);
-  return c.json({ id, ...secrets });
-});
+admin.post('/accounts/:id/reveal', (c) => accountRevealHandler(c));
 
 admin.post('/accounts/:id/verify-totp', async (c) => {
   const id = requireIntParam(c.req.param('id'));
@@ -680,42 +817,9 @@ function readAdapterFields(body: Json, forCreate: boolean): AdapterPatch {
   return out;
 }
 
-admin.get('/adapters', async (c) => {
-  const rows = await listAdapters(c.env.DB);
-  const adapters = rows.map(toPublicAdapter);
-  return c.json({ adapters, count: adapters.length });
-});
+admin.get('/adapters', (c) => adaptersListHandler(c));
 
-admin.post('/adapters', async (c) => {
-  const body = readJsonObject(c.get('bodyBytes'));
-  const providerSlug = requireString(body, 'provider_slug', { min: 1, max: 40 }).toLowerCase();
-  if (!SLUG_RE.test(providerSlug)) throw new AppError('VALIDATION', { field: 'provider_slug' });
-  const fields = readAdapterFields(body, true);
-  const style = fields.auth_style as AuthStyle;
-  const authName = fields.auth_name ?? null;
-  if ((style === 'header' || style === 'query') && (authName === null || authName.length === 0)) {
-    throw new AppError('VALIDATION', { field: 'auth_name' });
-  }
-  try {
-    const adapter = await createAdapter(c.env.DB, {
-      provider_slug: providerSlug,
-      base_url: fields.base_url as string,
-      auth_style: style,
-      auth_name: authName,
-      extra_headers: fields.extra_headers ?? null,
-      stream_style: fields.stream_style ?? null,
-      timeout_ms: fields.timeout_ms as number,
-      enabled: fields.enabled ?? false,
-      notes: fields.notes ?? null,
-    });
-    return c.json({ adapter }, 201 as ContentfulStatusCode);
-  } catch (error) {
-    if (error instanceof AppError && error.code === 'NEED_TEST') {
-      throw new AppError('NEED_TEST', { field: 'enabled' });
-    }
-    throw error;
-  }
-});
+admin.post('/adapters', (c) => adaptersCreateHandler(c));
 
 admin.get('/adapters/:slug', async (c) => {
   const slug = c.req.param('slug').toLowerCase();
@@ -725,17 +829,7 @@ admin.get('/adapters/:slug', async (c) => {
   return c.json({ adapter: toPublicAdapter(row) });
 });
 
-admin.patch('/adapters/:slug', async (c) => {
-  const slug = c.req.param('slug').toLowerCase();
-  if (!SLUG_RE.test(slug)) throw new AppError('VALIDATION', { field: 'slug' });
-  const existing = await getAdapter(c.env.DB, slug);
-  if (!existing) throw new AppError('NOT_FOUND');
-  const body = readJsonObject(c.get('bodyBytes'));
-  const patch = readAdapterFields(body, false);
-  const adapter = await updateAdapter(c.env.DB, slug, patch);
-  if (!adapter) throw new AppError('NOT_FOUND');
-  return c.json({ adapter });
-});
+admin.patch('/adapters/:slug', (c) => adaptersPatchHandler(c));
 
 admin.delete('/adapters/:slug', async (c) => {
   const slug = c.req.param('slug').toLowerCase();
@@ -747,63 +841,14 @@ admin.delete('/adapters/:slug', async (c) => {
 });
 
 /** Kirim satu request minimal ke upstream; selalu 200 dengan hasil tes. */
-admin.post('/adapters/:slug/test', async (c) => {
-  const slug = c.req.param('slug').toLowerCase();
-  if (!SLUG_RE.test(slug)) throw new AppError('VALIDATION', { field: 'slug' });
-  const tested = await testAdapter(c.env.DB, slug);
-  if (!tested) throw new AppError('NOT_FOUND');
-  return c.json({ adapter: { provider_slug: tested.adapter.provider_slug, last_test_at: tested.adapter.last_test_at, last_test_status: tested.adapter.last_test_status }, ...tested.result });
-});
+admin.post('/adapters/:slug/test', (c) => adaptersTestHandler(c));
 
-admin.post('/model_map', async (c) => {
-  const body = readJsonObject(c.get('bodyBytes'));
-  const alias = requireString(body, 'alias', { min: 3, max: 120 });
-  const providerSlug = requireString(body, 'provider_slug', { min: 1, max: 40 }).toLowerCase();
-  if (!SLUG_RE.test(providerSlug)) throw new AppError('VALIDATION', { field: 'provider_slug' });
-  const upstreamModel = requireString(body, 'upstream_model', { min: 1, max: 200 });
-  const tier = optionalEnum(body, 'tier', MODEL_TIERS) ?? 'standard';
-  const cacheTtl = optionalInt(body, 'cache_ttl', { min: 0, max: 86400 }) ?? 0;
-  const model = await createModelMap(c.env.DB, {
-    alias,
-    provider_slug: providerSlug,
-    upstream_model: upstreamModel,
-    tier: tier as ModelTier,
-    cache_ttl: cacheTtl,
-  });
-  return c.json({ model }, 201 as ContentfulStatusCode);
-});
+admin.post('/model_map', (c) => modelMapCreateHandler(c));
 
-admin.get('/model_map', async (c) => {
-  const rows = await listModelMap(c.env.DB);
-  const models = rows.map(toPublicModelMap);
-  return c.json({ models, count: models.length });
-});
+admin.get('/model_map', (c) => modelMapListHandler(c));
 
 /** M15: editor model_map — ubah enabled / upstream_model / tier / cache_ttl. */
-admin.patch('/model_map/:provider/:model', async (c) => {
-  const provider = c.req.param('provider').toLowerCase();
-  const model = c.req.param('model');
-  if (!SLUG_RE.test(provider) || model.length === 0 || model.length > 80) {
-    throw new AppError('VALIDATION', { field: 'alias' });
-  }
-  const body = readJsonObject(c.get('bodyBytes'));
-  const enabled = optionalBool(body, 'enabled');
-  const upstreamRaw = optionalString(body, 'upstream_model', { min: 1, max: 200 });
-  if (upstreamRaw === null) throw new AppError('VALIDATION', { field: 'upstream_model' });
-  const upstreamModel = upstreamRaw;
-  const tier = optionalEnum(body, 'tier', MODEL_TIERS);
-  const cacheTtl = optionalInt(body, 'cache_ttl', { min: 0, max: 86400 });
-  if (enabled === undefined && upstreamModel === undefined && tier === undefined && cacheTtl === undefined) {
-    throw new AppError('VALIDATION', { field: 'body' });
-  }
-  const updated = await updateModelMap(c.env.DB, `${provider}/${model}`, {
-    enabled,
-    upstream_model: upstreamModel,
-    tier: tier as ModelTier | undefined,
-    cache_ttl: cacheTtl,
-  });
-  return c.json({ model: updated });
-});
+admin.patch('/model_map/:provider/:model', (c) => modelMapPatchHandler(c));
 
 // ---------- M14/M15: circuit breaker & cache (Fase 9) ----------
 
@@ -895,18 +940,14 @@ admin.delete('/client_keys/:key', async (c) => {
 });
 
 // ---------- M15: dashboard (Fase 12) ----------
+// Rute dashboard hanya ada di app `dashboard` (cookie-only + CSRF). `/logout`
+// dan `/stream` didaftarkan di router.ts dengan `dashboardAuth`.
 
-admin.post('/logout', (c) => {
-  deleteCookie(c, SESSION_COOKIE, { path: '/' });
-  deleteCookie(c, CSRF_COOKIE, { path: '/' });
-  return c.json({ ok: true });
-});
-
-admin.get('/dashboard/overview', async (c) => {
+dashboard.get('/overview', async (c) => {
   return c.json(await getOverview(c.env.DB));
 });
 
-admin.patch('/dashboard/flags', async (c) => {
+dashboard.patch('/flags', async (c) => {
   const body = readJsonObject(c.get('bodyBytes'));
   const patch: FlagsPatch = {};
   for (const key of ['router_enabled', 'purge_enabled', 'maintenance'] as const) {
@@ -917,11 +958,23 @@ admin.patch('/dashboard/flags', async (c) => {
   return c.json({ flags });
 });
 
-/** SSE: 50 request terakhir lalu aliran langsung; 1 koneksi per sesi. */
-admin.get('/stream', (c) => {
-  const key = getCookie(c, SESSION_COOKIE) ?? 'bearer';
-  return openRequestStream(c.env.DB, key, c.req.raw.signal);
-});
+dashboard.get('/accounts', (c) => accountsListHandler(c));
+
+dashboard.post('/accounts/:id/reveal', (c) => accountRevealHandler(c));
+
+dashboard.get('/model_map', (c) => modelMapListHandler(c));
+
+dashboard.post('/model_map', (c) => modelMapCreateHandler(c));
+
+dashboard.patch('/model_map/:provider/:model', (c) => modelMapPatchHandler(c));
+
+dashboard.get('/adapters', (c) => adaptersListHandler(c));
+
+dashboard.post('/adapters', (c) => adaptersCreateHandler(c));
+
+dashboard.patch('/adapters/:slug', (c) => adaptersPatchHandler(c));
+
+dashboard.post('/adapters/:slug/test', (c) => adaptersTestHandler(c));
 
 admin.all('*', () => {
   throw new AppError('NOT_FOUND');

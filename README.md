@@ -100,22 +100,38 @@ numerik. `providers.daily_cap` berlaku juga untuk `ROUTER_KEY`: bila
 `model_allow` (tetapi tetap kena `providers.daily_cap`). Cron `0 0 * * *`
 mengembalikan token ke `min(daily_cap,5)` dan me-nol-kan `used_today` key + akun.
 
-Fase 12 (M15 dashboard): `POST /api/login {key}` (dibandingkan timing-safe
-dengan `API_KEY`) → 200 + cookie sesi `af_session` (`HttpOnly`,
-`SameSite=Strict`, `Secure`, `Max-Age=43200`, nilai `HMAC(API_KEY,"sess"+ts)`)
-dan cookie CSRF `af_csrf` (non-HttpOnly); key salah → 401. `/login` dan
-`/monitor` adalah HTML inline tanpa framework/CDN; `/monitor` tanpa cookie sesi
-→ 302 `/login`. Mutasi berbasis sesi wajib header `x-csrf` yang cocok dengan
-cookie `af_csrf` (selain itu 403 `FORBIDDEN`); Bearer `API_KEY` tidak perlu CSRF.
-`GET /api/dashboard/overview` mengembalikan kartu per provider (p50/p95 1 jam,
-error rate, jumlah cooling, sisa kuota agregat), failover (`attempt>1` hari ini),
-token 30 hari, flag kill switch, dan daftar insiden; `PATCH /api/dashboard/flags`
-mengubah `router_enabled`, `purge_enabled`, `maintenance`; `GET /api/stream` SSE
-(50 request terakhir lalu live, heartbeat 15 detik, maksimal 1 koneksi per sesi —
-koneksi lama menerima `event: replaced` lalu ditutup). Halaman monitor memuat
-editor `model_map` (toggle `PATCH /api/model_map/:provider/:model`) + tombol test
-adapter, bar kuota per akun + hitung mundur cooldown, tombol reveal password
-(password tidak pernah dirender di daftar), dan `POST /api/logout`.
+Fase 12 (M15 dashboard): ada **dua kelas auth yang tidak saling menembus**:
+
+- **Aplikasi mesin** (`x-api-key: <API_KEY>` atau `Authorization: Bearer <API_KEY>`):
+  `/api/accounts*`, `/api/model_map*`, `/api/adapters*`, `/api/alias*`,
+  `/api/providers*`, `/api/domains*`, `/api/personas*`, `/api/client_keys*`,
+  `/api/circuits*`, `/api/cache*`, `/api/vault*`, `/api/parsers*`, `/api/otp*`,
+  `/api/migrations*`, `/api/purge` (Fase 13). Cookie sesi saja **tidak** diterima
+  di rute mesin (401 `UNAUTHORIZED`); API_KEY mesin tidak perlu CSRF.
+- **Aplikasi dashboard** (hanya cookie sesi `af_session`; `x-api-key` tidak
+  diterima): `GET /api/dashboard/overview`, `PATCH /api/dashboard/flags`,
+  `GET /api/dashboard/accounts`, `POST /api/dashboard/accounts/:id/reveal`,
+  `/api/dashboard/model_map*`, `/api/dashboard/adapters*`, `GET /api/stream`,
+  `POST /api/logout`. Mutasi berbasis sesi wajib header `x-csrf` yang cocok
+  dengan cookie `af_csrf` (selain itu 403 `FORBIDDEN`).
+
+`POST /api/login {key}` (dibandingkan timing-safe dengan `API_KEY`) → 200 +
+cookie sesi `af_session` (`HttpOnly`, `SameSite=Strict`, `Secure`,
+`Max-Age=43200`, nilai `HMAC(API_KEY,"sess"+ts)`) dan cookie CSRF `af_csrf`
+(non-HttpOnly); key salah → 401. Throttle: 3 kegagalan dalam 60 detik dari IP
+yang sama (`cf-connecting-ip` / `x-forwarded-for`, tabel `login_failures`)
+memicu delay 1 detik untuk setiap attempt berikutnya; sukses membersihkan
+riwayat IP. `/login` dan `/monitor` adalah HTML inline tanpa framework/CDN;
+`/monitor` tanpa cookie sesi → 302 `/login`. `GET /api/dashboard/overview`
+mengembalikan kartu per provider (p50/p95 1 jam, error rate, jumlah cooling,
+sisa kuota agregat), failover (`attempt>1` hari ini), token 30 hari, flag kill
+switch, dan daftar insiden; `PATCH /api/dashboard/flags` mengubah
+`router_enabled`, `purge_enabled`, `maintenance`; `GET /api/stream` SSE (50
+request terakhir lalu live, heartbeat `: heartbeat` tiap 15 detik, maksimal 1
+koneksi per sesi — koneksi lama menerima `event: replaced` lalu ditutup).
+Halaman monitor memuat editor `model_map` + tombol test adapter, bar kuota per
+akun + hitung mundur cooldown, tombol reveal password (password tidak pernah
+dirender di daftar), dan `POST /api/logout`.
 
 ## Perintah
 
@@ -136,8 +152,8 @@ npm run deploy             # wrangler deploy
 src/
   index.ts          # Hono app + export { fetch, email, scheduled }
   env.ts            # typing Bindings & Secrets
-  http/router.ts    # urutan auth: /api/health publik -> /api/* API_KEY -> /v1/* client key
-  http/admin.ts     # /api/*  (Fase 2–6: accounts, lifecycle, eligible, personas, providers, domains, alias, parsers, otp, adapters, model_map)
+  http/router.ts    # auth: /api/health publik, /api/login publik+throttle, /api/logout+/api/stream+/api/dashboard/* cookie-only, /api/* mesin (x-api-key/Bearer), /v1/* client key
+  http/admin.ts     # app `admin` (rute mesin x-api-key/Bearer) + app `dashboard` (cookie-only + CSRF) (Fase 2–6, M15)
   http/gateway.ts   # /v1/*   (Fase 6/F11: auth client key/ROUTER_KEY; Fase 8: ROUTER_OFF/MAINTENANCE; Fase 11: scope models/chat)
   http/dashboard-page.ts # M15: HTML inline /login & /monitor (tanpa framework/CDN)
   lib/session.ts    # M15: token sesi HMAC(API_KEY,"sess"+ts), cookie af_session/af_csrf, CSRF
@@ -389,15 +405,18 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
 29. Fase 11 closure + Fase 12 (M15) menambah migrasi `009_client_key_tokens_int.sql`
     (rebuild tabel `client_keys` agar `tokens INTEGER NOT NULL DEFAULT 0`; nilai
     pecahan lama di-floor) dan berkas `src/lib/session.ts`,
-    `src/modules/dashboard.ts`, `src/http/dashboard-page.ts`. Auth admin menerima
-    `Authorization: Bearer API_KEY` (tanpa CSRF; kompatibel dengan tes lama) atau
-    cookie sesi `af_session`; mutasi berbasis sesi wajib `x-csrf` == cookie
-    `af_csrf`. Sesi stateless di cookie (`HMAC(API_KEY,"sess"+ts)`, TTL 12 jam,
-    `Secure` â€” di `wrangler dev` lokal atribut tetap dikirim dan dicek lewat
-    header `Set-Cookie`). SSE memakai polling D1 tiap 1 detik di dalam
+    `src/modules/dashboard.ts`, `src/http/dashboard-page.ts`. Closure Fase 12
+    memisahkan dua kelas auth: rute mesin (`/api/accounts*`, `/api/model_map*`,
+    `/api/adapters*`, dst.) hanya menerima `x-api-key`/`Bearer API_KEY` (cookie
+    sesi saja → 401), sedangkan rute dashboard (`/api/dashboard/*`, `/api/stream`,
+    `/api/logout`) hanya menerima cookie sesi `af_session` (plus `x-csrf` == cookie
+    `af_csrf` pada mutasi). Sesi stateless di cookie (`HMAC(API_KEY,"sess"+ts)`,
+    TTL 12 jam, `Secure` — di `wrangler dev` lokal atribut tetap dikirim dan
+    dicek lewat header `Set-Cookie`). Login ditambah throttle: 3 gagal/60 dtk per
+    IP → delay 1 detik (tabel `login_failures`, migrasi
+    `010_login_failures.sql`). SSE memakai polling D1 tiap 1 detik di dalam
     `ReadableStream` (tanpa Durable Object) dan peta koneksi aktif per sesi di
-    level modul isolate. Toggle `model_map` memakai
-    `PATCH /api/model_map/:provider/:model` agar alias ber-slash tidak perlu
-    di-encode. Endpoint dashboard (`GET /api/dashboard/overview`,
-    `PATCH /api/dashboard/flags`, `GET /api/stream`, `POST /api/logout`) memakai
-    kredensial admin yang sama. Bukti di `docs/acceptance/F12.md`.
+    level modul isolate; heartbeat `: heartbeat` tiap 15 detik. Toggle `model_map`
+    memakai `PATCH /api/dashboard/model_map/:provider/:model` (versi mesin tetap
+    ada) agar alias ber-slash tidak perlu di-encode. Bukti di
+    `docs/acceptance/F12.md`.
