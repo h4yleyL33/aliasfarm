@@ -105,8 +105,19 @@ import { listCircuits, resetCircuit } from '../modules/circuits.js';
 import { clearCache } from '../modules/cache.js';
 import { rotateStatus, rotateVaultKey } from '../modules/vault-rotate.js';
 import { rotateRouterKey, routerKeyStatus } from '../modules/router-key.js';
+import {
+  createClientKey,
+  listClientKeys,
+  normalizeModelAllow,
+  normalizeScopes,
+  revokeClientKey,
+  type ClientKeyRow,
+} from '../modules/client-keys.js';
 
-export type AppEnv = { Bindings: Env; Variables: { bodyBytes: Uint8Array } };
+export type AppEnv = {
+  Bindings: Env;
+  Variables: { bodyBytes: Uint8Array; clientKey?: ClientKeyRow | null };
+};
 
 /**
  * Admin API. Semua rute di sini wajib `API_KEY`.
@@ -793,6 +804,35 @@ admin.post('/internal/probe-500', async () => {
   const internal = new Error('ALIASFARM_INTERNAL_BOOM at src/http/admin.ts:1');
   internal.name = 'InternalSecretError';
   throw internal;
+});
+
+// ---------- M14: client key & pagar (Fase 11) ----------
+
+admin.post('/client_keys', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const label = requireString(body, 'label', { min: 1, max: 100 });
+  const scopes = normalizeScopes(body.scopes);
+  const modelAllow = await normalizeModelAllow(c.env.DB, body.model_allow);
+  const dailyCap = requireInt(body, 'daily_cap', { min: 1, max: 100000 });
+  const created = await createClientKey(c.env.DB, {
+    label,
+    scopes,
+    model_allow: modelAllow,
+    daily_cap: dailyCap,
+  });
+  return c.json({ key: created.key, client_key: created }, 201 as ContentfulStatusCode);
+});
+
+admin.get('/client_keys', async (c) => {
+  const clientKeys = await listClientKeys(c.env.DB);
+  return c.json({ client_keys: clientKeys, count: clientKeys.length });
+});
+
+admin.delete('/client_keys/:key', async (c) => {
+  const raw = c.req.param('key');
+  const revoked = await revokeClientKey(c.env.DB, raw ?? '');
+  if (!revoked) throw new AppError('NOT_FOUND');
+  return c.json({ revoked: true, client_key: revoked });
 });
 
 admin.all('*', () => {

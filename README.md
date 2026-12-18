@@ -11,7 +11,7 @@ Sumber kebenaran tunggal: PRD `aliasfarm v2.0`. Peta eksekusi: `PLAN.md` di dire
 
 ## Status
 
-Fase 0–10 selesai (lihat `docs/acceptance/F00.md`–`F10.md`).
+Fase 0–11 selesai (lihat `docs/acceptance/F00.md`–`F11.md`).
 Skema 27 tabel + seed ada; vault kriptografi hidup; admin API untuk
 `personas`, `providers`, `domains` (termasuk cek MX via DNS-over-HTTPS) sudah
 berjalan; pembuatan alias + rantai pemulihan (`POST /api/alias`,
@@ -73,7 +73,26 @@ mengembalikan kunci baru sekali, kunci lama valid 24 jam (`settings.router_key_p
 + `router_key_prev_expires`) lalu 401; error tak tertangani → 500 `INTERNAL`
 (envelope tetap, tanpa stack/nama internal); body chunked tanpa `Content-Length`
 > 1 MB → 413 `PAYLOAD_TOO_LARGE`. Unit test `timingSafeEqual` ada di
-`scripts/unit-secure.mjs` (4 kasus).
+`scripts/unit-secure.mjs` (4 kasus). Rute debug `POST /api/internal/probe-500`
+(sengaja melempar error mentah untuk menguji catch-all) ada di rute admin
+(lihat deviasi #27).
+
+Fase 11 (M14 client key & pagar): `POST /api/client_keys` (`{label, scopes[],
+model_allow[], daily_cap}`; key `af_` + base32 32 byte dikembalikan sekali, 201;
+scopes subset tak kosong `chat|models`; `model_allow` alias valid atau `["*"]`;
+`daily_cap` 1..100000), `GET /api/client_keys` (hanya `key_masked` = 6 karakter
+akhir, tanpa nilai penuh), `DELETE /api/client_keys/:key` (`revoked=1`, berlaku
+instan). Pemisahan jalur: client key ditolak 401 di `/api/*`, API_KEY ditolak
+401 di `/v1/*`; ROUTER_KEY tetap master di `/v1/*` (semua scope, tanpa bucket).
+`GET /v1/models` wajib scope `models`, `POST /v1/chat/completions` wajib scope
+`chat` (selain itu 403 `FORBIDDEN`); alias di luar `model_allow` → 403
+`FORBIDDEN` `detail.reason=model_not_allowed`. Token bucket per key (`tokens` +
+`refilled_at`, migrasi `008_client_keys.sql`): token awal `min(daily_cap,5)`,
+refill `daily_cap/86400` per detik, habis → 429 `BUDGET` + `Retry-After` detik
+numerik. `providers.daily_cap`: bila jumlah `accounts.used_today` provider ≥ cap,
+provider keluar dari kandidat → 503 `NO_ACCOUNT` `detail.reason=provider_cap`.
+Cron `0 0 * * *` mengembalikan token ke `min(daily_cap,5)` dan me-nol-kan
+`used_today`.
 
 ## Perintah
 
@@ -96,8 +115,9 @@ src/
   env.ts            # typing Bindings & Secrets
   http/router.ts    # urutan auth: /api/health publik -> /api/* API_KEY -> /v1/* client key
   http/admin.ts     # /api/*  (Fase 2–6: accounts, lifecycle, eligible, personas, providers, domains, alias, parsers, otp, adapters, model_map)
-  http/gateway.ts   # /v1/*   (Fase 6: GET /v1/models bebas kill switch; Fase 8: auth ROUTER_KEY + ROUTER_OFF/MAINTENANCE untuk trafik lain)
-  modules/router.ts    # M13: POST /v1/chat/completions — kandidat §20, failover, refresh 401, streaming, sticky, requests (+ Fase 9: circuit & cache)
+  http/gateway.ts   # /v1/*   (Fase 6/F11: auth client key/ROUTER_KEY; Fase 8: ROUTER_OFF/MAINTENANCE; Fase 11: scope models/chat)
+  modules/router.ts    # M13: POST /v1/chat/completions — kandidat §20, failover, refresh 401, streaming, sticky, requests (+ Fase 9: circuit & cache; Fase 11: model_allow, token bucket, provider cap)
+  modules/client-keys.ts # M14: client key (af_ + base32), scopes, model_allow, token bucket, revoke, cron reset
   modules/circuits.ts  # M14: circuit breaker per provider (closed/open/half_open), event circuit.*, alert warn
   modules/cache.ts     # M15: cache non-stream — key kanonik sha256, TTL, hit/hits, purge kedaluwarsa
   modules/adapters.ts  # M12: CRUD adapter, validasi base_url/auth_style/auth_name/extra_headers/timeout_ms, testAdapter
@@ -326,3 +346,17 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
     chunked bertahap dan melempar 413 begitu total > 1 MB tanpa menunggu
     `Content-Length`. Unit test konstant-waktu di `scripts/unit-secure.mjs`
     (dikompilasi via tsc ke folder sementara). Bukti di `docs/acceptance/F10.md`.
+28. Fase 11 (M14) menambah migrasi `008_client_keys.sql` (`client_keys.tokens`
+    REAL NOT NULL DEFAULT 0, `client_keys.refilled_at` TEXT; total 27 tabel) dan
+    `src/modules/client-keys.ts`, rute admin `POST/GET /api/client_keys` +
+    `DELETE /api/client_keys/:key`. Key disimpan penuh di D1 (`client_keys.key`),
+    tetapi GET hanya mengembalikan `key_masked` (`af_...` + 6 akhir). `POST`
+    mengembalikan `{key, client_key}`; `key` hanya ada di respons 201 itu.
+    Validasi `POST` memakai 422 `VALIDATION` `detail.field` (`scopes`,
+    `model_allow`, `daily_cap`). ROUTER_KEY diperlakukan sebagai master di
+    `/v1/*` (semua scope, tanpa bucket, tanpa `model_allow`) agar rotasi
+    Fase 10 dan tes F8/F9/F10 tetap jalan; `/v1/models` kini wajib kredensial
+    (tanpa auth 401). Provider cap dihitung dari `SUM(accounts.used_today)`
+    provider tersebut; cron `0 0 * * *` (ditambahkan ke `wrangler.jsonc`)
+    me-reset token key + `used_today` key/akun. Bukti di
+    `docs/acceptance/F11.md`.

@@ -31,6 +31,7 @@ import {
   recordCircuitSuccess,
   releaseHalfOpenProbe,
 } from './circuits.js';
+import { consumeClientKeyToken, keyAllowsModel } from './client-keys.js';
 import type { AppEnv } from '../http/admin.js';
 
 const MAX_ATTEMPTS = 3;
@@ -69,6 +70,7 @@ interface AdapterRow {
 interface ProviderRow {
   slug: string;
   refresh_url: string | null;
+  daily_cap: number | null;
 }
 
 interface RouterHeaders {
@@ -114,7 +116,7 @@ async function loadAdapter(env: Bindings, slug: string): Promise<AdapterRow | nu
 }
 
 async function loadProvider(env: Bindings, slug: string): Promise<ProviderRow | null> {
-  const row = await env.DB.prepare('SELECT slug, refresh_url FROM providers WHERE slug = ?')
+  const row = await env.DB.prepare('SELECT slug, refresh_url, daily_cap FROM providers WHERE slug = ?')
     .bind(slug)
     .first<ProviderRow>();
   return row ?? null;
@@ -630,6 +632,10 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
     throw new AppError('VALIDATION', { field: 'model' });
   }
   const alias = rawModel.trim();
+  const clientKey = c.get('clientKey') ?? null;
+  if (clientKey && !keyAllowsModel(clientKey, alias)) {
+    throw new AppError('FORBIDDEN', { model: alias, reason: 'model_not_allowed' });
+  }
   const messages = payload.messages;
   if (!Array.isArray(messages) || messages.length === 0) {
     throw new AppError('VALIDATION', { field: 'messages' });
@@ -647,11 +653,35 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
   const stream = payload.stream === true;
   const providerSlug = mapping.provider_slug;
 
+  // Token bucket client key (M14): dikonsumsi setelah request lolos validasi
+  // model & pesan, sebelum upstream. Habis -> 429 BUDGET + Retry-After detik.
+  if (clientKey) {
+    const bucket = await consumeClientKeyToken(env.DB, clientKey);
+    if (!bucket.ok) {
+      c.header('Retry-After', String(bucket.retryAfter));
+      throw new AppError('BUDGET', { reason: 'token_empty', retry_after: bucket.retryAfter });
+    }
+  }
+
   const adapter = await loadAdapter(env, providerSlug);
   const provider = await loadProvider(env, providerSlug);
   if (!adapter || adapter.enabled !== 1 || !adapter.base_url || !provider) {
     c.header('Retry-After', String(RETRY_AFTER_MIN));
     throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug, reason: 'adapter_belum_siap' });
+  }
+
+  // Batas harian provider (M14): used today = jumlah used_today akun provider.
+  // Bila cap tercapai, provider keluar dari kandidat -> 503 NO_ACCOUNT provider_cap.
+  if (provider.daily_cap !== null) {
+    const usedRow = await env.DB.prepare(
+      'SELECT COALESCE(SUM(used_today), 0) AS used FROM accounts WHERE provider_slug = ?',
+    )
+      .bind(providerSlug)
+      .first<{ used: number }>();
+    if ((usedRow?.used ?? 0) >= provider.daily_cap) {
+      c.header('Retry-After', String(await retryAfterSeconds(env, providerSlug)));
+      throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug, reason: 'provider_cap' });
+    }
   }
 
   // Cache (M15): hanya bila cache_ttl > 0, x-cache on/refresh, dan non-stream.

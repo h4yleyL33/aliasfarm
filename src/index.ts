@@ -5,9 +5,10 @@ import { bodyGuard } from './lib/guard.js';
 import { api, v1 } from './http/router.js';
 import type { AppEnv } from './http/admin.js';
 import { handleInboundEmail } from './modules/mail.js';
-import { runWarmupCron } from './modules/accounts.js';
+import { resetUsedToday, runWarmupCron } from './modules/accounts.js';
 import { runProbeCron } from './modules/probes.js';
 import { purgeExpiredCache } from './modules/cache.js';
+import { resetClientKeyTokens } from './modules/client-keys.js';
 
 const app = new Hono<AppEnv>();
 
@@ -63,6 +64,12 @@ async function scheduled(controller: ScheduledController, env: Env): Promise<voi
   if (controller.cron === '0 * * * *') {
     const removed = await purgeExpiredCache(env.DB);
     console.log('cron_cache_purge', JSON.stringify({ removed }));
+  }
+  if (controller.cron === '0 0 * * *') {
+    // M14: reset token bucket client key ke min(daily_cap, 5) + used_today 00:00 UTC.
+    const clientKeys = await resetClientKeyTokens(env.DB);
+    const accounts = await resetUsedToday(env.DB);
+    console.log('cron_daily_reset', JSON.stringify({ client_keys: clientKeys, accounts }));
   }
 }
 

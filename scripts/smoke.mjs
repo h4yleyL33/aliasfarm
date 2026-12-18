@@ -125,6 +125,17 @@ function purgeFixtures(label) {
         ['DELETE FROM accounts WHERE alias LIKE ?', 'f10-%'],
         ['DELETE FROM providers WHERE slug LIKE ?', 'f10-%'],
         ['DELETE FROM domains WHERE domain LIKE ?', 'f10-%'],
+        // Fase 11: client key & pagar fixtures.
+        ['DELETE FROM client_keys WHERE label LIKE ?', 'f11-%'],
+        ['DELETE FROM cache WHERE provider_slug LIKE ?', 'f11-%'],
+        ['DELETE FROM circuits WHERE provider_slug LIKE ?', 'f11-%'],
+        ['DELETE FROM sticky WHERE provider_slug LIKE ?', 'f11-%'],
+        ['DELETE FROM requests WHERE provider_slug LIKE ?', 'f11-%'],
+        ['DELETE FROM events WHERE ref LIKE ?', 'f11-%'],
+        ['DELETE FROM model_map WHERE alias LIKE ?', 'f11-%'],
+        ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f11-%'],
+        ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f11-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f11-%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
@@ -508,8 +519,8 @@ try {
     return raw.trim();
   });
 
-  await check('F0 GET /v1/models -> 200 daftar kosong saat router_enabled=0 (Fase 6)', async () => {
-    const res = await fetch(`${BASE}/v1/models`);
+  await check('F0 GET /v1/models dengan ROUTER_KEY -> 200 daftar kosong saat router_enabled=0 (Fase 6/Fase 11 auth)', async () => {
+    const res = await fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${ROUTER_KEY}` } });
     const raw = await res.text();
     expect(res.status === 200, `status ${res.status}, body ${raw.slice(0, 300)}`);
     const body = parseJson(raw);
@@ -1768,7 +1779,7 @@ try {
     const before = allSql("SELECT key, value FROM settings WHERE key IN ('router_enabled','purge_enabled','maintenance') ORDER BY key");
     const flag = Object.fromEntries(before.map((r) => [r.key, r.value]));
     expect(flag.router_enabled === '0', `prasyarat router_enabled=0, dapat ${JSON.stringify(flag)}`);
-    const res = await fetch(`${BASE}/v1/models`);
+    const res = await fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${ROUTER_KEY}` } });
     const raw = await res.text();
     expect(res.status === 200, `status ${res.status}, body ${raw.slice(0, 300)}`);
     const body = parseJson(raw);
@@ -2125,14 +2136,16 @@ try {
     return `provider=${F8_PROVIDER} alias=${F8_ALIAS} upstream=${F8_UPSTREAM} accounts=${f8.ids.join(',')}`;
   });
 
-  await check('F8 auth: tanpa ROUTER_KEY -> 401; key salah -> 401; GET /v1/models tetap 200 tanpa auth', async () => {
+  await check('F8 auth: tanpa ROUTER_KEY -> 401; key salah -> 401; GET /v1/models dengan auth 200, tanpa auth 401', async () => {
     const none = await f8Chat(f8Body(), {}, '');
     expect(none.status === 401 && none.body?.code === 'UNAUTHORIZED', `tanpa key: ${none.status} ${none.raw.slice(0, 200)}`);
     const wrong = await f8Chat(f8Body(), {}, 'salah');
     expect(wrong.status === 401 && wrong.body?.code === 'UNAUTHORIZED', `key salah: ${wrong.status} ${wrong.raw.slice(0, 200)}`);
-    const models = await fetch(`${BASE}/v1/models`);
+    const models = await fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${ROUTER_KEY}` } });
     expect(models.status === 200, `GET /v1/models: ${models.status}`);
-    return `none=${none.status} wrong=${wrong.status} models=${models.status}`;
+    const modelsNoAuth = await fetch(`${BASE}/v1/models`);
+    expect(modelsNoAuth.status === 401, `GET /v1/models tanpa auth: ${modelsNoAuth.status}`);
+    return `none=${none.status} wrong=${wrong.status} models=${models.status} models_no_auth=${modelsNoAuth.status}`;
   });
 
   await check('F8 kill switch: router_enabled=0 -> 503 ROUTER_OFF; maintenance=1 -> 503 MAINTENANCE', async () => {
@@ -2973,6 +2986,14 @@ try {
       // Restart + pastikan ring {1,2} benar-benar termuat di server baru.
       await restartAndProbe(2);
 
+      // Bukti sebelum rotasi: password_ct akun #100 + plaintext hasil reveal.
+      const beforeCt = allSql('SELECT password_ct FROM accounts WHERE id = ?', [f10.ids[99]])[0]?.password_ct;
+      expect(typeof beforeCt === 'string' && beforeCt.length > 0, `password_ct sebelum rotate hilang: ${beforeCt}`);
+      const revealBefore = await postJson(`/api/accounts/${f10.ids[99]}/reveal?field=password`, {});
+      expect(revealBefore.status === 200 && typeof revealBefore.body.password === 'string',
+        `reveal sebelum rotate: ${revealBefore.status} ${revealBefore.raw.slice(0, 200)}`);
+      const plaintextBefore = revealBefore.body.password;
+
       // Rotasi bertahap: panggil berulang sampai remaining=0 (batch 100 baris/panggilan).
       // Jumlah akun di DB bisa > 100 (fixture fase lain), jadi butuh lebih dari satu panggilan.
       let last = null;
@@ -2987,10 +3008,14 @@ try {
       expect(last.body.version === 2, `version target harus 2: ${last.body.version}`);
       const rows = allSql('SELECT id, key_version FROM accounts WHERE alias LIKE ?', ['f10-%']);
       expect(rows.length >= 100 && rows.every((r) => r.key_version === 2), `key_version setelah rotate: ${JSON.stringify(rows.slice(0, 3))}`);
-      // Reveal akun #100 masih benar dengan kunci versi 2.
+      // Bukti sesudah rotasi: ciphertext berubah (rotasi nyata), reveal tetap plaintext yang sama.
+      const afterCt = allSql('SELECT password_ct FROM accounts WHERE id = ?', [f10.ids[99]])[0]?.password_ct;
+      expect(typeof afterCt === 'string' && afterCt.length > 0, `password_ct sesudah rotate hilang: ${afterCt}`);
+      expect(beforeCt !== afterCt, `password_ct tidak berubah setelah rotate: ${beforeCt}`);
       const reveal = await postJson(`/api/accounts/${f10.ids[99]}/reveal?field=password`, {});
       expect(reveal.status === 200 && typeof reveal.body.password === 'string', `reveal setelah rotate: ${reveal.status} ${reveal.raw.slice(0, 200)}`);
-      return `calls=${calls} remaining=0 version=2 reveal_ok=true`;
+      expect(reveal.body.password === plaintextBefore, `plaintext berubah setelah rotate: ${reveal.body.password} !== ${plaintextBefore}`);
+      return `calls=${calls} remaining=0 version=2 ct_before=${beforeCt} ct_after=${afterCt} reveal_same=true`;
     } finally {
       // Pulihkan .dev.vars dan restart bahkan bila assertion gagal.
       await restartWith(original, devVarsPath);
@@ -3022,7 +3047,22 @@ try {
       expect(acc.status === 201, `akun rollback: ${acc.status} ${acc.raw.slice(0, 200)}`);
       const reveal = await postJson(`/api/accounts/${acc.body.account.id}/reveal?field=password`, {});
       expect(reveal.status === 200 && typeof reveal.body.password === 'string', `reveal baris v1: ${reveal.status} ${reveal.raw.slice(0, 200)}`);
-      return `rollback_key_missing=true v1_readable=true`;
+
+      // Ring state saat rollback (apa adanya) + bukti setelah ring {1,2} dipulihkan
+      // dan re-rotate: seluruh baris f10-* tetap versi 2.
+      const ringAfter145 = ringJson;
+      const rollbackAccountId = acc.body.account.id;
+      runSql('DELETE FROM accounts WHERE id = ?', [rollbackAccountId]);
+      const ringBoth = JSON.stringify({ '1': '00000000000000000000000000000000000000000000000000000000000000ff', '2': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' });
+      writeFileSync(devVarsPath, readFileSync(devVarsPath, 'utf8').replace(/^VAULT_KEYS=.*$/m, `VAULT_KEYS=${ringBoth}`));
+      await restartAndProbe(2);
+      const rerotate = await postJson('/api/vault/rotate', {});
+      expect(rerotate.status === 200 && rerotate.body?.remaining === 0 && rerotate.body?.version === 2,
+        `re-rotate: ${rerotate.status} ${rerotate.raw.slice(0, 200)}`);
+      const rowsAfter = allSql('SELECT id, key_version FROM accounts WHERE alias LIKE ?', ['f10-%']);
+      expect(rowsAfter.length >= 100 && rowsAfter.every((r) => r.key_version === 2),
+        `key_version setelah re-rotate: ${JSON.stringify(rowsAfter.slice(0, 3))}`);
+      return `rollback_key_missing=true v1_readable=true ring_after_145=${ringAfter145} rerotate_version=2 rows_v2_after_rerotate=${rowsAfter.length} all_v2=true`;
     } finally {
       await restartWith(original, devVarsPath);
       runSql('DELETE FROM accounts WHERE alias = ?', [`f10-rollback@${F10_DOMAIN}`]);
@@ -3060,7 +3100,7 @@ try {
     expect(healthExpired.status === 401, `kunci lama setelah expired: ${healthExpired.status}`);
     // Pulihkan ROUTER_KEY di settings supaya test lain tidak terpengaruh.
     runSql("DELETE FROM settings WHERE key IN ('router_key', 'router_key_prev', 'router_key_prev_expires')");
-    return `new_key=accepted old_key_grace=ok old_key_expired=401`;
+    return `new_key=accepted old_key_grace=ok old_key_expired=401 advanced_setting=settings.router_key_prev_expires`;
   });
 
   await check('F10 forced throw -> 500 INTERNAL tanpa stack/nama internal', async () => {
@@ -3109,7 +3149,218 @@ try {
     return `wrangler_jsonc_bersih=true src_bersih=true`;
   });
 
-  // Server F10 sudah selesai dipakai; matikan sebelum akses DB (purgeFixtures)
+  // ================= Fase 11 — M14 client key & pagar =================
+
+  mockChild = startMock();
+  await waitForMock();
+
+  const F11_PROVIDER = 'f11-r';
+  const F11_CAP_PROVIDER = 'f11-cap';
+  const F11_ALIAS_1 = 'f11-r/m1';
+  const F11_ALIAS_2 = 'f11-r/m2';
+  const F11_CAP_ALIAS = 'f11-cap/m1';
+  const f11 = {};
+  const f11Chat = async (payload, key) => {
+    const res = await fetch(`${BASE}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(key ? { authorization: `Bearer ${key}` } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+    const raw = await res.text();
+    return { status: res.status, raw, body: parseJson(raw), headers: res.headers };
+  };
+  const f11Body = (model) => ({ model, messages: [{ role: 'user', content: 'halo f11' }] });
+  const f11CreateKey = async (payload) => {
+    const res = await postJson('/api/client_keys', payload);
+    expect(res.status === 201, `POST client_keys: ${res.status} ${res.raw.slice(0, 240)}`);
+    expect(typeof res.body?.key === 'string' && res.body.key.startsWith('af_'), `key bukan af_: ${res.raw.slice(0, 200)}`);
+    return res.body.key;
+  };
+  const f11SetupProvider = async (slug, aliases) => {
+    const prov = await postJson('/api/providers', { slug, name: slug });
+    expect(prov.status === 201 || prov.status === 409, `provider ${slug}: ${prov.status} ${prov.raw.slice(0, 200)}`);
+    await enableMockAdapter(slug);
+    for (const alias of aliases) {
+      const map = await postJson('/api/model_map', {
+        alias,
+        provider_slug: slug,
+        upstream_model: 'mock-1',
+        tier: 'cheap',
+        cache_ttl: 0,
+      });
+      expect(map.status === 201 || map.status === 409, `model_map ${alias}: ${map.status} ${map.raw.slice(0, 200)}`);
+    }
+    const acc = await postJson('/api/accounts', {
+      alias: `${slug}-a1@f11.test`,
+      provider_slug: slug,
+      email: `${slug}-a1@f11.test`,
+      state: 'active',
+      health: 'ok',
+      daily_quota: 100,
+      max_concurrency: 2,
+    });
+    expect(acc.status === 201, `akun ${slug}: ${acc.status} ${acc.raw.slice(0, 200)}`);
+    const id = acc.body.account.id;
+    runSql(
+      "UPDATE accounts SET state = 'active', health = 'ok', daily_quota = 100, max_concurrency = 2, access_token = 'f11-token', refresh_token = 'f11-ref', used_today = 0, used_total = 0, fail_count = 0, inflight = 0, cooldown_until = NULL WHERE id = ?",
+      [id],
+    );
+    runSql("UPDATE settings SET value = '1' WHERE key = 'router_enabled'");
+    runSql("UPDATE settings SET value = '0' WHERE key = 'maintenance'");
+    return id;
+  };
+
+  await check('F11 fixture: provider f11-r (2 alias) + f11-cap, adapter mock, akun aktif', async () => {
+    f11.account = await f11SetupProvider(F11_PROVIDER, [F11_ALIAS_1, F11_ALIAS_2]);
+    f11.capAccount = await f11SetupProvider(F11_CAP_PROVIDER, [F11_CAP_ALIAS]);
+    return `aliases=${F11_ALIAS_1},${F11_ALIAS_2},${F11_CAP_ALIAS}`;
+  });
+
+  await check('F11 POST /api/client_keys validation: scopes kosong/bogus, alias tak dikenal, daily_cap 0/100001 -> 422', async () => {
+    const cases = [
+      [{ label: 'x', scopes: [], model_allow: ['*'], daily_cap: 5 }, 'scopes'],
+      [{ label: 'x', scopes: ['bogus'], model_allow: ['*'], daily_cap: 5 }, 'scopes'],
+      [{ label: 'x', scopes: ['chat'], model_allow: ['f11-r/tidak-ada'], daily_cap: 5 }, 'model_allow'],
+      [{ label: 'x', scopes: ['chat'], model_allow: ['*'], daily_cap: 0 }, 'daily_cap'],
+      [{ label: 'x', scopes: ['chat'], model_allow: ['*'], daily_cap: 100001 }, 'daily_cap'],
+    ];
+    const got = [];
+    for (const [payload, field] of cases) {
+      const res = await postJson('/api/client_keys', payload);
+      expect(
+        res.status === 422 && res.body?.code === 'VALIDATION' && res.body?.detail?.field === field,
+        `validasi ${field}: ${res.status} ${res.raw.slice(0, 200)}`,
+      );
+      got.push(field);
+    }
+    return `422_fields=${got.join(',')}`;
+  });
+
+  await check('F11 POST /api/client_keys -> 201 key sekali (af_ + base32 32 byte), key_masked 6 akhir, GET tanpa bocor', async () => {
+    const res = await postJson('/api/client_keys', {
+      label: 'f11-full',
+      scopes: ['chat', 'models'],
+      model_allow: ['*'],
+      daily_cap: 5,
+    });
+    expect(res.status === 201, `POST client_keys: ${res.status} ${res.raw.slice(0, 240)}`);
+    f11.full = res.body.key;
+    expect(/^af_[A-Z2-7]{52}$/.test(f11.full), `format key salah: ${f11.full}`);
+    const ck = res.body.client_key;
+    expect(ck?.key_masked === `af_...${f11.full.slice(-6)}`, `mask salah: ${ck?.key_masked}`);
+    expect(
+      ck?.revoked === false && Array.isArray(ck?.scopes) && ck.scopes.includes('chat') && ck.scopes.includes('models'),
+      `public client_key salah: ${JSON.stringify(ck)}`,
+    );
+    const list = await getJson('/api/client_keys');
+    expect(list.status === 200 && Array.isArray(list.body?.client_keys), `list: ${list.status} ${list.raw.slice(0, 200)}`);
+    const item = list.body.client_keys.find((k) => k.label === 'f11-full');
+    expect(item && item.key_masked === ck.key_masked && !('key' in item), `item list salah: ${JSON.stringify(item)}`);
+    expect(!list.raw.includes(f11.full), `nilai penuh bocor di GET: ${list.raw.slice(0, 300)}`);
+    return `key_prefix=af_ len=${f11.full.length} masked=${ck.key_masked} list_no_full=true`;
+  });
+
+  await check('F11 path separation: client key di /api/* 401; API_KEY di /v1/* 401; scope models/chat ditegakkan (403)', async () => {
+    f11.modelsOnly = await f11CreateKey({ label: 'f11-models', scopes: ['models'], model_allow: ['*'], daily_cap: 10 });
+    f11.chatOnly = await f11CreateKey({ label: 'f11-chatonly', scopes: ['chat'], model_allow: ['*'], daily_cap: 10 });
+    const apiWithClient = await fetch(`${BASE}/api/accounts`, { headers: { authorization: `Bearer ${f11.full}` } });
+    expect(apiWithClient.status === 401, `client key di /api: ${apiWithClient.status}`);
+    const v1WithApi = await fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${API_KEY}` } });
+    expect(v1WithApi.status === 401, `API_KEY di /v1/models: ${v1WithApi.status}`);
+    const chatWithApi = await f11Chat(f11Body(F11_ALIAS_1), API_KEY);
+    expect(chatWithApi.status === 401, `API_KEY di completions: ${chatWithApi.status}`);
+    const listModels = await fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${f11.modelsOnly}` } });
+    expect(listModels.status === 200, `client key models scope: ${listModels.status}`);
+    const chatNoChat = await f11Chat(f11Body(F11_ALIAS_1), f11.modelsOnly);
+    expect(
+      chatNoChat.status === 403 && chatNoChat.body?.code === 'FORBIDDEN',
+      `tanpa scope chat: ${chatNoChat.status} ${chatNoChat.raw.slice(0, 200)}`,
+    );
+    const modelsNoModels = await fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${f11.chatOnly}` } });
+    expect(modelsNoModels.status === 403, `tanpa scope models: ${modelsNoModels.status}`);
+    return `api_client=${apiWithClient.status} v1_apikey=${v1WithApi.status} completions_apikey=${chatWithApi.status} models_ok=${listModels.status} no_chat_scope=${chatNoChat.status} no_models_scope=${modelsNoModels.status}`;
+  });
+
+  await check('F11 key baru bisa dipakai chat completions -> 200 via mock upstream', async () => {
+    const res = await f11Chat(f11Body(F11_ALIAS_1), f11.full);
+    expect(res.status === 200, `chat full key: ${res.status} ${res.raw.slice(0, 240)}`);
+    return `status=${res.status} provider=${res.headers.get('x-router-provider')}`;
+  });
+
+  await check('F11 token bucket daily_cap=2: req 1-2 200, req 3 429 BUDGET + Retry-After numerik; refill -> 200', async () => {
+    const key = await f11CreateKey({ label: 'f11-budget', scopes: ['chat'], model_allow: ['*'], daily_cap: 2 });
+    f11.budget = key;
+    const r1 = await f11Chat(f11Body(F11_ALIAS_1), key);
+    const r2 = await f11Chat(f11Body(F11_ALIAS_1), key);
+    expect(r1.status === 200 && r2.status === 200, `req 1-2: ${r1.status}/${r2.status} ${r1.raw.slice(0, 160)} ${r2.raw.slice(0, 160)}`);
+    const r3 = await f11Chat(f11Body(F11_ALIAS_1), key);
+    const retry = r3.headers.get('retry-after');
+    expect(r3.status === 429 && r3.body?.code === 'BUDGET', `req 3: ${r3.status} ${r3.raw.slice(0, 200)}`);
+    expect(retry !== null && /^\d+$/.test(retry) && Number(retry) > 0, `Retry-After harus detik numerik: ${retry}`);
+    runSql("UPDATE client_keys SET refilled_at = datetime('now', '-1 day') WHERE key = ?", [key]);
+    const r4 = await f11Chat(f11Body(F11_ALIAS_1), key);
+    expect(r4.status === 200, `setelah refill: ${r4.status} ${r4.raw.slice(0, 200)}`);
+    return `r1=${r1.status} r2=${r2.status} r3=${r3.status} code=${r3.body.code} retry_after=${retry} r4=${r4.status}`;
+  });
+
+  await check('F11 model_allow ["f11-r/m1"]: m1 200, m2 -> 403 FORBIDDEN reason=model_not_allowed', async () => {
+    const key = await f11CreateKey({ label: 'f11-allow', scopes: ['chat'], model_allow: [F11_ALIAS_1], daily_cap: 10 });
+    f11.allow = key;
+    const ok = await f11Chat(f11Body(F11_ALIAS_1), key);
+    expect(ok.status === 200, `m1 diizinkan: ${ok.status} ${ok.raw.slice(0, 200)}`);
+    const denied = await f11Chat(f11Body(F11_ALIAS_2), key);
+    expect(
+      denied.status === 403 && denied.body?.code === 'FORBIDDEN' && denied.body?.detail?.reason === 'model_not_allowed',
+      `m2 ditolak: ${denied.status} ${denied.raw.slice(0, 240)}`,
+    );
+    return `m1=${ok.status} m2=${denied.status} reason=${denied.body.detail.reason}`;
+  });
+
+  await check('F11 provider daily_cap: cap tercapai -> 503 NO_ACCOUNT reason=provider_cap', async () => {
+    const patched = await patchJson(`/api/providers/${F11_CAP_PROVIDER}`, { daily_cap: 1 });
+    expect(patched.status === 200, `patch daily_cap: ${patched.status} ${patched.raw.slice(0, 200)}`);
+    const key = await f11CreateKey({ label: 'f11-cap', scopes: ['chat'], model_allow: [F11_CAP_ALIAS], daily_cap: 100 });
+    f11.cap = key;
+    const first = await f11Chat(f11Body(F11_CAP_ALIAS), key);
+    expect(first.status === 200, `cap req 1: ${first.status} ${first.raw.slice(0, 200)}`);
+    const second = await f11Chat(f11Body(F11_CAP_ALIAS), key);
+    expect(
+      second.status === 503 && second.body?.code === 'NO_ACCOUNT' && second.body?.detail?.reason === 'provider_cap',
+      `cap req 2: ${second.status} ${second.raw.slice(0, 240)}`,
+    );
+    return `req1=${first.status} req2=${second.status} reason=${second.body.detail.reason}`;
+  });
+
+  await check('F11 cron 0 0 * * * reset token ke min(daily_cap,5) + used_today=0', async () => {
+    runSql('UPDATE client_keys SET tokens = 0, used_today = 7, refilled_at = ? WHERE key = ?', ['2026-01-01 00:00:00', f11.budget]);
+    const cron = await runCron('0 0 * * *');
+    expect(cron.status === 200, `cron 0 0: ${cron.status} ${cron.raw.slice(0, 200)}`);
+    const row = allSql('SELECT tokens, used_today FROM client_keys WHERE key = ?', [f11.budget])[0];
+    expect(row && Number(row.tokens) === 2 && row.used_today === 0, `setelah cron: ${JSON.stringify(row)}`);
+    const accRows = allSql('SELECT used_today FROM accounts WHERE provider_slug = ?', [F11_PROVIDER]);
+    expect(accRows.every((r) => r.used_today === 0), `accounts used_today tidak reset: ${JSON.stringify(accRows)}`);
+    return `tokens=${row.tokens} used_today=${row.used_today} accounts_reset=true`;
+  });
+
+  await check('F11 DELETE /api/client_keys/:key -> revoked=1, berlaku instan (401)', async () => {
+    const del = await deleteJson(`/api/client_keys/${encodeURIComponent(f11.modelsOnly)}`);
+    expect(
+      del.status === 200 && del.body?.revoked === true && del.body?.client_key?.revoked === true,
+      `DELETE: ${del.status} ${del.raw.slice(0, 200)}`,
+    );
+    const row = allSql('SELECT revoked FROM client_keys WHERE key = ?', [f11.modelsOnly])[0];
+    expect(row && row.revoked === 1, `DB revoked: ${JSON.stringify(row)}`);
+    const after = await fetch(`${BASE}/v1/models`, { headers: { authorization: `Bearer ${f11.modelsOnly}` } });
+    expect(after.status === 401, `setelah revoke: ${after.status}`);
+    return `delete=${del.status} revoked_db=${row.revoked} after=${after.status}`;
+  });
+
+  stopMock(mockChild);
+
+  // Server F10/F11 sudah selesai dipakai; matikan sebelum akses DB (purgeFixtures)
   // dan sebelum report, supaya tidak ada workerd yatim di akhir run.
   stopDev(child);
 
@@ -3135,7 +3386,7 @@ try {
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 
-console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10) =====');
+console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10 + Fase 11) =====');
 for (const [index, result] of results.entries()) {
   console.log(`${result.ok ? 'PASS' : 'FAIL'} [${index + 1}] ${result.name}`);
   console.log(`     -> ${String(result.detail).split('\n')[0]}`);
