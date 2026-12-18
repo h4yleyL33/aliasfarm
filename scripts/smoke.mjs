@@ -171,6 +171,11 @@ function purgeFixtures(label) {
         // Fase 16: alert & insiden fixtures.
         ['DELETE FROM alerts WHERE ref LIKE ?', 'f16-%'],
         ['DELETE FROM alerts WHERE kind LIKE ?', 'f16.%'],
+        ['DELETE FROM events WHERE kind = ?', 'alert.dead'],
+        // Fase 17: metrik & laporan fixtures.
+        ['DELETE FROM requests WHERE provider_slug LIKE ?', 'f17-%'],
+        ['DELETE FROM metrics_rollup WHERE provider_slug LIKE ?', 'f17-%'],
+        ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f17-%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
@@ -381,25 +386,52 @@ function parseJson(raw) {
 
 /**
  * Dekripsi payload backup/export (Fase 15 follow-up): nonce 12 byte +
- * AES-256-GCM dengan kunci HKDF-SHA256(VAULT_KEY, salt/info "aliasfarm-backup-v2").
+ * AES-256-GCM dengan kunci HKDF-SHA256(VAULT_KEY, salt acak 16 byte dari
+ * `settings.backup_salt`, info "aliasfarm-backup-v2").
  */
-const BACKUP_HKDF_SALT = 'aliasfarm-backup-v2';
 const BACKUP_HKDF_INFO = 'aliasfarm-backup-v2';
 
-function backupKeyBytesHkdf() {
+function backupSaltHex() {
+  const row = allSql("SELECT value FROM settings WHERE key = 'backup_salt'")[0];
+  return typeof row?.value === 'string' ? row.value : null;
+}
+
+function backupKeyBytesHkdf(saltHex = backupSaltHex()) {
   const vaultKey = readDevVars(ROOT).VAULT_KEY ?? '';
-  return Buffer.from(hkdfSync('sha256', Buffer.from(vaultKey), Buffer.from(BACKUP_HKDF_SALT), Buffer.from(BACKUP_HKDF_INFO), 32));
+  if (!saltHex) throw new Error('settings.backup_salt belum dibuat');
+  return Buffer.from(
+    hkdfSync('sha256', Buffer.from(vaultKey), Buffer.from(saltHex, 'hex'), Buffer.from(BACKUP_HKDF_INFO), 32),
+  );
 }
 
 function decryptBackupBytes(buf) {
-  const key = backupKeyBytesHkdf();
-  const nonce = buf.subarray(0, 12);
-  const rest = buf.subarray(12);
+  // Format v3: "AFB3"(4) + salt(16) + nonce(12) + ciphertext + tag(16).
+  const hasMagic = buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'AFB3';
+  let key;
+  let nonce;
+  let rest;
+  if (hasMagic) {
+    const saltHex = buf.subarray(4, 20).toString('hex');
+    key = backupKeyBytesHkdf(saltHex);
+    nonce = buf.subarray(20, 32);
+    rest = buf.subarray(32);
+  } else {
+    key = backupKeyBytesHkdf();
+    nonce = buf.subarray(0, 12);
+    rest = buf.subarray(12);
+  }
   const ciphertext = rest.subarray(0, rest.length - 16);
   const tag = rest.subarray(rest.length - 16);
   const decipher = createDecipheriv('aes-256-gcm', key, nonce);
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
+
+function backupEnvelopeSaltHex(buf) {
+  if (buf.length >= 20 && buf.subarray(0, 4).toString('ascii') === 'AFB3') {
+    return buf.subarray(4, 20).toString('hex');
+  }
+  return null;
 }
 
 function authHeaders(extra = {}) {
@@ -4380,7 +4412,7 @@ try {
     expect(obj.body.sha256 === row.sha256 && obj.body.metadata_sha256 === row.sha256 && obj.body.bytes === row.size, `sha/ukuran objek beda: ${JSON.stringify({ obj: obj.body, row })}`);
     expect(obj.body.encrypted === true && typeof obj.body.text === 'string' && obj.body.text.includes('INSERT INTO "accounts"'), `payload inc harus terenkripsi & terdekripsi saat dibaca: ${obj.raw.slice(0, 200)}`);
     const incPlainBytes = Buffer.byteLength(obj.body.text, 'utf8');
-    expect(row.size === incPlainBytes + 28, `ukuran ciphertext != plaintext+nonce+tag: ${row.size} vs ${incPlainBytes + 28}`);
+    expect(row.size === incPlainBytes + 48, `ukuran ciphertext != plaintext+magic+salt+nonce+tag: ${row.size} vs ${incPlainBytes + 48}`);
     const man = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(`${row.key}.manifest.json`)}`);
     expect(man.status === 200 && man.body?.exists === true && man.body?.json, `manifest tidak ada: ${man.raw.slice(0, 240)}`);
     const m = man.body.json;
@@ -4390,7 +4422,7 @@ try {
     expect(m.total_files === 1 && m.total_bytes === row.size && man.body.sha256 === man.body.metadata_sha256, `manifest total: ${JSON.stringify({ total_files: m.total_files, total_bytes: m.total_bytes, size: row.size })}`);
     expect(typeof m.tables === 'number' && m.tables === 29 && m.row_counts && Object.keys(m.row_counts).length === 29, `manifest tables: ${m.tables}/${Object.keys(m.row_counts ?? {}).length}`);
     f14.incKey = row.key;
-    return `key=${row.key} kind=${row.kind} size=${row.size} sha256=${row.sha256.slice(0, 16)}… encrypted=true plain_plus_28=true object_sha_match=true manifest_sha_match=true manifest_kind=${m.kind} manifest_tables=${m.tables} total_bytes=${m.total_bytes}`;
+    return `key=${row.key} kind=${row.kind} size=${row.size} sha256=${row.sha256.slice(0, 16)}… encrypted=true plain_plus_48=true object_sha_match=true manifest_sha_match=true manifest_kind=${m.kind} manifest_tables=${m.tables} total_bytes=${m.total_bytes}`;
   });
 
   await check('F14 cron 04:00: objek backup/YYYY-MM-DD.sql kind=full + manifest, sha256 cocok', async () => {
@@ -4404,14 +4436,14 @@ try {
     expect(obj.body.sha256 === row.sha256 && obj.body.metadata_sha256 === row.sha256 && obj.body.bytes === row.size, `sha/ukuran full beda`);
     expect(obj.body.encrypted === true && typeof obj.body.text === 'string' && obj.body.text.includes('INSERT INTO "accounts"'), 'payload full harus terenkripsi');
     const fullPlainBytes = Buffer.byteLength(obj.body.text, 'utf8');
-    expect(row.size === fullPlainBytes + 28, `ukuran ciphertext full != plaintext+28: ${row.size} vs ${fullPlainBytes + 28}`);
+    expect(row.size === fullPlainBytes + 48, `ukuran ciphertext full != plaintext+48: ${row.size} vs ${fullPlainBytes + 48}`);
     const man = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(`${row.key}.manifest.json`)}`);
     const m = man.body?.json;
     expect(man.status === 200 && man.body?.exists === true && m?.kind === 'full' && m?.key === row.key, `manifest full: ${man.raw.slice(0, 240)}`);
     expect(m.format === 'aliasfarm-backup-manifest/v2' && m.encrypted === true && m.crypto === 'aes-256-gcm' && m.nonce_bytes === 12, `manifest full enkripsi: ${JSON.stringify({ format: m.format, encrypted: m.encrypted })}`);
     expect(m.files?.length === 1 && m.files[0].sha256 === row.sha256 && m.files[0].size === row.size && m.total_bytes === row.size, `manifest full files: ${JSON.stringify(m.files)}`);
     f14.fullKey = row.key;
-    return `key=${row.key} kind=${row.kind} size=${row.size} sha256=${row.sha256.slice(0, 16)}… encrypted=true plain_plus_28=true manifest_kind=${m.kind} manifest_tables=${m.tables} sha_match=true`;
+    return `key=${row.key} kind=${row.kind} size=${row.size} sha256=${row.sha256.slice(0, 16)}… encrypted=true plain_plus_48=true manifest_kind=${m.kind} manifest_tables=${m.tables} sha_match=true`;
   });
 
   await check('F14 GET /api/export: payload AES-GCM 29 tabel, x-checksum SHA-256 ciphertext, row_counts = hitungan DB', async () => {
@@ -4730,19 +4762,31 @@ try {
 
   // ---------- Fase 15 follow-up: HKDF backup key, v1 compat ----------
 
-  await check('F15-fu kunci backup HKDF-SHA256 beda dari vault key (8 byte awal dicetak); export v2 terdekripsi dengan kunci HKDF', async () => {
+  await check('F15-fu salt HKDF acak 16 byte di settings.backup_salt (sekali) + kunci beda dari vault key; export v2 terdekripsi dengan kunci HKDF', async () => {
     const vaultKey = readDevVars(ROOT).VAULT_KEY ?? '';
-    const hkdfBytes = backupKeyBytesHkdf();
+    const exp = await fetchExportAt(BASE);
+    expect(exp.res.status === 200, `export status: ${exp.res.status}`);
+    const saltHex = backupSaltHex();
+    expect(typeof saltHex === 'string' && /^[0-9a-f]{32}$/.test(saltHex), `backup_salt tidak valid: ${saltHex}`);
+    expect(saltHex !== 'aliasfarm-backup-v2', 'salt masih salt tetap lama');
+    const hkdfBytes = backupKeyBytesHkdf(saltHex);
     const vaultBytes = createHash('sha256').update(`aliasfarm:vault:v1:${vaultKey}`).digest();
     const hkdfHex = hkdfBytes.subarray(0, 8).toString('hex');
     const vaultHex = vaultBytes.subarray(0, 8).toString('hex');
     expect(hkdfHex !== vaultHex, `kunci backup sama dengan vault key: ${hkdfHex}`);
-    // Bukti tambahan: export v2 yang dibuat Worker bisa didekripsi dengan kunci HKDF.
-    const exp = await fetchExportAt(BASE);
-    expect(exp.res.status === 200, `export status: ${exp.res.status}`);
+    // Bukti: envelope v3 ("AFB3" + salt 16 byte + nonce) terdekripsi dengan kunci HKDF(salt acak).
+    const envSaltHex = backupEnvelopeSaltHex(exp.buf);
+    expect(envSaltHex === saltHex, `salt envelope (${envSaltHex}) != settings.backup_salt (${saltHex})`);
     const parsed = parseJson(decryptBackupBytes(exp.buf).toString('utf8'));
     expect(parsed?.tables && typeof parsed.tables === 'object', 'export tidak terdekripsi dengan HKDF');
-    return `hkdf_key_8byte=${hkdfHex} vault_key_8byte=${vaultHex} beda=true salt=${BACKUP_HKDF_SALT} info=${BACKUP_HKDF_INFO} export_hkdf_ok=true`;
+    // Salt dibuat sekali: export berikutnya tidak mengubah settings.backup_salt.
+    const exp2 = await fetchExportAt(BASE);
+    expect(exp2.res.status === 200, `export kedua status: ${exp2.res.status}`);
+    const saltAgain = backupSaltHex();
+    expect(saltAgain === saltHex, `backup_salt berubah: ${saltHex} -> ${saltAgain}`);
+    const parsed2 = parseJson(decryptBackupBytes(exp2.buf).toString('utf8'));
+    expect(parsed2?.tables && typeof parsed2.tables === 'object', 'export kedua tidak terdekripsi dengan salt yang sama');
+    return `salt_hex=${saltHex} salt_bytes=${saltHex.length / 2} salt_stabil=true hkdf_key_8byte=${hkdfHex} vault_key_8byte=${vaultHex} beda=true info=${BACKUP_HKDF_INFO} export_hkdf_ok=true`;
   });
 
   await check('F15-fu v1 backward compat: import payload JSON polos tanpa dekripsi -> 200 imported=true encrypted=false', async () => {
@@ -4862,6 +4906,22 @@ try {
     return `first=${first.status}/suppressed=${first.body.suppressed} second=${second.status}/suppressed=${second.body.suppressed}/suppressed_count=${second.body.suppressed_count} rows=1 telegram_calls_delta=${delta.calls} sent_at=${sent.sent_at}`;
   });
 
+  await check('F16 crit tidak pernah diredam dedupe: 2 alert crit dedupe_key sama -> 2 baris, suppressed_count=0', async () => {
+    const a = await postJson('/api/alerts', { kind: 'f16.crit', severity: 'crit', ref: 'f16-crit', dedupe_key: 'f16-crit-1', body: { seq: 1 } });
+    expect(a.status === 201 && a.body?.suppressed === false && a.body?.alert?.id, `crit pertama: ${a.status} ${a.raw.slice(0, 200)}`);
+    const b = await postJson('/api/alerts', { kind: 'f16.crit', severity: 'crit', ref: 'f16-crit', dedupe_key: 'f16-crit-1', body: { seq: 2 } });
+    expect(b.status === 201 && b.body?.suppressed === false && b.body?.alert?.id !== a.body.alert.id, `crit kedua: ${b.status} ${b.raw.slice(0, 240)}`);
+    const rows = allSql("SELECT id, suppressed_count FROM alerts WHERE dedupe_key = 'f16-crit-1' ORDER BY id ASC");
+    expect(rows.length === 2 && rows.every((r) => r.suppressed_count === 0), `baris crit: ${JSON.stringify(rows)}`);
+    // Kirim keduanya via cron supaya tidak mengganggu check berikutnya (2 kirim).
+    const before = await mockStats();
+    const cron = await runCron('* * * * *');
+    expect(cron.status === 200, `cron crit: ${cron.status}`);
+    const delta = await telegramDelta(before);
+    expect(delta.calls === 2, `dua alert crit harus 2 kirim: ${delta.calls}`);
+    return `crit1_id=${a.body.alert.id} crit2_id=${b.body.alert.id} rows=2 suppressed_count=0 telegram_calls_delta=${delta.calls}`;
+  });
+
   await check('F16 silence 5 menit: PATCH silence -> tidak dikirim; setelah silenced_until dimundurkan -> terkirim', async () => {
     const created = await postJson('/api/alerts', { kind: 'f16.silence', severity: 'warn', ref: 'f16-silence', dedupe_key: 'f16-silence-1', body: { note: 'senyapkan' } });
     expect(created.status === 201 && created.body?.alert?.id, `buat alert silence: ${created.status} ${created.raw.slice(0, 200)}`);
@@ -4885,7 +4945,7 @@ try {
     return `alert_id=${id} silenced_until=${silenced.body.alert.silenced_until} cron_saat_silence_sent=false calls_delta=${delta1.calls} backdate_silenced_until=${row2.silenced_until} sent_at=${row2.sent_at} calls_delta_setelah=${delta2.calls}`;
   });
 
-  await check('F16 Telegram gagal 5x: error tercatat, attempts=5, tidak ada retry ke-6; pulih -> tetap tidak dikirim', async () => {
+  await check('F16 Telegram gagal 5x: error tercatat, attempts=5, event alert.dead sekali, ?failed=1 memuat, tidak ada retry ke-6', async () => {
     await setTelegramFail(true);
     const created = await postJson('/api/alerts', { kind: 'f16.fail', severity: 'crit', ref: 'f16-fail', dedupe_key: 'f16-fail-1', body: { note: 'gagal kirim' } });
     expect(created.status === 201 && created.body?.alert?.id, `buat alert gagal: ${created.status} ${created.raw.slice(0, 200)}`);
@@ -4906,7 +4966,13 @@ try {
     const deltaAfter = await telegramDelta(beforeRecover);
     const rowAfter = allSql('SELECT sent_at, attempts, error FROM alerts WHERE id = ?', [id])[0];
     expect(deltaAfter.calls === 0 && rowAfter.attempts === 5 && rowAfter.sent_at === null, `retry ke-6 tidak boleh terjadi: calls=${deltaAfter.calls} row=${JSON.stringify(rowAfter)}`);
-    return `alert_id=${id} attempts=${row.attempts} error=${row.error} sent_at=null telegram_attempts_delta=${delta.calls} max_attempts=5 retry_ke6=false`;
+    // Event alert.dead tercatat SEKALI (tidak bertambah saat cron berikutnya).
+    const deadEvents = allSql("SELECT ref, body FROM events WHERE kind = 'alert.dead' AND ref = ?", [`alert:${id}`]);
+    expect(deadEvents.length === 1, `event alert.dead=${deadEvents.length}`);
+    // GET /api/alerts?failed=1 memuat alert ini.
+    const failedList = await getJson('/api/alerts?failed=1');
+    expect(failedList.status === 200 && Array.isArray(failedList.body?.alerts) && failedList.body.alerts.some((a) => a.id === id), `failed=1 tidak memuat alert: ${failedList.status} ${failedList.raw.slice(0, 240)}`);
+    return `alert_id=${id} attempts=${row.attempts} error=${row.error} sent_at=null telegram_attempts_delta=${delta.calls} max_attempts=5 retry_ke6=false alert_dead_events=${deadEvents.length} failed_list_ada=true`;
   });
 
   await check('F16 insiden: buka -> alert crit terkirim + banner dashboard tampil; tutup -> banner hilang, timeline 2 entri', async () => {
@@ -4950,6 +5016,193 @@ try {
     return `incident_id=${inc.id} alert_severity=${alertRows[0].severity} alert_sent_at=${alertSent.sent_at} telegram_calls_delta=${delta.calls} banner_open=ya banner_closed=tidak timeline=${closedInc.timeline.map((e) => e.action).join('->')} (${closedInc.timeline.length} entri)`;
   });
 
+  await check('F16 GET /api/alerts limit default 100 (maks 500, >500 -> 422); cron hapus alert > 90 hari, yang muda tetap', async () => {
+    for (let i = 0; i < 120; i++) {
+      runSql(
+        "INSERT INTO alerts (kind, severity, ref, body, dedupe_key, created_at, suppressed_count, attempts) VALUES ('f16.limit', 'info', 'f16-limit', NULL, NULL, datetime('now'), 0, 0)",
+      );
+    }
+    runSql(
+      "INSERT INTO alerts (kind, severity, ref, body, dedupe_key, created_at, suppressed_count, attempts) VALUES ('f16.old', 'info', 'f16-old', NULL, NULL, datetime('now', '-91 days'), 0, 0)",
+    );
+    runSql(
+      "INSERT INTO alerts (kind, severity, ref, body, dedupe_key, created_at, suppressed_count, attempts) VALUES ('f16.young', 'info', 'f16-young', NULL, NULL, datetime('now', '-89 days'), 0, 0)",
+    );
+    const def = await getJson('/api/alerts');
+    expect(def.status === 200 && def.body?.count === 100 && def.body?.limit === 100 && def.body.alerts.length === 100, `default limit: ${def.status} ${def.raw.slice(0, 160)}`);
+    const max = await getJson('/api/alerts?limit=500');
+    expect(max.status === 200 && max.body?.count >= 120 && max.body.count <= 500, `limit=500: ${max.status} count=${max.body?.count}`);
+    const over = await getJson('/api/alerts?limit=501');
+    expect(over.status === 422 && over.body?.code === 'VALIDATION', `limit=501: ${over.status} ${over.raw.slice(0, 160)}`);
+    const zero = await getJson('/api/alerts?limit=0');
+    expect(zero.status === 422 && zero.body?.code === 'VALIDATION', `limit=0: ${zero.status} ${zero.raw.slice(0, 160)}`);
+    const cron = await runCron('* * * * *');
+    expect(cron.status === 200, `cron purge alert: ${cron.status}`);
+    const oldLeft = allSql("SELECT COUNT(*) AS n FROM alerts WHERE kind = 'f16.old'")[0]?.n ?? -1;
+    const youngLeft = allSql("SELECT COUNT(*) AS n FROM alerts WHERE kind = 'f16.young'")[0]?.n ?? -1;
+    expect(oldLeft === 0 && youngLeft === 1, `purge 90 hari: old=${oldLeft} young=${youngLeft}`);
+    return `default_count=${def.body.count} limit500_count=${max.body.count} limit501=${over.status}/${over.body.code} limit0=${zero.status}/${zero.body.code} alert_91hari_tersisa=${oldLeft} alert_89hari_tersisa=${youngLeft}`;
+  });
+
+  // ================= Fase 17 — M17 metrik & laporan =================
+
+  const f17 = {};
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const f17Now = new Date();
+  const f17Today = f17Now.toISOString().slice(0, 10);
+  const f17DateDaysAgo = (n) => new Date(Date.UTC(f17Now.getUTCFullYear(), f17Now.getUTCMonth(), f17Now.getUTCDate() - n)).toISOString().slice(0, 10);
+  const f17Yesterday = f17DateDaysAgo(1);
+  const nearestRank = (sorted, p) => sorted[Math.min(Math.max(Math.ceil((p / 100) * sorted.length) - 1, 0), sorted.length - 1)];
+
+  await check('F17 rollup jam dari 10 requests berlatensi diketahui: requests/errors/tokens benar, p50 & p95 = hitungan manual', async () => {
+    const latencies = [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000];
+    runSql("DELETE FROM requests WHERE provider_slug = 'f17-p1'");
+    runSql("DELETE FROM metrics_rollup WHERE provider_slug = 'f17-p1'");
+    let manualTokens = 0;
+    let manualErrors = 0;
+    for (let i = 1; i <= 10; i++) {
+      const status = i === 9 ? 500 : i === 10 ? 429 : 200;
+      const err = status >= 400 ? `http_${status}` : null;
+      const prompt = i;
+      const completion = i * 2;
+      manualTokens += prompt + completion;
+      if (status >= 400) manualErrors += 1;
+      runSql(
+        `INSERT INTO requests (client, model_alias, provider_slug, account_id, attempt, status, latency_ms, prompt_tokens, completion_tokens, cached, err)
+         VALUES ('smoke', 'f17-m', 'f17-p1', NULL, 1, ?, ?, ?, ?, 0, ?)`,
+        [status, i * 100, prompt, completion, err],
+      );
+    }
+    const sorted = [...latencies].sort((a, b) => a - b);
+    const manualP50 = nearestRank(sorted, 50);
+    const manualP95 = nearestRank(sorted, 95);
+    const cron = await runCron('0 * * * *');
+    expect(cron.status === 200, `cron metrik jam: ${cron.status} ${cron.raw.slice(0, 200)}`);
+    const rows = allSql("SELECT bucket, bucket_start, provider_slug, requests, errors, tokens, p50, p95 FROM metrics_rollup WHERE bucket = '1h' AND provider_slug = 'f17-p1' ORDER BY bucket_start DESC");
+    expect(rows.length === 1, `baris rollup 1h f17-p1=${rows.length}: ${JSON.stringify(rows)}`);
+    const row = rows[0];
+    expect(row.requests === 10 && row.errors === manualErrors && row.tokens === manualTokens, `angka rollup salah: ${JSON.stringify(row)} manual errors=${manualErrors} tokens=${manualTokens}`);
+    expect(row.p50 === manualP50 && row.p95 === manualP95, `persentil salah: rollup p50=${row.p50} p95=${row.p95} manual p50=${manualP50} p95=${manualP95}`);
+    f17.bucketStart = row.bucket_start;
+    return `latensi=${latencies.join(',')} manual: requests=10 errors=${manualErrors} tokens=${manualTokens} p50=${manualP50} p95=${manualP95} | bucket 1h=${row.bucket_start} requests=${row.requests} errors=${row.errors} tokens=${row.tokens} p50=${row.p50} p95=${row.p95}`;
+  });
+
+  await check('F17 cron dua kali pada bucket sama -> angka tidak dobel (idempoten, hitung ulang)', async () => {
+    const before = allSql("SELECT bucket_start, requests, errors, tokens, p50, p95 FROM metrics_rollup WHERE bucket = '1h' AND provider_slug = 'f17-p1' ORDER BY bucket_start DESC")[0];
+    const cron = await runCron('0 * * * *');
+    expect(cron.status === 200, `cron metrik jam ulang: ${cron.status}`);
+    const after = allSql("SELECT bucket_start, requests, errors, tokens, p50, p95 FROM metrics_rollup WHERE bucket = '1h' AND provider_slug = 'f17-p1' ORDER BY bucket_start DESC");
+    expect(after.length === 1, `jumlah baris setelah cron ulang=${after.length}`);
+    const row = after[0];
+    expect(
+      row.bucket_start === before.bucket_start && row.requests === before.requests && row.errors === before.errors && row.tokens === before.tokens && row.p50 === before.p50 && row.p95 === before.p95,
+      `angka berubah/dobel: sebelum=${JSON.stringify(before)} sesudah=${JSON.stringify(row)}`,
+    );
+    expect(row.requests === 10 && row.tokens === 165, `angka tidak sesuai: ${JSON.stringify(row)}`);
+    return `bucket=${row.bucket_start} sebelum(requests=${before.requests},tokens=${before.tokens}) sesudah(requests=${row.requests},tokens=${row.tokens}) baris=${after.length} dobel=false`;
+  });
+
+  await check('F17 cohort: akun dibuat 10 hari lalu, dormant 3 hari lalu -> bertahan=7 hari (median/p25/p75)', async () => {
+    runSql("DELETE FROM accounts WHERE provider_slug = 'f17-cohort'");
+    runSql(
+      `INSERT INTO accounts (alias, provider_slug, email, created_at, dormant_at)
+       VALUES ('f17-cohort-1@f17.test', 'f17-cohort', 'f17-cohort@example.com', datetime('now', '-10 days'), datetime('now', '-3 days'))`,
+    );
+    const res = await getJson('/api/report/cohort');
+    expect(res.status === 200 && Array.isArray(res.body?.providers), `report cohort: ${res.status} ${res.raw.slice(0, 200)}`);
+    const row = res.body.providers.find((p) => p.provider_slug === 'f17-cohort');
+    expect(row && row.accounts === 1, `baris cohort f17-cohort: ${JSON.stringify(row)}`);
+    expect(row.median_days === 7 && row.p25_days === 7 && row.p75_days === 7, `hari bertahan salah: ${JSON.stringify(row)}`);
+    return `provider=f17-cohort accounts=${row.accounts} median_days=${row.median_days} p25_days=${row.p25_days} p75_days=${row.p75_days} (dibuat -10h, dormant -3h -> 7)`;
+  });
+
+  await check('F17 cost: gabung bucket jam -> hari, token per provider per hari, hari kosong=0', async () => {
+    // Tambah satu bucket jam kemarin (tanpa raw request) untuk menguji merge harian.
+    runSql(
+      `INSERT OR REPLACE INTO metrics_rollup (bucket, bucket_start, provider_slug, requests, errors, p50, p95, tokens)
+       VALUES ('1h', ?, 'f17-p1', 1, 0, 10, 10, 35)`,
+      [`${f17Yesterday} 12:00:00`],
+    );
+    const cron = await runCron('0 0 * * *');
+    expect(cron.status === 200, `cron metrik harian: ${cron.status}`);
+    const dayRows = allSql("SELECT bucket_start, provider_slug, requests, errors, tokens, p50, p95 FROM metrics_rollup WHERE bucket = '1d' AND provider_slug = 'f17-p1' ORDER BY bucket_start ASC");
+    const todayRow = dayRows.find((r) => r.bucket_start === f17Today);
+    const yestRow = dayRows.find((r) => r.bucket_start === f17Yesterday);
+    expect(todayRow && todayRow.tokens === 165 && todayRow.requests === 10 && todayRow.errors === 2 && todayRow.p50 === 500 && todayRow.p95 === 1000, `bucket 1d hari ini: ${JSON.stringify(todayRow)}`);
+    expect(yestRow && yestRow.tokens === 35 && yestRow.requests === 1, `bucket 1d kemarin: ${JSON.stringify(yestRow)}`);
+    const res = await getJson('/api/report/cost?days=7');
+    expect(res.status === 200 && Array.isArray(res.body?.providers), `report cost: ${res.status} ${res.raw.slice(0, 200)}`);
+    const p = res.body.providers.find((x) => x.provider_slug === 'f17-p1');
+    expect(p && p.by_day.length === 7, `by_day f17-p1: ${JSON.stringify(p)}`);
+    const byDate = Object.fromEntries(p.by_day.map((d) => [d.date, d.tokens]));
+    const emptyDay = f17DateDaysAgo(2);
+    expect(byDate[f17Today] === 165 && byDate[f17Yesterday] === 35 && byDate[emptyDay] === 0, `token per hari salah: ${JSON.stringify(byDate)}`);
+    expect(p.total_tokens === 200, `total token f17-p1=${p.total_tokens}`);
+    f17.costProviderCount = res.body.providers.length;
+    return `hari_ini(${f17Today})=${byDate[f17Today]} kemarin(${f17Yesterday})=${byDate[f17Yesterday]} kosong(${emptyDay})=${byDate[emptyDay]} total=${p.total_tokens} bucket1d_rows=${dayRows.length} providers=${res.body.providers.length}`;
+  });
+
+  await check('F17 CSV cohort & cost: header benar, baris = jumlah provider + header, content-type text/csv, tanpa BOM', async () => {
+    const cohortJson = await getJson('/api/report/cohort');
+    const cohortRes = await fetch(`${BASE}/api/report.csv?type=cohort`, { headers: authHeaders() });
+    const cohortRaw = await cohortRes.text();
+    const cohortLines = cohortRaw.trimEnd().split('\n');
+    expect(cohortRes.status === 200, `csv cohort status: ${cohortRes.status}`);
+    expect(String(cohortRes.headers.get('content-type') ?? '').startsWith('text/csv'), `content-type csv cohort: ${cohortRes.headers.get('content-type')}`);
+    expect(cohortRaw.charCodeAt(0) !== 0xfeff && !Buffer.from(cohortRaw, 'utf8').subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), 'csv cohort memuat BOM');
+    expect(cohortLines[0] === 'provider_slug,accounts,median_days,p25_days,p75_days', `header csv cohort: ${cohortLines[0]}`);
+    expect(cohortLines.length === cohortJson.body.providers.length + 1, `baris csv cohort=${cohortLines.length} provider=${cohortJson.body.providers.length}`);
+
+    const costJson = await getJson('/api/report/cost?days=7');
+    const costRes = await fetch(`${BASE}/api/report.csv?type=cost&days=7`, { headers: authHeaders() });
+    const costRaw = await costRes.text();
+    const costLines = costRaw.trimEnd().split('\n');
+    expect(costRes.status === 200, `csv cost status: ${costRes.status}`);
+    expect(String(costRes.headers.get('content-type') ?? '').startsWith('text/csv'), `content-type csv cost: ${costRes.headers.get('content-type')}`);
+    expect(costRaw.charCodeAt(0) !== 0xfeff && !Buffer.from(costRaw, 'utf8').subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), 'csv cost memuat BOM');
+    expect(costLines[0] === 'provider_slug,days,total_tokens', `header csv cost: ${costLines[0]}`);
+    expect(costLines.length === costJson.body.providers.length + 1, `baris csv cost=${costLines.length} provider=${costJson.body.providers.length}`);
+    const f17CsvLine = costLines.find((l) => l.startsWith('f17-p1,'));
+    expect(f17CsvLine === 'f17-p1,7,200', `baris csv f17-p1: ${f17CsvLine}`);
+    const badType = await getJson('/api/report.csv?type=salah');
+    expect(badType.status === 422 && badType.body?.code === 'VALIDATION', `type salah: ${badType.status} ${badType.raw.slice(0, 160)}`);
+    return `cohort_header="${cohortLines[0]}" cohort_lines=${cohortLines.length} (providers=${cohortJson.body.providers.length}+header) cost_header="${costLines[0]}" cost_lines=${costLines.length} (providers=${costJson.body.providers.length}+header) f17_line="${f17CsvLine}" content_type=text/csv bom=tidak`;
+  });
+
+  await check('F17 retensi: requests > 30 hari & metrics_rollup > 400 hari dipangkas cron harian, yang lebih muda tetap', async () => {
+    const oldDate = f17DateDaysAgo(401);
+    const youngDate = f17DateDaysAgo(399);
+    runSql("DELETE FROM requests WHERE provider_slug = 'f17-old'");
+    runSql("DELETE FROM metrics_rollup WHERE provider_slug = 'f17-old'");
+    runSql(
+      `INSERT INTO requests (client, model_alias, provider_slug, account_id, attempt, status, latency_ms, prompt_tokens, completion_tokens, cached, err, ts)
+       VALUES ('smoke', 'f17-m', 'f17-old', NULL, 1, 200, 50, 1, 1, 0, NULL, datetime('now', '-31 days'))`,
+    );
+    runSql(
+      `INSERT INTO requests (client, model_alias, provider_slug, account_id, attempt, status, latency_ms, prompt_tokens, completion_tokens, cached, err, ts)
+       VALUES ('smoke', 'f17-m', 'f17-old', NULL, 1, 200, 60, 1, 1, 0, NULL, datetime('now', '-29 days'))`,
+    );
+    runSql(
+      `INSERT INTO metrics_rollup (bucket, bucket_start, provider_slug, requests, errors, p50, p95, tokens)
+       VALUES ('1h', ?, 'f17-old', 5, 0, 1, 2, 100)`,
+      [`${oldDate} 00:00:00`],
+    );
+    runSql(
+      `INSERT INTO metrics_rollup (bucket, bucket_start, provider_slug, requests, errors, p50, p95, tokens)
+       VALUES ('1h', ?, 'f17-old', 6, 0, 1, 2, 200)`,
+      [`${youngDate} 00:00:00`],
+    );
+    const cron = await runCron('0 0 * * *');
+    expect(cron.status === 200, `cron retensi: ${cron.status}`);
+    const reqLeft = allSql("SELECT COUNT(*) AS n FROM requests WHERE provider_slug = 'f17-old'")[0]?.n ?? -1;
+    const reqOldLeft = allSql("SELECT COUNT(*) AS n FROM requests WHERE provider_slug = 'f17-old' AND datetime(ts) < datetime('now', '-30 days')")[0]?.n ?? -1;
+    expect(reqLeft === 1 && reqOldLeft === 0, `retensi requests: left=${reqLeft} old=${reqOldLeft}`);
+    const oldLeft = allSql("SELECT COUNT(*) AS n FROM metrics_rollup WHERE provider_slug = 'f17-old' AND bucket_start LIKE ?", [`${oldDate}%`])[0]?.n ?? -1;
+    const youngLeft = allSql("SELECT COUNT(*) AS n FROM metrics_rollup WHERE provider_slug = 'f17-old' AND bucket_start LIKE ?", [`${youngDate}%`])[0]?.n ?? -1;
+    expect(oldLeft === 0 && youngLeft >= 1, `retensi metrics: old401=${oldLeft} young399=${youngLeft}`);
+    return `requests_31hari_tersisa=0 requests_29hari_tersisa=${reqLeft} metrics_401hari(${oldDate})=${oldLeft} metrics_399hari(${youngDate})=${youngLeft} (1h+1d)`;
+  });
+
   stopMock(mockChild);
 
   // Server F10/F11/F12 sudah selesai dipakai; matikan sebelum akses DB (purgeFixtures)
@@ -4978,7 +5231,7 @@ try {
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 
-console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10 + Fase 11 + Fase 12 + Fase 13 + Fase 14 + Fase 15 + Fase 16) =====');
+console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10 + Fase 11 + Fase 12 + Fase 13 + Fase 14 + Fase 15 + Fase 16 + Fase 17) =====');
 for (const [index, result] of results.entries()) {
   console.log(`${result.ok ? 'PASS' : 'FAIL'} [${index + 1}] ${result.name}`);
   console.log(`     -> ${String(result.detail).split('\n')[0]}`);

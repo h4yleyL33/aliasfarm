@@ -16,6 +16,7 @@ import { runPurgeCron } from './modules/purge.js';
 import { runBackupCron } from './modules/backup.js';
 import { runDomainHealthCron } from './modules/domains.js';
 import { runAlertCron } from './modules/alerts.js';
+import { runMetricsDailyCron, runMetricsHourlyCron } from './modules/metrics.js';
 
 const app = new Hono<AppEnv>();
 
@@ -95,6 +96,9 @@ async function scheduled(controller: ScheduledController, env: Env): Promise<voi
   if (controller.cron === '0 * * * *') {
     const removed = await purgeExpiredCache(env.DB);
     console.log('cron_cache_purge', JSON.stringify({ removed }));
+    // M17: rollup metrik per bucket jam (idempoten, hitung ulang).
+    const metrics = await runMetricsHourlyCron(env);
+    console.log('cron_metrics_hourly', JSON.stringify(metrics));
     // M18: backup per jam ke inc/YYYY-MM-DDTHH.sql + manifest, prune > 7 hari.
     const inc = await runBackupCron(env, 'inc');
     console.log('cron_backup_inc', JSON.stringify({ key: inc.key, size: inc.size, sha256: inc.sha256, pruned: inc.pruned }));
@@ -109,6 +113,9 @@ async function scheduled(controller: ScheduledController, env: Env): Promise<voi
     const clientKeys = await resetClientKeyTokens(env.DB);
     const accounts = await resetUsedToday(env.DB);
     console.log('cron_daily_reset', JSON.stringify({ client_keys: clientKeys, accounts }));
+    // M17: gabung bucket jam -> hari, retensi requests 30 hari + metrics 400 hari.
+    const metrics = await runMetricsDailyCron(env);
+    console.log('cron_metrics_daily', JSON.stringify(metrics));
   }
   if (controller.cron === '30 3 * * *') {
     // M11: selalu dry-run + `purge.report`; apply bila purge_enabled=1

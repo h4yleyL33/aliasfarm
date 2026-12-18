@@ -13,9 +13,10 @@
  *   `POST /api/import` dengan checksum SHA-256 body di header `x-checksum`.
  */
 import type { Env } from '../env.js';
-import { deriveBackupKey } from '../lib/crypto.js';
+import { BACKUP_SALT_BYTES, deriveBackupKey } from '../lib/crypto.js';
 import { AppError } from '../lib/errors.js';
 import { recordEvent } from '../lib/events.js';
+import { getSetting } from '../lib/settings.js';
 
 export const INC_RETENTION_DAYS = 7;
 export const FULL_RETENTION_DAYS = 30;
@@ -119,35 +120,87 @@ export function exportChecksumOf(bytes: Uint8Array): Promise<string> {
   return sha256Hex(bytes);
 }
 
-/** Kunci enkripsi payload backup/export: AES-256-GCM via HKDF-SHA256 dari VAULT_KEY. */
-async function backupCryptoKey(env: Env): Promise<CryptoKey> {
-  if (!env.VAULT_KEY) throw new AppError('INTERNAL', 'VAULT_KEY belum diset');
-  return deriveBackupKey(env.VAULT_KEY);
+export const BACKUP_SALT_SETTING = 'backup_salt';
+
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
 }
 
 /**
- * Format payload terenkripsi: 12 byte nonce di awal + ciphertext AES-GCM
- * (termasuk tag 16 byte). Tidak ada header tambahan.
+ * Salt HKDF acak 16 byte, dibuat sekali saat pertama dipakai dan disimpan
+ * sebagai hex di `settings.backup_salt`. Idempoten (INSERT OR IGNORE + baca ulang).
  */
+export async function getOrCreateBackupSalt(db: D1Database): Promise<Uint8Array> {
+  const saltPattern = new RegExp(`^[0-9a-f]{${BACKUP_SALT_BYTES * 2}}$`);
+  const existing = await getSetting(db, BACKUP_SALT_SETTING);
+  if (existing && saltPattern.test(existing)) return hexToBytes(existing);
+  const fresh = toHex(crypto.getRandomValues(new Uint8Array(BACKUP_SALT_BYTES)).buffer);
+  await db
+    .prepare(`INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)`)
+    .bind(BACKUP_SALT_SETTING, fresh)
+    .run();
+  const saved = await getSetting(db, BACKUP_SALT_SETTING);
+  if (!saved || !saltPattern.test(saved)) throw new AppError('INTERNAL', 'backup_salt tidak valid');
+  return hexToBytes(saved);
+}
+
+/**
+ * Format payload terenkripsi v3:
+ *   4 byte magic "AFB3" + salt acak 16 byte + nonce 12 byte + ciphertext AES-GCM (termasuk tag 16 byte).
+ * Salt ikut di envelope (bukan rahasia) supaya export bisa diimpor ke DB kosong.
+ * Payload lama tanpa magic (nonce+ct) tetap didukung memakai salt tetap v2.
+ */
+const BACKUP_MAGIC = new Uint8Array([0x41, 0x46, 0x42, 0x33]); // "AFB3"
+const BACKUP_HEADER_BYTES = BACKUP_MAGIC.byteLength + BACKUP_SALT_BYTES + BACKUP_NONCE_BYTES;
+const LEGACY_BACKUP_SALT = 'aliasfarm-backup-v2';
+
+function hasMagic(payload: Uint8Array): boolean {
+  if (payload.byteLength < BACKUP_MAGIC.byteLength) return false;
+  for (let i = 0; i < BACKUP_MAGIC.byteLength; i++) {
+    if (payload[i] !== BACKUP_MAGIC[i]) return false;
+  }
+  return true;
+}
+
 export async function encryptBackupBytes(env: Env, plaintext: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
-  const key = await backupCryptoKey(env);
+  if (!env.VAULT_KEY) throw new AppError('INTERNAL', 'VAULT_KEY belum diset');
+  const salt = await getOrCreateBackupSalt(env.DB);
+  const key = await deriveBackupKey(env.VAULT_KEY, salt);
   const nonce = crypto.getRandomValues(new Uint8Array(BACKUP_NONCE_BYTES));
   const cipher = new Uint8Array(
     await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, key, plaintext),
   );
-  const out = new Uint8Array(BACKUP_NONCE_BYTES + cipher.byteLength);
-  out.set(nonce, 0);
-  out.set(cipher, BACKUP_NONCE_BYTES);
+  const out = new Uint8Array(BACKUP_HEADER_BYTES + cipher.byteLength);
+  out.set(BACKUP_MAGIC, 0);
+  out.set(salt, BACKUP_MAGIC.byteLength);
+  out.set(nonce, BACKUP_MAGIC.byteLength + BACKUP_SALT_BYTES);
+  out.set(cipher, BACKUP_HEADER_BYTES);
   return out;
 }
 
 export async function decryptBackupBytes(env: Env, payload: Uint8Array): Promise<Uint8Array> {
-  if (payload.byteLength <= BACKUP_NONCE_BYTES + 16) {
-    throw new AppError('DECRYPT_FAILED', { field: 'body', reason: 'too_short' });
+  if (!env.VAULT_KEY) throw new AppError('INTERNAL', 'VAULT_KEY belum diset');
+  let nonce: Uint8Array;
+  let cipher: Uint8Array;
+  let key: CryptoKey;
+  if (hasMagic(payload)) {
+    if (payload.byteLength <= BACKUP_HEADER_BYTES + 16) {
+      throw new AppError('DECRYPT_FAILED', { field: 'body', reason: 'too_short' });
+    }
+    const salt = payload.slice(BACKUP_MAGIC.byteLength, BACKUP_MAGIC.byteLength + BACKUP_SALT_BYTES);
+    nonce = payload.slice(BACKUP_MAGIC.byteLength + BACKUP_SALT_BYTES, BACKUP_HEADER_BYTES);
+    cipher = payload.slice(BACKUP_HEADER_BYTES);
+    key = await deriveBackupKey(env.VAULT_KEY, salt);
+  } else {
+    if (payload.byteLength <= BACKUP_NONCE_BYTES + 16) {
+      throw new AppError('DECRYPT_FAILED', { field: 'body', reason: 'too_short' });
+    }
+    key = await deriveBackupKey(env.VAULT_KEY, new TextEncoder().encode(LEGACY_BACKUP_SALT));
+    nonce = payload.slice(0, BACKUP_NONCE_BYTES);
+    cipher = payload.slice(BACKUP_NONCE_BYTES);
   }
-  const key = await backupCryptoKey(env);
-  const nonce = payload.slice(0, BACKUP_NONCE_BYTES);
-  const cipher = payload.slice(BACKUP_NONCE_BYTES);
   try {
     const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, key, cipher);
     return new Uint8Array(plain);

@@ -12,9 +12,13 @@ versi produksi hanya mengganti `--local` menjadi `--remote` (atau memakai
 - Cron harian (`0 4 * * *`) menulis `backup/YYYY-MM-DD.sql` + manifest
   `backup/YYYY-MM-DD.sql.manifest.json` (retensi 30 hari).
 - Payload SQL di R2 **terenkripsi AES-256-GCM** dengan kunci turunan
-  **HKDF-SHA256** dari `VAULT_KEY` (salt `aliasfarm-backup-v2`, info
-  `aliasfarm-backup-v2`), terpisah dari vault key. Format objek: 12 byte nonce
-  pertama, disusul ciphertext + tag GCM 16 byte. `sha256` (objek, manifest
+  **HKDF-SHA256** dari `VAULT_KEY` (salt acak 16 byte di
+  `settings.backup_salt`, dibuat sekali; info `aliasfarm-backup-v2`),
+  terpisah dari vault key. Format objek v3: `AFB3` (4 byte) + salt 16 byte +
+  nonce 12 byte + ciphertext + tag GCM 16 byte. Salt ikut envelope (bukan
+  rahasia) sehingga file bisa didekripsi tanpa membaca D1 lebih dulu. Payload
+  lama tanpa magic (nonce 12 byte + ciphertext) tetap didukung dengan salt
+  tetap lama `aliasfarm-backup-v2`. `sha256` (objek, manifest
   `files[].sha256`, kolom `backups.sha256`, `customMetadata.sha256`, dan header
   `x-checksum` export) selalu dihitung atas **ciphertext**.
 - Backward compat v1: file lama tanpa `manifest.crypto` (payload JSON/SQL
@@ -85,8 +89,11 @@ lebih dulu. Verifikasi sha256 ciphertext terhadap manifest/baris `backups`
 Dekripsi manual (VAULT_KEY sama dengan saat backup):
 
 ```bash
-node -e "const c=require('crypto'),f=require('fs');const k=Buffer.from(c.hkdfSync('sha256',Buffer.from(process.env.VAULT_KEY),Buffer.from('aliasfarm-backup-v2'),Buffer.from('aliasfarm-backup-v2'),32));const b=f.readFileSync('backup.sql');const d=c.createDecipheriv('aes-256-gcm',k,b.subarray(0,12));d.setAuthTag(b.subarray(b.length-16));f.writeFileSync('backup.decrypted.sql',Buffer.concat([d.update(b.subarray(12,b.length-16)),d.final()]));"
+node -e "const c=require('crypto'),f=require('fs');const b=f.readFileSync('backup.sql');const v3=b.subarray(0,4).toString()==='AFB3';const salt=v3?b.subarray(4,20):Buffer.from('aliasfarm-backup-v2');const k=Buffer.from(c.hkdfSync('sha256',Buffer.from(process.env.VAULT_KEY),salt,Buffer.from('aliasfarm-backup-v2'),32));const n=v3?20:0;const d=c.createDecipheriv('aes-256-gcm',k,b.subarray(n,n+12));d.setAuthTag(b.subarray(b.length-16));f.writeFileSync('backup.decrypted.sql',Buffer.concat([d.update(b.subarray(n+12,b.length-16)),d.final()]));"
 ```
+
+Salt acak yang dipakai juga tersimpan di D1:
+`wrangler d1 execute aliasfarm --remote --command "SELECT value FROM settings WHERE key='backup_salt'"`.
 
 Jika tag GCM tidak valid (VAULT_KEY salah atau ciphertext terpotong), perintah
 di atas gagal `Unsupported state or unable to authenticate data` — jangan

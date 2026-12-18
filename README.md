@@ -228,10 +228,15 @@ Fase 15 (M2 domain pool + policy backup/DR):
 
 Fase 15 follow-up (backup & v1 compat):
 
-- Kunci backup diturunkan via **HKDF-SHA256** dari `VAULT_KEY` dengan
-  salt/info `aliasfarm-backup-v2` (AES-256-GCM), terpisah dari vault key
-  (`SHA-256("aliasfarm:vault:v1:"+VAULT_KEY)`). Bukti 8 byte awal berbeda
-  dicetak di smoke `[197]`.
+- Kunci backup diturunkan via **HKDF-SHA256** dari `VAULT_KEY` dengan salt
+  acak 16 byte (dibuat sekali saat pertama dipakai, disimpan hex di
+  `settings.backup_salt`) dan info `aliasfarm-backup-v2` (AES-256-GCM),
+  terpisah dari vault key (`SHA-256("aliasfarm:vault:v1:"+VAULT_KEY)`). Bukti
+  8 byte awal berbeda dicetak di smoke `[197]`.
+- Envelope terenkripsi v3: `AFB3` (4) + salt (16) + nonce (12) + ciphertext +
+  tag (16); salt ikut envelope (bukan rahasia) supaya export bisa diimpor ke
+  DB kosong. Payload lama tanpa magic (nonce+ciphertext) tetap didukung
+  memakai salt tetap lama `aliasfarm-backup-v2`.
 - GCM tag gagal → kode error baru `422 DECRYPT_FAILED` (`detail.reason`
   `gcm_tag`/`too_short`), menggantikan `VALIDATION`.
 - Backward compat v1: payload JSON polos (diawali `{`) diimpor tanpa
@@ -270,6 +275,45 @@ Fase 16 (M16 alert & insiden):
   mencatat payload ke `/__stats` (`telegram_calls`, `telegram_payloads`);
   `POST /__telegram_fail {fail}` untuk mensimulasikan kegagalan (500).
 
+Follow-up Fase 16 (alert & backup):
+
+- `severity=crit` tidak pernah diredam dedupe: selalu baris baru.
+- `attempts=5` dan `sent_at IS NULL` → event `alert.dead` dicatat sekali per
+  alert (`ref: alert:<id>`); `GET /api/alerts?failed=1` memfilter alert mati.
+- `GET /api/alerts` default `limit=100`, maks 500 (`limit` di luar 1–500 →
+  `422 VALIDATION`).
+- Cron tiap menit memangkas alert yang `created_at`-nya lebih tua dari 90 hari.
+
+Fase 17 (M17 metrik & laporan):
+
+- Migrasi `014_metrics_m17.sql` membangun ulang `metrics_rollup` dengan
+  `bucket_start` di PK `(bucket, bucket_start, provider_slug)` + indeks
+  `ix_metrics_rollup_start`/`ix_metrics_rollup_provider`; `tokens NOT NULL
+  DEFAULT 0`; total tabel tetap 29.
+- `src/modules/metrics.ts`: cron tiap jam `0 * * * *` menjalankan
+  `runMetricsHourlyCron` — menghitung ulang bucket `1h` (jam sebelumnya dan
+  jam berjalan, format `YYYY-MM-DD HH:00:00` UTC) dari `requests`: `requests`,
+  `errors` (status `NULL`/`>=400` atau `err` terisi), `tokens`
+  (`prompt_tokens + completion_tokens`), `p50`/`p95` nearest-rank atas
+  `latency_ms` (bukan rata-rata). Idempoten: hapus bucket lalu upsert
+  (`ON CONFLICT DO UPDATE`), bukan menambah.
+- Cron harian `0 0 * * *` menjalankan `runMetricsDailyCron`: menggabungkan
+  bucket `1h` 31 hari terakhir menjadi bucket `1d` (`bucket_start=YYYY-MM-DD`;
+  p50/p95 harian dari `requests` mentah hari itu), lalu retensi: `requests`
+  > 30 hari dan `metrics_rollup` > 400 hari dipangkas.
+- `src/modules/reports.ts` + rute admin (Bearer `API_KEY`):
+  - `GET /api/report/cohort` → per provider: `accounts`, `median_days`,
+    `p25_days`, `p75_days` (persentil linear; hari bertahan =
+    `julianday(COALESCE(dormant_at, purged_at, now)) - julianday(created_at)`).
+  - `GET /api/report/cost?days=30` → `providers[].by_day[]` token per
+    provider per hari dari bucket `1d`; hari tanpa data bernilai `0`; `days`
+    1–400.
+  - `GET /api/report.csv?type=cohort|cost(&days=)` → `content-type:
+    text/csv; charset=utf-8`, header tetap
+    `provider_slug,accounts,median_days,p25_days,p75_days` atau
+    `provider_slug,days,total_tokens`, tanpa BOM; `type` lain → `422
+    VALIDATION`.
+
 ## Perintah
 
 ```bash
@@ -303,6 +347,8 @@ src/
   modules/model-map.ts # M12: model_map + alias enabled untuk /v1/models
   modules/purge.ts     # M11: kandidat purge, dry-run, arsip R2 + sha256, tombstone, cron 03:30
   modules/backup.ts    # M18: backup inc/full + manifest sha256, export/import JSON, retensi, drill
+  modules/metrics.ts   # M17: rollup metrik 1h/1d (p50/p95 nearest-rank), retensi requests/metrics
+  modules/reports.ts   # M17: laporan cohort & biaya token, ekspor CSV tanpa BOM
   modules/probes.ts    # M9: probe akun, cron */15, cooling/recovered/dormant, alert latensi
   modules/accounts.ts  # tulis/baca akun, segel rahasia, transisi state, warmup, eligible, cron warmup
   modules/personas.ts  # CRUD persona + usage + proteksi hapus
@@ -623,3 +669,15 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
     kirim Telegram max 5 percobaan, insiden membuka alert `crit` + timeline
     append-only, banner dashboard hanya insiden terbuka. Bukti di
     `docs/acceptance/F16.md`.
+34. Follow-up Fase 16 + Fase 17 (M17 metrik & laporan): (a) salt HKDF backup
+    acak 16 byte di `settings.backup_salt` (dibuat sekali), envelope v3
+    `AFB3`+salt+nonce+ciphertext agar export portabel ke DB kosong, payload
+    lama tanpa magic tetap didekripsi dengan salt tetap lama; (b) `crit` tidak
+    di-dedupe, `alert.dead` sekali per alert, `?failed=1`, limit default 100
+    maks 500, retensi alert 90 hari; (c) `metrics_rollup` diberi
+    `bucket_start` di PK (migrasi 014), rollup `1h` idempoten tiap jam dan
+    merge `1d` + retensi (`requests` 30 hari, `metrics_rollup` 400 hari) tiap
+    hari, persentil nearest-rank; (d) laporan cohort & cost (hari kosong 0)
+    serta CSV header tetap tanpa BOM; cron jam/hari memakai slot
+    `0 * * * *`/`0 0 * * *` yang sudah ada. Bukti di
+    `docs/acceptance/F17.md`.

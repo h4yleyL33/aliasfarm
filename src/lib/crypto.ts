@@ -132,18 +132,23 @@ export async function deriveVaultKey(vaultKey: string, keyVersion: number): Prom
   return crypto.subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
 }
 
-/** Fase 15 follow-up: kunci backup diturunkan via HKDF-SHA256, terpisah dari vault key. */
+/**
+ * Fase 15 follow-up: kunci backup diturunkan via HKDF-SHA256, terpisah dari
+ * vault key. Salt acak 16 byte disimpan di `settings.backup_salt` (dibuat
+ * sekali saat pertama dipakai); info tetap `aliasfarm-backup-v2`.
+ */
 export const BACKUP_KEY_INFO = 'aliasfarm-backup-v2';
-export const BACKUP_KEY_SALT = 'aliasfarm-backup-v2';
+export const BACKUP_SALT_BYTES = 16;
 
-export async function deriveBackupKey(vaultKey: string): Promise<CryptoKey> {
+export async function deriveBackupKey(vaultKey: string, salt: Uint8Array): Promise<CryptoKey> {
   if (!vaultKey) throw new Error('VAULT_KEY kosong');
+  if (salt.byteLength === 0) throw new Error('salt backup kosong');
   const base = await crypto.subtle.importKey('raw', encoder.encode(vaultKey), 'HKDF', false, ['deriveKey']);
   return crypto.subtle.deriveKey(
     {
       name: 'HKDF',
       hash: 'SHA-256',
-      salt: encoder.encode(BACKUP_KEY_SALT),
+      salt,
       info: encoder.encode(BACKUP_KEY_INFO),
     },
     base,

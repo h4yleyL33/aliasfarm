@@ -206,6 +206,27 @@ for (const required of ['ux_accounts_persona', 'idx_accounts_pick', 'idx_account
   );
 }
 
+// Fase 17: metrics_rollup punya bucket_start di PK + tokens NOT NULL (migrasi 014).
+{
+  const cols = db.prepare('PRAGMA table_info(metrics_rollup)').all();
+  const names = cols.map((c) => c.name);
+  const pk = cols.filter((c) => c.pk > 0).map((c) => c.name);
+  const shapeOk =
+    ['bucket', 'bucket_start', 'provider_slug', 'requests', 'errors', 'p50', 'p95', 'tokens'].every((n) =>
+      names.includes(n),
+    ) && pk.length === 3 && ['bucket', 'bucket_start', 'provider_slug'].every((n) => pk.includes(n));
+  const idx = db
+    .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='ix_metrics_rollup_start'")
+    .all();
+  line(
+    `cek tabel metrics_rollup (F17) -> ${
+      shapeOk && idx.length === 1
+        ? `ADA (PK=${pk.join(',')}, bucket_start, tokens, ix_metrics_rollup_start)`
+        : fail('metrics_rollup', JSON.stringify(cols))
+    }`,
+  );
+}
+
 // ---------- D. seed idempoten ----------
 
 line('');

@@ -118,6 +118,8 @@ import {
   type BackupKind,
 } from '../modules/backup.js';
 import {
+  ALERTS_DEFAULT_LIMIT,
+  ALERTS_MAX_LIMIT,
   ALERT_SEVERITIES,
   getAlert,
   listAlerts,
@@ -126,6 +128,15 @@ import {
   type AlertSeverity,
 } from '../modules/alerts.js';
 import { closeIncident, createIncident, listIncidents } from '../modules/incidents.js';
+import {
+  COHORT_CSV_HEADER,
+  COST_CSV_HEADER,
+  COST_DEFAULT_DAYS,
+  cohortCsv,
+  cohortReport,
+  costCsv,
+  costReport,
+} from '../modules/reports.js';
 import { probeAccountNow } from '../modules/probes.js';
 import { listCircuits, resetCircuit } from '../modules/circuits.js';
 import { clearCache } from '../modules/cache.js';
@@ -786,10 +797,25 @@ admin.post('/backup', async (c) => {
 
 // ---------- M16: alert & insiden (Fase 16) ----------
 
+function parseQueryInt(raw: string | undefined, field: string, fallback: number, min: number, max: number): number {
+  if (raw === undefined || raw === '') return fallback;
+  if (!/^\d+$/.test(raw)) throw new AppError('VALIDATION', { field });
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isInteger(value) || value < min || value > max) throw new AppError('VALIDATION', { field });
+  return value;
+}
+
 admin.get('/alerts', async (c) => {
   const since = c.req.query('since');
-  const alerts = await listAlerts(c.env.DB, since && since.length > 0 ? since : undefined);
-  return c.json({ alerts, count: alerts.length });
+  const failedRaw = c.req.query('failed');
+  const failed = failedRaw === '1' || failedRaw === 'true';
+  const limit = parseQueryInt(c.req.query('limit'), 'limit', ALERTS_DEFAULT_LIMIT, 1, ALERTS_MAX_LIMIT);
+  const alerts = await listAlerts(c.env.DB, {
+    since: since && since.length > 0 ? since : undefined,
+    failed,
+    limit,
+  });
+  return c.json({ alerts, count: alerts.length, limit });
 });
 
 admin.post('/alerts', async (c) => {
@@ -1277,6 +1303,39 @@ dashboard.post('/adapters', (c) => adaptersCreateHandler(c));
 dashboard.patch('/adapters/:slug', (c) => adaptersPatchHandler(c));
 
 dashboard.post('/adapters/:slug/test', (c) => adaptersTestHandler(c));
+
+// ---------- M17: laporan (Fase 17) ----------
+
+admin.get('/report/cohort', async (c) => {
+  const rows = await cohortReport(c.env.DB);
+  return c.json({ providers: rows, count: rows.length });
+});
+
+admin.get('/report/cost', async (c) => {
+  const days = parseQueryInt(c.req.query('days'), 'days', COST_DEFAULT_DAYS, 1, 400);
+  const report = await costReport(c.env.DB, days);
+  return c.json(report);
+});
+
+/** CSV: header tetap, tanpa BOM, content-type text/csv. */
+admin.get('/report.csv', async (c) => {
+  const type = c.req.query('type');
+  let csv: string;
+  if (type === 'cohort') {
+    csv = cohortCsv(await cohortReport(c.env.DB));
+  } else if (type === 'cost') {
+    const days = parseQueryInt(c.req.query('days'), 'days', COST_DEFAULT_DAYS, 1, 400);
+    csv = costCsv(await costReport(c.env.DB, days));
+  } else {
+    throw new AppError('VALIDATION', { field: 'type' });
+  }
+  return c.body(csv, 200, { 'content-type': 'text/csv; charset=utf-8' });
+});
+
+// Ekspor header CSV untuk acuan (dipakai smoke).
+admin.get('/report.csv/header', (c) => {
+  return c.json({ cohort: COHORT_CSV_HEADER, cost: COST_CSV_HEADER });
+});
 
 admin.all('*', () => {
   throw new AppError('NOT_FOUND');

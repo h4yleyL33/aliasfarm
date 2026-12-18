@@ -12,6 +12,7 @@
  */
 import type { Env } from '../env.js';
 import { AppError } from '../lib/errors.js';
+import { recordEvent } from '../lib/events.js';
 import { getSetting } from '../lib/settings.js';
 
 export const ALERT_SEVERITIES = ['info', 'warn', 'crit'] as const;
@@ -19,6 +20,9 @@ export type AlertSeverity = (typeof ALERT_SEVERITIES)[number];
 
 export const DEDUPE_WINDOW_MINUTES = 30;
 export const MAX_SEND_ATTEMPTS = 5;
+export const ALERT_RETENTION_DAYS = 90;
+export const ALERTS_DEFAULT_LIMIT = 100;
+export const ALERTS_MAX_LIMIT = 500;
 
 const SEVERITY_RANK: Record<AlertSeverity, number> = { info: 1, warn: 2, crit: 3 };
 
@@ -53,7 +57,8 @@ export interface RecordAlertResult {
 export async function recordAlert(db: D1Database, input: AlertInput): Promise<RecordAlertResult> {
   const dedupeKey = input.dedupe_key ?? null;
   const bodyText = input.body === undefined ? null : JSON.stringify(input.body);
-  if (dedupeKey) {
+  // severity=crit tidak pernah diredam dedupe: selalu baris baru.
+  if (dedupeKey && input.severity !== 'crit') {
     const existing = await db
       .prepare(
         `SELECT id, suppressed_count FROM alerts
@@ -132,14 +137,30 @@ export async function getAlert(db: D1Database, id: number): Promise<AlertRow | n
   return row ? toPublicAlert(row) : null;
 }
 
-export async function listAlerts(db: D1Database, since?: string, limit = 200): Promise<AlertRow[]> {
-  const capped = Math.min(Math.max(1, limit), 1000);
-  const { results } = since
-    ? await db
-        .prepare(`SELECT ${ALERT_COLUMNS} FROM alerts WHERE created_at > ? ORDER BY id DESC LIMIT ?`)
-        .bind(since, capped)
-        .all<RawAlertRow>()
-    : await db.prepare(`SELECT ${ALERT_COLUMNS} FROM alerts ORDER BY id DESC LIMIT ?`).bind(capped).all<RawAlertRow>();
+export interface ListAlertsOptions {
+  since?: string;
+  failed?: boolean;
+  limit?: number;
+}
+
+export async function listAlerts(db: D1Database, options: ListAlertsOptions = {}): Promise<AlertRow[]> {
+  const rawLimit = options.limit ?? ALERTS_DEFAULT_LIMIT;
+  const limit = Math.min(Math.max(1, rawLimit), ALERTS_MAX_LIMIT);
+  const where: string[] = [];
+  const bind: unknown[] = [];
+  if (options.since) {
+    where.push('created_at > ?');
+    bind.push(options.since);
+  }
+  if (options.failed) {
+    where.push('sent_at IS NULL AND attempts >= ?');
+    bind.push(MAX_SEND_ATTEMPTS);
+  }
+  const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const { results } = await db
+    .prepare(`SELECT ${ALERT_COLUMNS} FROM alerts ${clause} ORDER BY id DESC LIMIT ?`)
+    .bind(...bind, limit)
+    .all<RawAlertRow>();
   return (results ?? []).map(toPublicAlert);
 }
 
@@ -200,11 +221,20 @@ export interface AlertCronResult {
   below_threshold: number;
   sent: number;
   failed: number;
+  dead: number;
+  purged: number;
 }
 
 export async function runAlertCron(env: Env): Promise<AlertCronResult> {
   const minSeverity = await getAlertMinSeverity(env.DB);
   const minRank = severityRank(minSeverity);
+  // Retensi: hapus alert lebih tua dari 90 hari.
+  const purgeRes = await env.DB.prepare(
+    "DELETE FROM alerts WHERE created_at IS NOT NULL AND datetime(created_at) < datetime('now', ?)",
+  )
+    .bind(`-${ALERT_RETENTION_DAYS} days`)
+    .run();
+  const purged = Number(purgeRes.meta.changes ?? 0);
   const { results } = await env.DB.prepare(
     `SELECT ${ALERT_COLUMNS} FROM alerts
       WHERE sent_at IS NULL
@@ -216,7 +246,7 @@ export async function runAlertCron(env: Env): Promise<AlertCronResult> {
     .bind(MAX_SEND_ATTEMPTS)
     .all<RawAlertRow>();
 
-  const out: AlertCronResult = { candidates: 0, below_threshold: 0, sent: 0, failed: 0 };
+  const out: AlertCronResult = { candidates: 0, below_threshold: 0, sent: 0, failed: 0, dead: 0, purged };
   for (const alert of results ?? []) {
     if (severityRank(alert.severity) < minRank) {
       out.below_threshold += 1;
@@ -232,10 +262,30 @@ export async function runAlertCron(env: Env): Promise<AlertCronResult> {
         .run();
       out.sent += 1;
     } else {
+      const attemptsAfter = alert.attempts + 1;
       await env.DB.prepare('UPDATE alerts SET error = ?, attempts = attempts + 1 WHERE id = ?')
         .bind(result.error ?? 'unknown_error', alert.id)
         .run();
       out.failed += 1;
+      // attempts=5 dan belum terkirim -> event alert.dead (sekali saja per alert).
+      if (attemptsAfter >= MAX_SEND_ATTEMPTS) {
+        const deadRef = `alert:${alert.id}`;
+        const existing = await env.DB.prepare(
+          "SELECT 1 AS x FROM events WHERE kind = 'alert.dead' AND ref = ? LIMIT 1",
+        )
+          .bind(deadRef)
+          .first<{ x: number }>();
+        if (!existing) {
+          await recordEvent(env.DB, 'alert.dead', deadRef, {
+            alert_id: alert.id,
+            kind: alert.kind,
+            severity: alert.severity,
+            attempts: attemptsAfter,
+            error: result.error ?? 'unknown_error',
+          });
+          out.dead += 1;
+        }
+      }
     }
   }
   return out;
