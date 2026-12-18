@@ -13,14 +13,17 @@
  *   sha256 dicatat; bila tulis R2 gagal akun TIDAK dihapus dan masuk `failed`;
  * - setiap penghapusan menulis `tombstones` (retensi 90 hari, alias terkunci
  *   30 hari); tombstone > 90 hari dibersihkan saat apply;
+ * - hapus akun + orphan `requests`/`otps` + tombstone berada dalam satu batch
+ *   D1 (satu transaksi), jadi tidak ada baris yatim bila akun terhapus;
  * - setiap apply menulis event `purge.done` berisi hitungan.
  *
- * Cron 03:30 selalu menjalankan dry-run dan menulis `purge.report` ke `events`,
- * lalu apply hanya bila `purge_enabled = 1`.
+ * Cron 03:30 selalu menjalankan dry-run dan menulis `purge.report` ke `events`.
+ * Apply berjalan bila `purge_enabled = 1` (flag permanen, TIDAK pernah direset)
+ * atau `purge_once = 1` (sekali pakai; sesudah apply direset ke 0).
  */
 import type { Env } from '../env.js';
 import { recordEvent } from '../lib/events.js';
-import { getSettingBool } from '../lib/settings.js';
+import { getSettingBool, setSetting } from '../lib/settings.js';
 
 export const PURGE_DORMANT_DAYS = 90;
 export const TOMBSTONE_REUSE_DAYS = 30;
@@ -37,6 +40,8 @@ export interface PurgeArchived {
   id: number;
   archive_key: string;
   sha256: string;
+  requests_deleted: number;
+  otps_deleted: number;
 }
 
 export interface PurgeFailure {
@@ -49,13 +54,18 @@ export interface PurgeApplyResult extends PurgeCounts {
   aliases_purged: number;
   accounts_purged: number;
   tombstones_pruned: number;
+  requests_deleted: number;
+  otps_deleted: number;
   archived: PurgeArchived[];
   failed: PurgeFailure[];
 }
 
+export type PurgeTrigger = 'purge_enabled' | 'purge_once';
+
 export interface PurgeCronResult {
   applied: boolean;
   dry_run: PurgeCounts;
+  trigger?: PurgeTrigger;
   apply?: PurgeApplyResult;
 }
 
@@ -129,8 +139,14 @@ export async function purgeDryRun(db: D1Database): Promise<PurgeCounts> {
   };
 }
 
-/** Apply: arsip akun ke R2 lalu hapus; tombstone + event `purge.done`. */
-export async function purgeApply(env: Env): Promise<PurgeApplyResult> {
+/**
+ * Apply: arsip akun ke R2 lalu hapus; tombstone + event `purge.done`.
+ * `archiveBucket` bisa di-override oleh rute internal untuk menguji kegagalan R2.
+ */
+export async function purgeApply(
+  env: Env,
+  archiveBucket: Pick<R2Bucket, 'put'> = env.ARCHIVE,
+): Promise<PurgeApplyResult> {
   const db = env.DB;
   const [aliases, accounts] = await Promise.all([aliasCandidateRows(db), accountCandidateRows(db)]);
   let bytesEstimate = 0;
@@ -153,13 +169,15 @@ export async function purgeApply(env: Env): Promise<PurgeApplyResult> {
   const archived: PurgeArchived[] = [];
   const failed: PurgeFailure[] = [];
   let accountsPurged = 0;
+  let requestsDeleted = 0;
+  let otpsDeleted = 0;
   const date = utcDate();
   for (const row of accounts) {
     const json = JSON.stringify(row);
     const sha256 = await sha256Hex(json);
     const key = `archive/${date}/account-${row.id}.json`;
     try {
-      await env.ARCHIVE.put(key, json, {
+      await archiveBucket.put(key, json, {
         httpMetadata: { contentType: 'application/json' },
         customMetadata: { sha256, account_id: String(row.id) },
       });
@@ -167,12 +185,27 @@ export async function purgeApply(env: Env): Promise<PurgeApplyResult> {
       failed.push({ id: Number(row.id), error: error instanceof Error ? error.message : String(error) });
       continue;
     }
-    await db.prepare('DELETE FROM accounts WHERE id = ?').bind(row.id).run();
-    await db
-      .prepare('INSERT INTO tombstones (alias, provider_slug, reason, archive_key) VALUES (?, ?, ?, ?)')
-      .bind(row.alias, row.provider_slug, REASON_ACCOUNT_DORMANT, key)
-      .run();
-    archived.push({ id: Number(row.id), archive_key: key, sha256 });
+    // Satu batch = satu transaksi D1: akun, requests, otps, dan tombstone
+    // berpindah bersama; tidak boleh ada baris yatim kalau akun terhapus.
+    const batch = await db.batch([
+      db.prepare('DELETE FROM requests WHERE account_id = ?').bind(row.id),
+      db.prepare('DELETE FROM otps WHERE alias = ?').bind(row.alias),
+      db.prepare('DELETE FROM accounts WHERE id = ?').bind(row.id),
+      db
+        .prepare('INSERT INTO tombstones (alias, provider_slug, reason, archive_key) VALUES (?, ?, ?, ?)')
+        .bind(row.alias, row.provider_slug, REASON_ACCOUNT_DORMANT, key),
+    ]);
+    const reqDeleted = Number(batch[0]?.meta?.changes ?? 0);
+    const otpDeleted = Number(batch[1]?.meta?.changes ?? 0);
+    requestsDeleted += reqDeleted;
+    otpsDeleted += otpDeleted;
+    archived.push({
+      id: Number(row.id),
+      archive_key: key,
+      sha256,
+      requests_deleted: reqDeleted,
+      otps_deleted: otpDeleted,
+    });
     accountsPurged += 1;
   }
 
@@ -198,6 +231,8 @@ export async function purgeApply(env: Env): Promise<PurgeApplyResult> {
     aliases_purged: aliasesPurged,
     accounts_purged: accountsPurged,
     tombstones_pruned: tombstonesPruned,
+    requests_deleted: requestsDeleted,
+    otps_deleted: otpsDeleted,
     archived,
     failed,
   };
@@ -207,6 +242,8 @@ export async function purgeApply(env: Env): Promise<PurgeApplyResult> {
     account_candidates: counts.account_candidates,
     aliases_purged: aliasesPurged,
     accounts_purged: accountsPurged,
+    requests_deleted: requestsDeleted,
+    otps_deleted: otpsDeleted,
     failed: failed.length,
     bytes_estimate: bytesEstimate,
   });
@@ -215,17 +252,22 @@ export async function purgeApply(env: Env): Promise<PurgeApplyResult> {
 }
 
 /**
- * Cron 03:30: selalu dry-run + catat `purge.report`; apply hanya bila
- * `purge_enabled = 1` (yang menulis `purge.done`).
+ * Cron 03:30: selalu dry-run + catat `purge.report`. Apply bila
+ * `purge_enabled = 1` (flag permanen; tidak direset) atau `purge_once = 1`
+ * (sekali pakai; direset ke 0 setelah apply). `purge_enabled` tidak disentuh.
  */
 export async function runPurgeCron(env: Env): Promise<PurgeCronResult> {
   const dryRun = await purgeDryRun(env.DB);
   const enabled = await getSettingBool(env.DB, 'purge_enabled', false);
+  const once = await getSettingBool(env.DB, 'purge_once', false);
   await recordEvent(env.DB, 'purge.report', 'cron', {
     ...dryRun,
     purge_enabled: enabled,
+    purge_once: once,
   });
-  if (!enabled) return { applied: false, dry_run: dryRun };
+  if (!enabled && !once) return { applied: false, dry_run: dryRun };
+  const trigger: PurgeTrigger = enabled ? 'purge_enabled' : 'purge_once';
   const apply = await purgeApply(env);
-  return { applied: true, dry_run: dryRun, apply };
+  if (once) await setSetting(env.DB, 'purge_once', '0');
+  return { applied: true, dry_run: dryRun, trigger, apply };
 }
