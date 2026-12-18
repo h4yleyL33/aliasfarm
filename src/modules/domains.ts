@@ -10,7 +10,10 @@
  * memanggil DNS sungguhan (`lib/dns.ts`). Modul ini tidak pernah mengarang
  * hasil pemeriksaan.
  */
+import type { Env } from '../env.js';
 import { AppError } from '../lib/errors.js';
+import { recordEvent } from '../lib/events.js';
+import { parseMailDomains } from '../lib/mail.js';
 import { lookupMx, mxUsable, type MxLookup } from '../lib/dns.js';
 
 export const DOMAIN_ROLES = ['primary', 'standby'] as const;
@@ -85,6 +88,9 @@ export async function createDomain(
   db: D1Database,
   input: { domain: string; role: string },
 ): Promise<DomainRow> {
+  // Fase 15: domain duplikat -> 409 field=domain (dicek sebelum konflik role).
+  const existing = await getDomain(db, input.domain);
+  if (existing) throw new AppError('CONFLICT', { field: 'domain' });
   await assertRoleFree(db, input.role, '');
   try {
     await db
@@ -158,7 +164,7 @@ export async function previewDomain(domain: string, served: boolean): Promise<Do
   return {
     domain,
     mx_ok: ok,
-    health: ok ? 'ok' : 'dead',
+    health: ok ? 'ok' : 'down',
     dns_status: lookup.dns_status,
     records: lookup.records,
     source: lookup.source,
@@ -167,10 +173,10 @@ export async function previewDomain(domain: string, served: boolean): Promise<Do
 }
 
 /**
- * Jalankan lookup MX lalu simpan hasilnya.
+ * Jalankan lookup MX lalu simpan hasilnya (Fase 15).
  * - NOERROR + minimal satu record -> mx_ok=1, health=ok, last_ok=sekarang
- * - selain itu                     -> mx_ok=0, health=dead, last_ok dibiarkan
- * Waktu memakai `datetime('now')` SQLite supaya format kolom konsisten.
+ * - tidak ada MX / lookup gagal    -> mx_ok=0, health=down, last_ok dibiarkan
+ * Transisi status menulis event `domain.mx_ok` / `domain.mx_fail`.
  */
 export async function checkDomain(
   db: D1Database,
@@ -180,8 +186,20 @@ export async function checkDomain(
   const existing = await getDomain(db, domain);
   if (!existing) throw new AppError('NOT_FOUND', { field: 'domain' });
 
-  const lookup: MxLookup = await lookupMx(domain);
-  const ok = mxUsable(lookup);
+  let lookup: MxLookup | null = null;
+  try {
+    lookup = await lookupMx(domain);
+  } catch (error) {
+    // "failure" (jaringan/DoH mati) juga berarti domain tidak terverifikasi.
+    if (!(error instanceof AppError && error.code === 'ALL_FAILED')) throw error;
+  }
+  const ok = lookup ? mxUsable(lookup) : false;
+  const dnsStatus = lookup?.dns_status ?? 2;
+  const records = lookup?.records ?? [];
+  const source = lookup?.source ?? 'none';
+  const wasOk = existing.mx_ok === 1 && existing.health === 'ok';
+  const wasDown = existing.mx_ok === 0 && existing.health === 'down';
+
   await db
     .prepare(
       `UPDATE domains
@@ -190,20 +208,69 @@ export async function checkDomain(
               last_ok = CASE WHEN ? = 1 THEN datetime('now') ELSE last_ok END
         WHERE domain = ?`,
     )
-    .bind(ok ? 1 : 0, ok ? 'ok' : 'dead', ok ? 1 : 0, domain)
+    .bind(ok ? 1 : 0, ok ? 'ok' : 'down', ok ? 1 : 0, domain)
     .run();
 
   const row = (await getDomain(db, domain)) ?? existing;
+  if (ok && !wasOk) {
+    await recordEvent(db, 'domain.mx_ok', domain, {
+      domain,
+      records,
+      source,
+      dns_status: dnsStatus,
+      last_ok: row.last_ok,
+    });
+  } else if (!ok && !wasDown) {
+    await recordEvent(db, 'domain.mx_fail', domain, {
+      domain,
+      dns_status: dnsStatus,
+      records,
+      source,
+    });
+  }
   return {
     domain: row.domain,
     mx_ok: row.mx_ok === 1,
     health: row.health,
     last_ok: row.last_ok,
-    dns_status: lookup.dns_status,
-    records: lookup.records,
-    source: lookup.source,
+    dns_status: dnsStatus,
+    records,
+    source,
     served,
   };
+}
+
+export interface DomainHealthCronResult {
+  checked: number;
+  ok: number;
+  down: number;
+  failed: number;
+}
+
+/**
+ * Fase 15: cron tiap 6 jam memeriksa seluruh domain aktif lewat DoH.
+ * Domain retired tidak ikut diperiksa karena tidak dipakai alias baru.
+ */
+export async function runDomainHealthCron(env: Env): Promise<DomainHealthCronResult> {
+  const served = parseMailDomains(env.MAIL_DOMAINS);
+  const rows = await listDomains(env.DB);
+  const result: DomainHealthCronResult = { checked: 0, ok: 0, down: 0, failed: 0 };
+  for (const row of rows) {
+    if (row.retired_at !== null) continue;
+    result.checked += 1;
+    try {
+      const check = await checkDomain(env.DB, row.domain, served.includes(row.domain));
+      if (check.mx_ok) result.ok += 1;
+      else result.down += 1;
+    } catch (error) {
+      result.failed += 1;
+      console.error('domain_health_check_error', {
+        domain: row.domain,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return result;
 }
 
 /** Dipakai modul alias: domain harus terdaftar, hidup, dan punya MX. */

@@ -168,27 +168,63 @@ Fase 14 (M18 backup & DR):
 - Cron `0 * * * *` (selain cache purge) menulis backup inkremental
   `inc/YYYY-MM-DDTHH.sql` + manifest JSON `inc/YYYY-MM-DDTHH.sql.manifest.json`
   (retensi 7 hari). Cron `0 4 * * *` menulis backup penuh
-  `backup/YYYY-MM-DD.sql` + manifest (`kind='full'`, retensi 30 hari). Setiap
-  manifest `aliasfarm-backup-manifest/v1` memuat `files[]` (key/size/sha256),
-  `total_files`, `total_bytes`, `tables`, `row_counts`; objek SQL disimpan di
-  R2 `BACKUP` dengan `customMetadata.sha256` = sha256 file; baris
+  `backup/YYYY-MM-DD.sql` + manifest (`kind='full'`, retensi 30 hari). Payload
+  SQL dienkripsi AES-256-GCM dengan kunci turunan `VAULT_KEY`
+  (`SHA-256("aliasfarm:vault:v1:"+VAULT_KEY)`); format objek = 12 byte nonce +
+  ciphertext + tag GCM 16 byte, dan `sha256` (objek, manifest, baris
+  `backups`, `customMetadata.sha256`) selalu dihitung atas ciphertext. Setiap
+  manifest plaintext `aliasfarm-backup-manifest/v2` memuat `encrypted:true`,
+  `crypto:'aes-256-gcm'`, `nonce_bytes:12`, `files[]` (key/size/sha256),
+  `total_files`, `total_bytes`, `tables`, `row_counts`; baris
   `backups(key, size, sha256, created_at, kind, drill_at)` di-upsert. Retensi
   memangkas objek SQL + manifest + baris `backups` untuk `inc` > 7 hari dan
-  `full` > 30 hari. Dump SQL bersifat data-only (semua 29 tabel, ciphertext
-  vault apa adanya).
-- `GET /api/export` mengembalikan JSON semua tabel (`aliasfarm-export/v1`)
-  dengan ciphertext utuh dan header `x-checksum` (SHA-256 body). `POST /api/import`
-  wajib header `x-checksum`; verifikasi checksum dilakukan sebelum menulis apa
-  pun (salah → `422 CHECKSUM_MISMATCH`, tidak ada baris tertulis); tabel ber-PK
-  memakai `INSERT OR REPLACE`, tabel tanpa PK diganti utuh, satu batch D1 —
-  impor berulang idempoten. `POST /api/backup?kind=inc|full&at=<ISO>&prune=0|1`
-  untuk backup manual/penyemaian fixture.
+  `full` > 30 hari. Dump SQL (setelah dekripsi) bersifat data-only (semua 29
+  tabel, ciphertext vault apa adanya). Bila satu file `inc` > 5 MB
+  (`5*1024*1024`), `runBackup` mencatat event `backup.large`
+  (`ref=key`, body `kind/threshold/size`).
+- `GET /api/export` mengembalikan payload biner terenkripsi AES-256-GCM
+  (`application/octet-stream`, JSON `aliasfarm-export/v2` di dalam ciphertext,
+  header `x-checksum` = SHA-256 ciphertext, `x-export-encrypted: aes-256-gcm`).
+  `POST /api/import` wajib header `x-checksum`; verifikasi checksum atas
+  ciphertext dilakukan sebelum menulis apa pun (salah → `422 CHECKSUM_MISMATCH`,
+  tidak ada baris tertulis), lalu payload didekripsi (gagal → `422 VALIDATION`
+  tanpa menulis); tabel ber-PK memakai `INSERT OR REPLACE`, tabel tanpa PK
+  diganti utuh, satu batch D1 — impor berulang idempoten.
+  `POST /api/backup?kind=inc|full&at=<ISO>&prune=0|1` untuk backup
+  manual/penyemaian fixture.
 - `RESTORE.md` berisi langkah pemulihan lengkap (buat DB baru, migrasi,
   restore file backup SQL atau impor JSON, verifikasi row count + satu reveal,
   isi `drill_at`). `POST /api/internal/backup-drill {key}` mengisi
   `backups.drill_at` dan mencatat event `backup.drill`;
   `GET /api/internal/backup-check?key=...` membaca objek SQL/manifest R2 untuk
-  verifikasi sha256/bytes/isi.
+  verifikasi sha256/bytes/isi (payload SQL didekripsi dulu; `text`/`json`
+  adalah plaintext, `bytes`/`sha256` tetap nilai ciphertext).
+
+Fase 15 (M2 domain pool + policy backup/DR):
+
+- `POST /api/domains {domain, role}`: domain dinormalisasi lowercase tanpa
+  titik akhir, wajib FQDN valid (format salah → `422 VALIDATION`
+  `detail.field='domain'`), unik (`409 CONFLICT` `detail.field='domain'`);
+  role `primary|standby` (role bentrok → `409` `field='role'`; domain baru
+  mulai `mx_ok=0, health='unknown'`). `PATCH /api/domains/:id {role?,
+  retired_at?}` (`:id` menerima nama domain) dan `GET /api/domains` (daftar +
+  ringkasan servis `MAIL_DOMAINS`).
+- Cron `0 */6 * * *` (`runDomainHealthCron`) + manual
+  `POST /api/domains/:id/check`: DoH Cloudflare
+  `https://cloudflare-dns.com/dns-query?name=<domain>&type=MX` (Accept
+  `application/dns-json`, fallback Google). Ada ≥1 MX → `mx_ok=1, health='ok',
+  last_ok=now` + event `domain.mx_ok` (transisi dari belum ok); tanpa MX /
+  gagal → `mx_ok=0, health='down'` + event `domain.mx_fail` (transisi dari
+  belum down; kegagalan DoH seluruhnya dicatat sebagai `down`, respons check
+  tetap 200).
+- Pemilihan domain alias: `role='primary' AND mx_ok=1 AND health='ok' AND
+  retired_at IS NULL` (jumlah alias aktif paling sedikit, seri nama domain);
+  kosong → `standby` dengan syarat sama + event `domain.degraded` per domain
+  standby (dedupe 1 jam: satu event per insiden); keduanya kosong → `503
+  NO_DOMAIN`. Domain `retired_at` tidak pernah dipilih untuk alias baru, tetapi
+  alias lama di domain itu tetap menerima email masuk/OTP.
+- `domain.mx_ok` dicatat saat domain kembali dipulihkan dan domain otomatis
+  dipakai lagi oleh alias baru.
 
 ## Perintah
 
@@ -518,3 +554,16 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
     sebelum upsert baris `backups` milik backup itu sendiri; (f) backup manual
     menerima `at` + `prune=0` untuk fixture retensi; (g) dua rute internal baru
     berpagar Bearer `API_KEY`. Bukti di `docs/acceptance/F14.md`.
+32. Fase 15 (M2 domain pool) + policy backup/DR (keputusan operator 19 Des):
+    (a) payload backup/export/import dienkripsi AES-256-GCM dengan kunci
+    turunan `VAULT_KEY` versi 1, nonce 12 byte di awal, sha256 atas ciphertext,
+    manifest tetap plaintext (`v2`); (b) drill dan import memverifikasi sha256
+    ciphertext **sebelum** menulis apa pun — mismatch `422 CHECKSUM_MISMATCH`,
+    tag GCM rusak `422 VALIDATION`, keduanya tanpa menyentuh baris/file;
+    (c) file `inc` > 5 MB menulis event `backup.large`; (d) domain health
+    memakai `down` (bukan `dead`), cron `0 */6 * * *` + cek manual, event
+    transisi `domain.mx_ok`/`domain.mx_fail`; (e) fallback ke `standby`
+    mencatat `domain.degraded` dengan dedupe 1 jam per domain standby; tanpa
+    domain sehat `503 NO_DOMAIN`; domain retired dikecualikan dari pemilihan
+    tetapi inbox tetap hidup; (f) `routes :domain` diganti `:id` (nilai tetap
+    nama domain). Bukti di `docs/acceptance/F15.md`.

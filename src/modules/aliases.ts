@@ -172,9 +172,12 @@ export async function createAlias(
     }
   }
 
-  // (5) domain sehat -> 503 NO_DOMAIN
+  // (5) domain sehat: primary dulu; bila kosong jatuh ke standby (Fase 15).
   const domains = await healthyDomains(db);
-  const defaultChosen = domains[0] ?? null;
+  const healthyPrimaries = domains.filter((d) => d.role === 'primary');
+  const healthyStandbys = domains.filter((d) => d.role === 'standby');
+  const defaultPool = healthyPrimaries.length > 0 ? healthyPrimaries : healthyStandbys;
+  const defaultChosen = defaultPool[0] ?? null;
   if (!defaultChosen) throw new AppError('NO_DOMAIN');
 
   // (6) Fase 13: alias boleh diminta eksplisit; alias yang dipurge terkunci 30 hari.
@@ -249,6 +252,29 @@ export async function createAlias(
       recovery_alias: recoveryAlias,
       recovery_depth: 1,
     });
+  }
+
+  // Fase 15: primary sehat kosong -> alias dibuat di standby; event
+  // `domain.degraded` satu per insiden (dedupe 1 jam per domain standby).
+  if (healthyPrimaries.length === 0 && chosen.role === 'standby') {
+    const recent = await db
+      .prepare(
+        `SELECT 1 AS x FROM events
+          WHERE kind = 'domain.degraded' AND ref = ?
+            AND created_at > datetime('now', '-1 hour')
+          LIMIT 1`,
+      )
+      .bind(chosen.domain)
+      .first<{ x: number }>();
+    if (!recent) {
+      await recordEvent(db, 'domain.degraded', chosen.domain, {
+        domain: chosen.domain,
+        provider: provider.slug,
+        alias,
+        reason: 'primary_tidak_tersedia',
+        dedupe_window: '1h',
+      });
+    }
   }
 
   return {

@@ -110,7 +110,13 @@ import {
 } from '../modules/model-map.js';
 import { getOverview, setFlags, type FlagsPatch } from '../modules/dashboard.js';
 import { purgeApply, purgeDryRun } from '../modules/purge.js';
-import { buildExport, importExport, runBackup, type BackupKind } from '../modules/backup.js';
+import {
+  buildExport,
+  decryptBackupBytes,
+  importExport,
+  runBackup,
+  type BackupKind,
+} from '../modules/backup.js';
 import { probeAccountNow } from '../modules/probes.js';
 import { listCircuits, resetCircuit } from '../modules/circuits.js';
 import { clearCache } from '../modules/cache.js';
@@ -662,8 +668,8 @@ admin.post('/domains', async (c) => {
   return c.json({ domain: toPublicDomain(row, served) }, 201 as ContentfulStatusCode);
 });
 
-admin.patch('/domains/:domain', async (c) => {
-  const domain = normalizeDomain(c.req.param('domain'));
+admin.patch('/domains/:id', async (c) => {
+  const domain = normalizeDomain(c.req.param('id'));
   const existing = await getDomain(c.env.DB, domain);
   if (!existing) throw new AppError('NOT_FOUND');
   const body = readJsonObject(c.get('bodyBytes'));
@@ -690,15 +696,15 @@ admin.post('/domains/check', async (c) => {
   return c.json(result);
 });
 
-admin.post('/domains/:domain/check', async (c) => {
-  const domain = normalizeDomain(c.req.param('domain'));
+admin.post('/domains/:id/check', async (c) => {
+  const domain = normalizeDomain(c.req.param('id'));
   const served = parseMailDomains(c.env.MAIL_DOMAINS).includes(domain);
   const result = await checkDomain(c.env.DB, domain, served);
   return c.json(result);
 });
 
-admin.delete('/domains/:domain', async (c) => {
-  const domain = normalizeDomain(c.req.param('domain'));
+admin.delete('/domains/:id', async (c) => {
+  const domain = normalizeDomain(c.req.param('id'));
   const existing = await getDomain(c.env.DB, domain);
   if (!existing) throw new AppError('NOT_FOUND');
   await deleteDomain(c.env.DB, domain);
@@ -730,19 +736,23 @@ admin.post('/purge', async (c) => {
 
 // ---------- M18: backup & DR (Fase 14) ----------
 
-/** Ekspor JSON semua tabel; `x-checksum` = SHA-256 byte body untuk /api/import. */
+/**
+ * Ekspor semua tabel: payload JSON dienkripsi AES-GCM (nonce 12 byte di
+ * awal). `x-checksum` = SHA-256 byte ciphertext untuk /api/import.
+ */
 admin.get('/export', async (c) => {
-  const exported = await buildExport(c.env.DB);
-  return c.body(exported.json, 200, {
-    'content-type': 'application/json; charset=UTF-8',
+  const exported = await buildExport(c.env);
+  return c.body(exported.bytes, 200, {
+    'content-type': 'application/octet-stream',
     'x-checksum': exported.checksum,
     'x-export-format': exported.payload.format,
+    'x-export-encrypted': 'aes-256-gcm',
   });
 });
 
-/** Impor JSON; wajib header `x-checksum` (SHA-256 body). Idempoten. */
+/** Impor payload terenkripsi; wajib header `x-checksum` (SHA-256 ciphertext). Idempoten. */
 admin.post('/import', async (c) => {
-  const result = await importExport(c.env.DB, c.get('bodyBytes'), c.req.header('x-checksum'));
+  const result = await importExport(c.env, c.get('bodyBytes'), c.req.header('x-checksum'));
   return c.json(result);
 });
 
@@ -1012,16 +1022,36 @@ admin.get('/internal/backup-check', async (c) => {
     return c.json({ exists: false, bytes: 0, sha256: null, metadata_sha256: null, text: null, json: null });
   }
   const buffer = await obj.arrayBuffer();
+  const rawBytes = new Uint8Array(buffer);
   const digest = await crypto.subtle.digest('SHA-256', buffer);
   const sha256 = Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
-  const text = new TextDecoder().decode(buffer);
+  let encrypted = false;
+  let text: string | null = null;
   let json: unknown = null;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    json = null;
+  if (key.endsWith('.manifest.json')) {
+    text = new TextDecoder().decode(rawBytes);
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+  } else {
+    // Payload SQL backup dienkripsi AES-GCM; dekripsi dulu sebelum dikembalikan.
+    encrypted = true;
+    try {
+      const plain = await decryptBackupBytes(c.env, rawBytes);
+      text = new TextDecoder().decode(plain);
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = null;
+      }
+    } catch {
+      text = null;
+      json = null;
+    }
   }
   return c.json({
     exists: true,
@@ -1029,6 +1059,7 @@ admin.get('/internal/backup-check', async (c) => {
     sha256,
     metadata_sha256: obj.customMetadata?.sha256 ?? null,
     key,
+    encrypted,
     text: c.req.query('text') === '0' ? null : text,
     json,
   });

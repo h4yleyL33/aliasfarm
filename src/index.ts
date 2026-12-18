@@ -14,6 +14,7 @@ import { purgeExpiredCache } from './modules/cache.js';
 import { resetClientKeyTokens } from './modules/client-keys.js';
 import { runPurgeCron } from './modules/purge.js';
 import { runBackupCron } from './modules/backup.js';
+import { runDomainHealthCron } from './modules/domains.js';
 
 const app = new Hono<AppEnv>();
 
@@ -66,6 +67,7 @@ async function email(message: ForwardableEmailMessage, env: Env): Promise<void> 
  * - setiap slot: pelacak warmup (`onboarded→warm`, `warmup_day > 7` → `warm→active`)
  * - `0 * * * *`: bersihkan cache kedaluwarsa + backup inkremental per jam (retensi 7 hari)
  * - `0 4 * * *`: backup penuh harian (retensi 30 hari)
+ * - tiap 6 jam (0 slash-6): cek kesehatan MX semua domain aktif lewat DoH
  * - `30 3 * * *`: laporan purge; apply bila purge_enabled=1 atau purge_once=1
  * - `0 0 * * *`: reset token bucket client key + used_today
  */
@@ -78,6 +80,11 @@ async function scheduled(controller: ScheduledController, env: Env): Promise<voi
   if (controller.cron === '*/15 * * * *') {
     const probe = await runProbeCron(env);
     console.log('cron_probe', JSON.stringify(probe));
+  }
+  if (controller.cron === '0 */6 * * *') {
+    // M2/Fase 15: cek MX lewat DoH tiap 6 jam; transisi tulis domain.mx_ok/mx_fail.
+    const domains = await runDomainHealthCron(env);
+    console.log('cron_domain_health', JSON.stringify(domains));
   }
   if (controller.cron === '0 * * * *') {
     const removed = await purgeExpiredCache(env.DB);

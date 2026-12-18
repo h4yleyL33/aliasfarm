@@ -11,8 +11,15 @@ versi produksi hanya mengganti `--local` menjadi `--remote` (atau memakai
   `inc/YYYY-MM-DDTHH.sql.manifest.json` (retensi 7 hari).
 - Cron harian (`0 4 * * *`) menulis `backup/YYYY-MM-DD.sql` + manifest
   `backup/YYYY-MM-DD.sql.manifest.json` (retensi 30 hari).
-- Setiap manifest JSON memuat `files[].sha256` (sha256 file SQL), `total_bytes`,
-  dan `row_counts` per tabel. Baris `backups` di D1 menyimpan
+- Payload SQL di R2 **terenkripsi AES-256-GCM** dengan kunci turunan
+  `SHA-256("aliasfarm:vault:v1:" + VAULT_KEY)`. Format objek: 12 byte nonce
+  pertama, disusul ciphertext + tag GCM 16 byte. `sha256` (objek, manifest
+  `files[].sha256`, kolom `backups.sha256`, `customMetadata.sha256`, dan header
+  `x-checksum` export) selalu dihitung atas **ciphertext**.
+- Manifest JSON tetap plaintext, format `aliasfarm-backup-manifest/v2`, memuat
+  `encrypted: true`, `crypto: "aes-256-gcm"`, `nonce_bytes: 12`,
+  `files[].sha256` (sha256 ciphertext), `total_bytes`, dan `row_counts` per
+  tabel. Baris `backups` di D1 menyimpan
   `(key, size, sha256, created_at, kind, drill_at)`.
 - Unduh objek SQL + manifest dari bucket R2 `aliasfarm-backup`, misalnya:
 
@@ -21,9 +28,12 @@ versi produksi hanya mengganti `--local` menjadi `--remote` (atau memakai
   npx wrangler r2 object get aliasfarm-backup/backup/2026-12-18.sql.manifest.json --file backup.manifest.json
   ```
 
+  `backup.sql` yang terunduh masih ciphertext; dekripsi dulu (langkah 3).
   Di harness acceptance objek dibaca lewat
   `GET /api/internal/backup-check?key=backup%2F2026-12-18.sql` (Bearer `API_KEY`)
-  lalu ditulis ke `.wrangler/f14-restore.sql`. Isinya identik.
+  yang mendekripsi payload di server dan mengembalikan `text` = SQL plaintext
+  (`bytes`/`sha256` tetap nilai ciphertext; manifest dikembalikan apa adanya),
+  lalu `text` ditulis ke `.wrangler/f14-restore.sql`.
 
 ## 1. Buat database D1 baru
 
@@ -61,12 +71,25 @@ Pastikan output berakhir dengan semua migrasi `✅`, tanpa error.
 
 ## 3. Pulihkan data dari file backup
 
-File `backup.sql` adalah dump **data-only** (berisi `DELETE FROM` + `INSERT`
-untuk 29 tabel aplikasi, tanpa `d1_migrations`); karena itu migrasi langkah 2
-harus diterapkan lebih dulu.
+File `backup.sql` di R2 adalah ciphertext AES-256-GCM; setelah didekripsi
+isinya dump **data-only** (berisi `DELETE FROM` + `INSERT` untuk 29 tabel
+aplikasi, tanpa `d1_migrations`); karena itu migrasi langkah 2 harus diterapkan
+lebih dulu. Verifikasi sha256 ciphertext terhadap manifest/baris `backups`
+**sebelum** menulis apa pun; ketidakcocokan berarti file rusak/terubah.
+
+Dekripsi manual (VAULT_KEY sama dengan saat backup):
+
+```bash
+node -e "const c=require('crypto'),f=require('fs');const k=c.createHash('sha256').update('aliasfarm:vault:v1:'+process.env.VAULT_KEY).digest();const b=f.readFileSync('backup.sql');const d=c.createDecipheriv('aes-256-gcm',k,b.subarray(0,12));d.setAuthTag(b.subarray(b.length-16));f.writeFileSync('backup.decrypted.sql',Buffer.concat([d.update(b.subarray(12,b.length-16)),d.final()]));"
+```
+
+Jika tag GCM tidak valid (VAULT_KEY salah atau ciphertext terpotong), perintah
+di atas gagal `Unsupported state or unable to authenticate data` — jangan
+restore.
 
 Lokal (persis yang dijalankan drill; file SQL sementara ditulis ke
-`.wrangler/f14-restore.sql`):
+`.wrangler/f14-restore.sql` dari `text` hasil `backup-check` yang sudah
+didekripsi):
 
 ```bash
 npx wrangler d1 execute aliasfarm --local --persist-to .wrangler/f14-restore-state --file .wrangler/f14-restore.sql
@@ -84,10 +107,13 @@ Ciphertext vault (`password_ct`, `totp_secret_ct`, `backup_codes_ct`, beserta
 yang sama.
 
 Alternatif jalur JSON (tanpa file SQL): jalankan Worker, lalu
-`GET /api/export` (header respons `x-checksum` = SHA-256 body) dan kirim body
-yang sama ke `POST /api/import` dengan header `x-checksum` tersebut. Import
-idempoten per alias dan menolak checksum salah dengan `422 CHECKSUM_MISMATCH`
-tanpa menulis satu baris pun.
+`GET /api/export` (body JSON `aliasfarm-export/v2` terenkripsi AES-256-GCM,
+header `x-checksum` = SHA-256 ciphertext dan `x-export-encrypted: aes-256-gcm`)
+dan kirim body yang sama ke `POST /api/import` dengan header `x-checksum`
+tersebut. Import memverifikasi checksum **sebelum** menulis apa pun lalu
+mendekripsi payload; checksum salah → `422 CHECKSUM_MISMATCH`, ciphertext/tag
+rusak → `422 VALIDATION`, keduanya tanpa menulis satu baris pun. Import
+idempoten per alias.
 
 ## 4. Verifikasi
 

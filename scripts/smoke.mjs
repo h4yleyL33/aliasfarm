@@ -13,7 +13,7 @@
  * Exit code 0 hanya bila semua assertion PASS.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createDecipheriv, createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -160,16 +160,25 @@ function purgeFixtures(label) {
         ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f14-%'],
         ['DELETE FROM providers WHERE slug LIKE ?', 'f14-%'],
         ['DELETE FROM domains WHERE domain LIKE ?', 'f14-%'],
+        // Fase 15: domain pool + backup encryption/large fixtures.
+        ['DELETE FROM otps WHERE alias LIKE ?', 'f15-%'],
+        ['DELETE FROM aliases WHERE alias LIKE ?', 'f15-%'],
+        ['DELETE FROM aliases WHERE provider_slug LIKE ?', 'f15-%'],
+        ['DELETE FROM events WHERE ref LIKE ?', 'f15-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f15-%'],
+        ['DELETE FROM domains WHERE domain LIKE ?', 'f15-%'],
+        ['DELETE FROM domains WHERE domain = ?', 'gmail.com'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
       total += db.prepare("DELETE FROM backups WHERE key LIKE 'inc/%' OR key LIKE 'backup/%'").run().changes;
       // Fase 10: settings rotate progress & router key cleanup.
       const settingsCleanup = [
-        "DELETE FROM settings WHERE key IN ('rotate_progress', 'router_key', 'router_key_prev', 'router_key_prev_expires', 'purge_once')",
+        "DELETE FROM settings WHERE key IN ('rotate_progress', 'router_key', 'router_key_prev', 'router_key_prev_expires', 'purge_once', 'f14-big')",
       ];
       for (const sql of settingsCleanup) total += db.prepare(sql).run().changes;
-      total += db.prepare("DELETE FROM events WHERE kind IN ('purge.report', 'purge.done', 'backup.done', 'backup.drill')").run().changes;
+      total += db.prepare("DELETE FROM events WHERE kind IN ('purge.report', 'purge.done', 'backup.done', 'backup.drill', 'backup.large')").run().changes;
+      total += db.prepare("DELETE FROM events WHERE kind IN ('domain.mx_fail', 'domain.mx_ok', 'domain.degraded') AND (ref LIKE 'f03-%' OR ref LIKE 'f15-%' OR ref = 'gmail.com')").run().changes;
       // Kembalikan flag global ke default seed supaya run berulang tetap idempoten.
       db.prepare("UPDATE settings SET value = '0' WHERE key IN ('router_enabled', 'maintenance', 'purge_enabled')").run();
       log.push(`[smoke] ${label}: hapus ${total} baris fixture\n`);
@@ -360,6 +369,22 @@ function parseJson(raw) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Dekripsi payload backup/export (Fase 15): nonce 12 byte + AES-256-GCM
+ * dengan kunci turunan SHA-256("aliasfarm:vault:v1:" + VAULT_KEY).
+ */
+function decryptBackupBytes(buf) {
+  const vaultKey = readDevVars(ROOT).VAULT_KEY ?? '';
+  const key = createHash('sha256').update(`aliasfarm:vault:v1:${vaultKey}`).digest();
+  const nonce = buf.subarray(0, 12);
+  const rest = buf.subarray(12);
+  const ciphertext = rest.subarray(0, rest.length - 16);
+  const tag = rest.subarray(rest.length - 16);
+  const decipher = createDecipheriv('aes-256-gcm', key, nonce);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
 }
 
 function authHeaders(extra = {}) {
@@ -1131,16 +1156,16 @@ try {
     return `dns_status=${res.body.dns_status} mx_ok=${res.body.mx_ok} source=${res.body.source}`;
   });
 
-  await check('F3 POST /api/domains/:domain/check -> mx_ok=0, health=dead tersimpan', async () => {
+  await check('F3 POST /api/domains/:domain/check -> mx_ok=0, health=down tersimpan', async () => {
     const res = await postJson('/api/domains/f03-primary.example/check', {});
     if (res.status === 502 && res.body?.code === 'ALL_FAILED') {
       return `SKIP: DNS-over-HTTPS tidak terjangkau (${res.body.code})`;
     }
     expect(res.status === 200, `status ${res.status}, body ${res.raw.slice(0, 300)}`);
-    expect(res.body?.mx_ok === false && res.body?.health === 'dead', `hasil salah: ${res.raw.slice(0, 300)}`);
+    expect(res.body?.mx_ok === false && res.body?.health === 'down', `hasil salah: ${res.raw.slice(0, 300)}`);
     const list = await getJson('/api/domains');
     const row = (list.body?.domains ?? []).find((d) => d.domain === 'f03-primary.example');
-    expect(row?.mx_ok === false && row?.health === 'dead', `tidak tersimpan: ${JSON.stringify(row)}`);
+    expect(row?.mx_ok === false && row?.health === 'down', `tidak tersimpan: ${JSON.stringify(row)}`);
     return `mx_ok=${res.body.mx_ok} health=${res.body.health} persisted=true`;
   });
 
@@ -4277,20 +4302,21 @@ try {
 
   async function fetchExportAt(base) {
     const res = await fetch(`${base}/api/export`, { headers: authHeaders() });
-    const buf = new Uint8Array(await res.arrayBuffer());
+    const buf = Buffer.from(await res.arrayBuffer());
     return {
       res,
       buf,
       checksum: res.headers.get('x-checksum') ?? '',
-      text: new TextDecoder().decode(buf),
+      encrypted: res.headers.get('x-export-encrypted') ?? '',
+      contentType: res.headers.get('content-type') ?? '',
     };
   }
 
-  async function importAt(base, text, checksum) {
+  async function importAt(base, bytes, checksum) {
     const res = await fetch(`${base}/api/import`, {
       method: 'POST',
-      headers: authHeaders({ 'content-type': 'application/json', 'x-checksum': checksum }),
-      body: text,
+      headers: authHeaders({ 'content-type': 'application/octet-stream', 'x-checksum': checksum }),
+      body: bytes,
     });
     const raw = await res.text();
     return { status: res.status, raw, body: parseJson(raw) };
@@ -4337,15 +4363,19 @@ try {
     const obj = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(row.key)}`);
     expect(obj.status === 200 && obj.body?.exists === true, `objek inc tidak ada: ${obj.raw.slice(0, 240)}`);
     expect(obj.body.sha256 === row.sha256 && obj.body.metadata_sha256 === row.sha256 && obj.body.bytes === row.size, `sha/ukuran objek beda: ${JSON.stringify({ obj: obj.body, row })}`);
+    expect(obj.body.encrypted === true && typeof obj.body.text === 'string' && obj.body.text.includes('INSERT INTO "accounts"'), `payload inc harus terenkripsi & terdekripsi saat dibaca: ${obj.raw.slice(0, 200)}`);
+    const incPlainBytes = Buffer.byteLength(obj.body.text, 'utf8');
+    expect(row.size === incPlainBytes + 28, `ukuran ciphertext != plaintext+nonce+tag: ${row.size} vs ${incPlainBytes + 28}`);
     const man = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(`${row.key}.manifest.json`)}`);
     expect(man.status === 200 && man.body?.exists === true && man.body?.json, `manifest tidak ada: ${man.raw.slice(0, 240)}`);
     const m = man.body.json;
-    expect(m.format === 'aliasfarm-backup-manifest/v1' && m.kind === 'inc' && m.key === row.key, `manifest header: ${man.raw.slice(0, 240)}`);
+    expect(m.format === 'aliasfarm-backup-manifest/v2' && m.kind === 'inc' && m.key === row.key, `manifest header: ${man.raw.slice(0, 240)}`);
+    expect(m.encrypted === true && m.crypto === 'aes-256-gcm' && m.nonce_bytes === 12, `manifest enkripsi: ${JSON.stringify({ encrypted: m.encrypted, crypto: m.crypto, nonce_bytes: m.nonce_bytes })}`);
     expect(Array.isArray(m.files) && m.files.length === 1 && m.files[0].key === row.key && m.files[0].sha256 === row.sha256 && m.files[0].size === row.size, `manifest files: ${JSON.stringify(m.files)}`);
     expect(m.total_files === 1 && m.total_bytes === row.size && man.body.sha256 === man.body.metadata_sha256, `manifest total: ${JSON.stringify({ total_files: m.total_files, total_bytes: m.total_bytes, size: row.size })}`);
     expect(typeof m.tables === 'number' && m.tables === 29 && m.row_counts && Object.keys(m.row_counts).length === 29, `manifest tables: ${m.tables}/${Object.keys(m.row_counts ?? {}).length}`);
     f14.incKey = row.key;
-    return `key=${row.key} kind=${row.kind} size=${row.size} sha256=${row.sha256.slice(0, 16)}… object_sha_match=true manifest_sha_match=true manifest_kind=${m.kind} manifest_tables=${m.tables} total_bytes=${m.total_bytes}`;
+    return `key=${row.key} kind=${row.kind} size=${row.size} sha256=${row.sha256.slice(0, 16)}… encrypted=true plain_plus_28=true object_sha_match=true manifest_sha_match=true manifest_kind=${m.kind} manifest_tables=${m.tables} total_bytes=${m.total_bytes}`;
   });
 
   await check('F14 cron 04:00: objek backup/YYYY-MM-DD.sql kind=full + manifest, sha256 cocok', async () => {
@@ -4357,38 +4387,45 @@ try {
     const obj = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(row.key)}`);
     expect(obj.status === 200 && obj.body?.exists === true, `objek full tidak ada: ${obj.raw.slice(0, 240)}`);
     expect(obj.body.sha256 === row.sha256 && obj.body.metadata_sha256 === row.sha256 && obj.body.bytes === row.size, `sha/ukuran full beda`);
+    expect(obj.body.encrypted === true && typeof obj.body.text === 'string' && obj.body.text.includes('INSERT INTO "accounts"'), 'payload full harus terenkripsi');
+    const fullPlainBytes = Buffer.byteLength(obj.body.text, 'utf8');
+    expect(row.size === fullPlainBytes + 28, `ukuran ciphertext full != plaintext+28: ${row.size} vs ${fullPlainBytes + 28}`);
     const man = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(`${row.key}.manifest.json`)}`);
     const m = man.body?.json;
     expect(man.status === 200 && man.body?.exists === true && m?.kind === 'full' && m?.key === row.key, `manifest full: ${man.raw.slice(0, 240)}`);
+    expect(m.format === 'aliasfarm-backup-manifest/v2' && m.encrypted === true && m.crypto === 'aes-256-gcm' && m.nonce_bytes === 12, `manifest full enkripsi: ${JSON.stringify({ format: m.format, encrypted: m.encrypted })}`);
     expect(m.files?.length === 1 && m.files[0].sha256 === row.sha256 && m.files[0].size === row.size && m.total_bytes === row.size, `manifest full files: ${JSON.stringify(m.files)}`);
     f14.fullKey = row.key;
-    return `key=${row.key} kind=${row.kind} size=${row.size} sha256=${row.sha256.slice(0, 16)}… manifest_kind=${m.kind} manifest_tables=${m.tables} sha_match=true`;
+    return `key=${row.key} kind=${row.kind} size=${row.size} sha256=${row.sha256.slice(0, 16)}… encrypted=true plain_plus_28=true manifest_kind=${m.kind} manifest_tables=${m.tables} sha_match=true`;
   });
 
-  await check('F14 GET /api/export: JSON 29 tabel, ciphertext utuh, x-checksum SHA-256 body, row_counts = hitungan DB', async () => {
+  await check('F14 GET /api/export: payload AES-GCM 29 tabel, x-checksum SHA-256 ciphertext, row_counts = hitungan DB', async () => {
     const exp = await fetchExportAt(BASE);
     expect(exp.res.status === 200, `export status: ${exp.res.status}`);
+    expect(exp.contentType.includes('application/octet-stream') && exp.encrypted === 'aes-256-gcm', `header export: ${exp.contentType} encrypted=${exp.encrypted}`);
     expect(/^[0-9a-f]{64}$/.test(exp.checksum), `x-checksum tidak valid: ${exp.checksum}`);
     const computed = createHash('sha256').update(exp.buf).digest('hex');
-    expect(computed === exp.checksum, `x-checksum tidak sama dengan SHA-256 body: ${computed} != ${exp.checksum}`);
-    const payload = parseJson(exp.text);
-    expect(payload?.format === 'aliasfarm-export/v1' && payload?.tables && typeof payload.tables === 'object', `payload: ${exp.text.slice(0, 200)}`);
+    expect(computed === exp.checksum, `x-checksum tidak sama dengan SHA-256 ciphertext: ${computed} != ${exp.checksum}`);
+    expect(!exp.buf.includes(f14.secrets.password), 'plaintext password bocor di body export terenkripsi');
+    const decoded = decryptBackupBytes(exp.buf).toString('utf8');
+    const payload = parseJson(decoded);
+    expect(payload?.format === 'aliasfarm-export/v2' && payload?.tables && typeof payload.tables === 'object', `payload: ${decoded.slice(0, 200)}`);
     const tables = Object.keys(payload.tables);
     expect(tables.length === 29 && payload.row_counts && Object.keys(payload.row_counts).length === 29, `jumlah tabel export: ${tables.length}`);
     expect(!tables.includes('d1_migrations'), 'd1_migrations ikut terekspor');
     const accRow = allSql('SELECT password_ct, totp_secret_ct FROM accounts WHERE id = ?', [f14.accountId])[0];
     const expAcc = payload.tables.accounts?.find((r) => Number(r.id) === f14.accountId);
     expect(expAcc && expAcc.password_ct === accRow.password_ct && expAcc.totp_secret_ct === accRow.totp_secret_ct, 'ciphertext berubah di export');
-    expect(expAcc.password_ct !== f14.secrets.password && !exp.text.includes(f14.secrets.password), 'plaintext password bocor di export');
+    expect(expAcc.password_ct !== f14.secrets.password && !decoded.includes(f14.secrets.password), 'plaintext password bocor di payload export');
     for (const table of tables) {
       const n = Number(allSql(`SELECT COUNT(*) AS n FROM "${table}"`)[0].n);
       expect(Number(payload.row_counts[table]) === n && payload.tables[table].length === n, `row_counts ${table}: ${payload.row_counts[table]} vs ${n}`);
     }
-    f14.exportText = exp.text;
+    f14.exportBytes = exp.buf;
     f14.exportChecksum = exp.checksum;
     f14.exportCounts = payload.row_counts;
     const totalRows = Object.values(payload.row_counts).reduce((a, b) => a + Number(b), 0);
-    return `status=200 tables=${tables.length} total_rows=${totalRows} checksum=${exp.checksum.slice(0, 16)}… checksum_match=true ciphertext_utuh=true plaintext_bocor=false`;
+    return `status=200 bytes=${exp.buf.length} tables=${tables.length} total_rows=${totalRows} checksum=${exp.checksum.slice(0, 16)}… checksum_match=true encrypted=true ciphertext_utuh=true plaintext_bocor=false`;
   });
 
   await check('F14 export -> import ke DB kosong: 29 tabel, row_counts identik, satu reveal sama; import kedua tidak mengubah jumlah', async () => {
@@ -4396,7 +4433,7 @@ try {
     const aux = startAuxDev(F14_AUX_IMPORT_PORT, F14_STATE_IMPORT);
     try {
       await waitForHealthAt(aux.base);
-      const first = await importAt(aux.base, f14.exportText, f14.exportChecksum);
+      const first = await importAt(aux.base, f14.exportBytes, f14.exportChecksum);
       expect(first.status === 200 && first.body?.imported === true, `import pertama: ${first.status} ${first.raw.slice(0, 300)}`);
       expect(first.body.tables === 29 && first.body.checksum === f14.exportChecksum, `import header: ${JSON.stringify({ tables: first.body.tables, checksum: first.body.checksum })}`);
       const diffs1 = countDiffs(f14.exportCounts, first.body.row_counts ?? {});
@@ -4415,7 +4452,7 @@ try {
       const revBody = parseJson(revRaw);
       expect(rev.status === 200 && revBody?.password === f14.secrets.password, `reveal DB hasil import: ${rev.status} ${revRaw.slice(0, 200)}`);
 
-      const second = await importAt(aux.base, f14.exportText, f14.exportChecksum);
+      const second = await importAt(aux.base, f14.exportBytes, f14.exportChecksum);
       expect(second.status === 200 && second.body?.imported === true, `import kedua: ${second.status} ${second.raw.slice(0, 240)}`);
       const diffs2 = countDiffs(f14.exportCounts, second.body.row_counts ?? {});
       expect(diffs2.length === 0, `import kedua mengubah jumlah: ${diffs2.slice(0, 5).join(', ')}`);
@@ -4423,18 +4460,25 @@ try {
       const diffsSql2 = countDiffs(f14.exportCounts, sqlCounts2);
       expect(diffsSql2.length === 0, `sqlite counts setelah import kedua beda: ${diffsSql2.slice(0, 5).join(', ')}`);
 
-      // Checksum salah: payload diubah (tambah settings f14-ghost) tapi header tetap checksum lama.
-      const tampered = parseJson(f14.exportText);
-      tampered.tables.settings.push({ key: 'f14-ghost', value: '1' });
-      const wrong = await importAt(aux.base, JSON.stringify(tampered), f14.exportChecksum);
+      // Checksum salah: ciphertext diubah 1 byte tapi header tetap checksum lama.
+      const tampered = Buffer.from(f14.exportBytes);
+      tampered[tampered.length - 1] ^= 0xff;
+      const wrong = await importAt(aux.base, tampered, f14.exportChecksum);
       expect(wrong.status === 422 && wrong.body?.code === 'CHECKSUM_MISMATCH', `checksum salah: ${wrong.status} ${wrong.raw.slice(0, 240)}`);
       const afterWrongSql = sqliteRowCounts(F14_STATE_IMPORT).counts;
       const diffsWrong = countDiffs(f14.exportCounts, afterWrongSql);
       expect(diffsWrong.length === 0, `baris berubah saat checksum salah: ${diffsWrong.slice(0, 5).join(', ')}`);
       const auxExp = await fetchExportAt(aux.base);
-      const auxPayload = parseJson(auxExp.text);
+      const auxPayload = parseJson(decryptBackupBytes(auxExp.buf).toString('utf8'));
       expect(!auxPayload.tables.settings.some((r) => r.key === 'f14-ghost'), 'baris ghost tertulis walau checksum salah');
-      return `import1_status=${first.status} tables=${first.body.tables} rows=${total1} diffs=0 reveal_sama=true import2_status=${second.status} rows_after_import2=${Object.values(second.body.row_counts).reduce((a, b) => a + Number(b), 0)} wrong_checksum=${wrong.status}/${wrong.body.code} ghost_written=false`;
+      // Checksum benar tapi ciphertext rusak (tag GCM gagal) -> 422 VALIDATION, tetap tanpa tulis.
+      const tamperedChecksum = createHash('sha256').update(tampered).digest('hex');
+      const badGcm = await importAt(aux.base, tampered, tamperedChecksum);
+      expect(badGcm.status === 422 && badGcm.body?.code === 'VALIDATION', `GCM rusak: ${badGcm.status} ${badGcm.raw.slice(0, 200)}`);
+      const afterBadGcm = sqliteRowCounts(F14_STATE_IMPORT).counts;
+      const diffsBadGcm = countDiffs(f14.exportCounts, afterBadGcm);
+      expect(diffsBadGcm.length === 0, `baris berubah saat dekripsi gagal: ${diffsBadGcm.slice(0, 5).join(', ')}`);
+      return `import1_status=${first.status} tables=${first.body.tables} rows=${total1} diffs=0 reveal_sama=true import2_status=${second.status} rows_after_import2=${Object.values(second.body.row_counts).reduce((a, b) => a + Number(b), 0)} wrong_checksum=${wrong.status}/${wrong.body.code} bad_gcm=${badGcm.status}/${badGcm.body.code} ghost_written=false`;
     } finally {
       stopAuxDev(aux.child);
       await waitForAuxExit(aux.child);
@@ -4520,6 +4564,143 @@ try {
   rmSync(F14_STATE_RESTORE, { recursive: true, force: true });
   rmSync(F14_SQL_TMP, { force: true });
 
+  // ================= Fase 15 — M2 domain pool + policy backup/DR =================
+
+  const f15 = {};
+  const F15_PROVIDER = 'f15-p';
+  const F15_PRIMARY = 'f15-primary.test';
+  const F15_STANDBY = 'f15-standby.test';
+
+  // State domain deterministik: semua domain lama di-retire supaya role bebas.
+  runSql("UPDATE domains SET retired_at = datetime('now') WHERE retired_at IS NULL");
+  const f15Prov = await postJson('/api/providers', { slug: F15_PROVIDER, name: 'F15 Pool', status: 'active', score: 80, window_days: 30 });
+  expect(f15Prov.status === 201, `provider f15: ${f15Prov.status} ${f15Prov.raw.slice(0, 200)}`);
+
+  await check('F15 POST /api/domains validasi: format salah -> 422 VALIDATION field=domain; duplikat -> 409 CONFLICT field=domain', async () => {
+    const bad1 = await postJson('/api/domains', { domain: 'bukan domain!', role: 'primary' });
+    expect(bad1.status === 422 && bad1.body?.code === 'VALIDATION' && bad1.body?.detail?.field === 'domain', `format salah: ${bad1.status} ${bad1.raw.slice(0, 200)}`);
+    const bad2 = await postJson('/api/domains', { domain: 'f15-bad-.test' });
+    expect(bad2.status === 422 && bad2.body?.detail?.field === 'domain', `format salah 2: ${bad2.status} ${bad2.raw.slice(0, 200)}`);
+    const created = await postJson('/api/domains', { domain: 'F15-Primary.Test.', role: 'primary' });
+    expect(created.status === 201 && created.body?.domain?.domain === F15_PRIMARY && created.body.domain.role === 'primary', `buat primary: ${created.status} ${created.raw.slice(0, 200)}`);
+    const dup = await postJson('/api/domains', { domain: F15_PRIMARY, role: 'standby' });
+    expect(dup.status === 409 && dup.body?.code === 'CONFLICT' && dup.body?.detail?.field === 'domain', `duplikat: ${dup.status} ${dup.raw.slice(0, 200)}`);
+    return `bad_format=${bad1.status}/${bad1.body.code}/field=${bad1.body.detail.field} bad2=${bad2.status} created=${created.status} normalized=${created.body.domain.domain} duplicate=${dup.status}/${dup.body.code}/field=${dup.body.detail.field}`;
+  });
+
+  await check('F15 tanpa MX: check -> mx_ok=0 health=down event domain.mx_fail, tidak dipilih, alias -> 503 NO_DOMAIN; cron 6 jam tidak menggandakan event', async () => {
+    const beforeFail = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'domain.mx_fail' AND ref = ?", [F15_PRIMARY])[0].n;
+    const chk = await postJson(`/api/domains/${F15_PRIMARY}/check`, {});
+    expect(chk.status === 200, `check: ${chk.status} ${chk.raw.slice(0, 240)}`);
+    expect(chk.body?.mx_ok === false && chk.body?.health === 'down', `hasil check: ${chk.raw.slice(0, 240)}`);
+    expect(Array.isArray(chk.body?.records) && chk.body.records.length === 0, `records harus kosong: ${chk.raw.slice(0, 200)}`);
+    const row = allSql('SELECT mx_ok, health, last_ok FROM domains WHERE domain = ?', [F15_PRIMARY])[0];
+    expect(row?.mx_ok === 0 && row.health === 'down' && row.last_ok === null, `row tersimpan: ${JSON.stringify(row)}`);
+    const failAfter = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'domain.mx_fail' AND ref = ?", [F15_PRIMARY])[0].n;
+    expect(failAfter === beforeFail + 1, `event mx_fail: ${beforeFail} -> ${failAfter}`);
+    const alias = await postJson('/api/alias', { provider: F15_PROVIDER });
+    expect(alias.status === 503 && alias.body?.code === 'NO_DOMAIN', `alias tanpa domain sehat: ${alias.status} ${alias.raw.slice(0, 200)}`);
+    const cron = await runCron('0 */6 * * *');
+    expect(cron.status === 200, `cron 6 jam: ${cron.status} ${cron.raw.slice(0, 200)}`);
+    const failCron = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'domain.mx_fail' AND ref = ?", [F15_PRIMARY])[0].n;
+    expect(failCron === failAfter, `event mx_fail berulang saat sudah down: ${failAfter} -> ${failCron}`);
+    const rowAfterCron = allSql('SELECT mx_ok, health FROM domains WHERE domain = ?', [F15_PRIMARY])[0];
+    expect(rowAfterCron.mx_ok === 0 && rowAfterCron.health === 'down', `state pasca cron: ${JSON.stringify(rowAfterCron)}`);
+    return `check=${chk.status} mx_ok=${chk.body.mx_ok} health=${chk.body.health} last_ok=null mx_fail=${failAfter - beforeFail} alias=${alias.status}/${alias.body.code} cron=${cron.status} mx_fail_pasca_cron=${failCron}`;
+  });
+
+  await check('F15 fallback standby: semua primary down + standby sehat -> alias di standby, event domain.degraded dedupe 1 jam', async () => {
+    const st = await postJson('/api/domains', { domain: F15_STANDBY, role: 'standby' });
+    expect(st.status === 201 && st.body?.domain?.role === 'standby', `buat standby: ${st.status} ${st.raw.slice(0, 200)}`);
+    markHealthy([F15_STANDBY]);
+    const before = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'domain.degraded' AND ref = ?", [F15_STANDBY])[0].n;
+    const a1 = await postJson('/api/alias', { provider: F15_PROVIDER });
+    expect(a1.status === 201, `alias 1: ${a1.status} ${a1.raw.slice(0, 240)}`);
+    expect(String(a1.body?.alias).endsWith(`@${F15_STANDBY}`), `alias 1 bukan di standby: ${a1.body?.alias}`);
+    const after1 = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'domain.degraded' AND ref = ?", [F15_STANDBY])[0].n;
+    expect(after1 === before + 1, `event degraded setelah alias 1: ${before} -> ${after1}`);
+    const a2 = await postJson('/api/alias', { provider: F15_PROVIDER });
+    expect(a2.status === 201 && String(a2.body?.alias).endsWith(`@${F15_STANDBY}`), `alias 2: ${a2.status} ${a2.raw.slice(0, 240)}`);
+    const after2 = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'domain.degraded' AND ref = ?", [F15_STANDBY])[0].n;
+    expect(after2 === after1, `dedupe 1 jam gagal: ${after1} -> ${after2}`);
+    const evBody = parseJson(allSql("SELECT body FROM events WHERE kind = 'domain.degraded' AND ref = ? ORDER BY rowid DESC LIMIT 1", [F15_STANDBY])[0]?.body);
+    expect(evBody?.dedupe_window === '1h' && evBody?.reason === 'primary_tidak_tersedia', `body event degraded: ${JSON.stringify(evBody)}`);
+    // Backdate event > 1 jam lalu alias baru -> insiden baru dicatat.
+    runSql("UPDATE events SET created_at = datetime('now', '-2 hours') WHERE kind = 'domain.degraded' AND ref = ?", [F15_STANDBY]);
+    const a3 = await postJson('/api/alias', { provider: F15_PROVIDER });
+    expect(a3.status === 201, `alias 3: ${a3.status} ${a3.raw.slice(0, 200)}`);
+    const after3 = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'domain.degraded' AND ref = ?", [F15_STANDBY])[0].n;
+    expect(after3 === after1 + 1, `event setelah window lewat: ${after1} -> ${after3}`);
+    f15.aliasOld = a1.body.alias;
+    return `alias1=${a1.body.alias} alias2=${a2.body.alias} domain_degraded=${after1 - before} dedupe_1h=true event_pasca_2h=${after3}`;
+  });
+
+  await check('F15 domain retired: tidak dipakai alias baru (503 lalu primary), inbox alias lama di domain retired tetap menerima OTP', async () => {
+    const retired = await patchJson(`/api/domains/${F15_STANDBY}`, { retired_at: '2026-01-02 00:00:00' });
+    expect(retired.status === 200 && retired.body?.domain?.retired_at === '2026-01-02 00:00:00', `retire standby: ${retired.status} ${retired.raw.slice(0, 200)}`);
+    const none = await postJson('/api/alias', { provider: F15_PROVIDER });
+    expect(none.status === 503 && none.body?.code === 'NO_DOMAIN', `standby retired masih dipilih: ${none.status} ${none.raw.slice(0, 200)}`);
+    markHealthy([F15_PRIMARY]);
+    const created = await postJson('/api/alias', { provider: F15_PROVIDER });
+    expect(created.status === 201 && String(created.body?.alias).endsWith(`@${F15_PRIMARY}`), `alias harus di primary aktif: ${created.status} ${created.raw.slice(0, 240)}`);
+    // Alias lama di domain retired tetap hidup untuk email masuk.
+    const sent = await sendAndLog({
+      from: 'noreply@f15-provider.test',
+      to: [f15.aliasOld],
+      subject: 'Kode masuk',
+      text: 'OTP 551122 berlaku 5 menit',
+    });
+    expect(sent.status === 200 && sent.forwarded === false, `email ke alias lama: ${sent.status} forwarded=${sent.forwarded} ${sent.raw.slice(0, 200)}`);
+    const otpRows = allSql('SELECT code, score FROM otps WHERE alias = ?', [f15.aliasOld]);
+    expect(otpRows.length === 1 && otpRows[0].code === '551122', `otp alias retired: ${JSON.stringify(otpRows)}`);
+    const otpApi = await getJson(`/api/otp/${encodeURIComponent(f15.aliasOld)}`);
+    expect(otpApi.status === 200 && otpApi.body?.code === '551122', `GET otp alias retired: ${otpApi.status} ${otpApi.raw.slice(0, 200)}`);
+    return `retired_at=${retired.body.domain.retired_at} alias_baru_domain=${String(created.body.alias).split('@')[1]} retired_dipakai=false otp_domain_retired=551122 inbox_alive=true`;
+  });
+
+  await check('F15 MX pulih: domain dicek manual -> mx_ok=1 health=ok last_ok, event domain.mx_ok, dipakai lagi untuk alias', async () => {
+    runSql("UPDATE domains SET retired_at = datetime('now') WHERE retired_at IS NULL");
+    const gm = await postJson('/api/domains', { domain: 'gmail.com', role: 'primary' });
+    expect(gm.status === 201, `daftar gmail.com: ${gm.status} ${gm.raw.slice(0, 200)}`);
+    // Simulasikan kondisi pernah down, lalu MX pulih.
+    runSql("UPDATE domains SET mx_ok = 0, health = 'down' WHERE domain = 'gmail.com'");
+    const beforeOk = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'domain.mx_ok' AND ref = 'gmail.com'")[0].n;
+    const chk = await postJson('/api/domains/gmail.com/check', {});
+    expect(chk.status === 200, `check gmail: ${chk.status} ${chk.raw.slice(0, 240)}`);
+    if (chk.body?.mx_ok !== true) {
+      return `SKIP: MX gmail.com tidak terbaca (DoH tidak tersedia) health=${chk.body?.health} dns_status=${chk.body?.dns_status}`;
+    }
+    expect(chk.body.health === 'ok' && typeof chk.body.last_ok === 'string' && chk.body.last_ok.length > 0, `hasil check: ${chk.raw.slice(0, 240)}`);
+    expect(Array.isArray(chk.body.records) && chk.body.records.length > 0, 'records MX kosong');
+    const afterOk = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'domain.mx_ok' AND ref = 'gmail.com'")[0].n;
+    expect(afterOk === beforeOk + 1, `event mx_ok: ${beforeOk} -> ${afterOk}`);
+    const row = allSql("SELECT mx_ok, health, last_ok FROM domains WHERE domain = 'gmail.com'")[0];
+    expect(row.mx_ok === 1 && row.health === 'ok' && typeof row.last_ok === 'string', `row pulih: ${JSON.stringify(row)}`);
+    const created = await postJson('/api/alias', { provider: F15_PROVIDER });
+    expect(created.status === 201 && String(created.body?.alias).endsWith('@gmail.com'), `alias pasca pulih: ${created.status} ${created.raw.slice(0, 240)}`);
+    return `mx_ok=true health=ok last_ok=${row.last_ok} records=${chk.body.records.length} domain_mx_ok=${afterOk - beforeOk} alias=${created.body.alias}`;
+  });
+
+  await check('F15 backup policy: inc <= 5MB tanpa event backup.large; inc > 5MB -> event backup.large; sha256 = SHA-256 ciphertext', async () => {
+    const before = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'backup.large'")[0].n;
+    expect(before === 0, `backup.large sudah ada sebelum tes: ${before}`);
+    const bigValue = 'x'.repeat(5_500_000);
+    runSql('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', ['f14-big', bigValue]);
+    const res = await postJson('/api/backup?kind=inc&prune=0', {});
+    expect(res.status === 200 && res.body?.kind === 'inc', `backup besar: ${res.status} ${res.raw.slice(0, 200)}`);
+    expect(res.body.size > 5 * 1024 * 1024, `ukuran inc tidak > 5MB: ${res.body.size}`);
+    const evs = allSql("SELECT ref, body FROM events WHERE kind = 'backup.large' ORDER BY rowid ASC");
+    expect(evs.length === 1, `event backup.large=${evs.length}`);
+    const evBody = parseJson(evs[0].body);
+    expect(evs[0].ref === res.body.key && evBody?.kind === 'inc' && evBody?.threshold === 5 * 1024 * 1024 && evBody?.size === res.body.size, `body backup.large: ${evs[0].body}`);
+    // sha256 yang dicatat adalah SHA-256 ciphertext, bukan plaintext SQL.
+    const obj = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(res.body.key)}&text=0`);
+    expect(obj.status === 200 && obj.body?.sha256 === res.body.sha256 && obj.body?.encrypted === true, `objek backup besar: ${obj.raw.slice(0, 240)}`);
+    expect(/^[0-9a-f]{64}$/.test(res.body.sha256), `sha256 tidak valid: ${res.body.sha256}`);
+    runSql('DELETE FROM settings WHERE key = ?', ['f14-big']);
+    return `inc_size=${res.body.size} threshold=${evBody.threshold} event_backup_large=1 key=${res.body.key} sha256_ciphertext_match=true`;
+  });
+
   stopMock(mockChild);
 
   // Server F10/F11/F12 sudah selesai dipakai; matikan sebelum akses DB (purgeFixtures)
@@ -4548,7 +4729,7 @@ try {
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 
-console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10 + Fase 11 + Fase 12 + Fase 13 + Fase 14) =====');
+console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10 + Fase 11 + Fase 12 + Fase 13 + Fase 14 + Fase 15) =====');
 for (const [index, result] of results.entries()) {
   console.log(`${result.ok ? 'PASS' : 'FAIL'} [${index + 1}] ${result.name}`);
   console.log(`     -> ${String(result.detail).split('\n')[0]}`);

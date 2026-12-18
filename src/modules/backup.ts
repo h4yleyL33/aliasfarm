@@ -13,13 +13,17 @@
  *   `POST /api/import` dengan checksum SHA-256 body di header `x-checksum`.
  */
 import type { Env } from '../env.js';
+import { deriveVaultKey } from '../lib/crypto.js';
 import { AppError } from '../lib/errors.js';
 import { recordEvent } from '../lib/events.js';
 
 export const INC_RETENTION_DAYS = 7;
 export const FULL_RETENTION_DAYS = 30;
-export const EXPORT_FORMAT = 'aliasfarm-export/v1';
-export const BACKUP_MANIFEST_FORMAT = 'aliasfarm-backup-manifest/v1';
+export const EXPORT_FORMAT = 'aliasfarm-export/v2';
+export const BACKUP_MANIFEST_FORMAT = 'aliasfarm-backup-manifest/v2';
+export const BACKUP_ENCRYPTION = 'aes-256-gcm';
+export const BACKUP_NONCE_BYTES = 12;
+export const BACKUP_LARGE_BYTES = 5 * 1024 * 1024;
 
 export type BackupKind = 'inc' | 'full';
 
@@ -39,6 +43,9 @@ export interface BackupManifest {
   kind: BackupKind;
   key: string;
   created_at: string;
+  encrypted: boolean;
+  crypto: string;
+  nonce_bytes: number;
   files: BackupFileInfo[];
   total_files: number;
   total_bytes: number;
@@ -81,7 +88,7 @@ export interface ExportPayload {
 
 export interface ExportResult {
   payload: ExportPayload;
-  json: string;
+  bytes: Uint8Array<ArrayBuffer>;
   checksum: string;
 }
 
@@ -109,6 +116,43 @@ async function sha256Hex(data: string | Uint8Array): Promise<string> {
 
 export function exportChecksumOf(bytes: Uint8Array): Promise<string> {
   return sha256Hex(bytes);
+}
+
+/** Kunci enkripsi payload backup/export: AES-GCM dari VAULT_KEY (versi 1). */
+async function backupCryptoKey(env: Env): Promise<CryptoKey> {
+  if (!env.VAULT_KEY) throw new AppError('INTERNAL', 'VAULT_KEY belum diset');
+  return deriveVaultKey(env.VAULT_KEY, 1);
+}
+
+/**
+ * Format payload terenkripsi: 12 byte nonce di awal + ciphertext AES-GCM
+ * (termasuk tag 16 byte). Tidak ada header tambahan.
+ */
+export async function encryptBackupBytes(env: Env, plaintext: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
+  const key = await backupCryptoKey(env);
+  const nonce = crypto.getRandomValues(new Uint8Array(BACKUP_NONCE_BYTES));
+  const cipher = new Uint8Array(
+    await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, key, plaintext),
+  );
+  const out = new Uint8Array(BACKUP_NONCE_BYTES + cipher.byteLength);
+  out.set(nonce, 0);
+  out.set(cipher, BACKUP_NONCE_BYTES);
+  return out;
+}
+
+export async function decryptBackupBytes(env: Env, payload: Uint8Array): Promise<Uint8Array> {
+  if (payload.byteLength <= BACKUP_NONCE_BYTES + 16) {
+    throw new AppError('VALIDATION', { field: 'body', reason: 'decrypt_failed' });
+  }
+  const key = await backupCryptoKey(env);
+  const nonce = payload.slice(0, BACKUP_NONCE_BYTES);
+  const cipher = payload.slice(BACKUP_NONCE_BYTES);
+  try {
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, key, cipher);
+    return new Uint8Array(plain);
+  } catch {
+    throw new AppError('VALIDATION', { field: 'body', reason: 'decrypt_failed' });
+  }
 }
 
 function quoteIdent(name: string): string {
@@ -240,7 +284,9 @@ export async function runBackup(
   const createdAt = sqlTimestamp(at);
   const snapshot = await readSnapshot(env.DB);
   const sql = snapshotToSql(snapshot, createdAt);
-  const bytes = new TextEncoder().encode(sql);
+  const plainBytes = new TextEncoder().encode(sql);
+  // Fase 15: payload (inc/full) dienkripsi AES-GCM; sha256 atas ciphertext.
+  const bytes = await encryptBackupBytes(env, plainBytes);
   const sha256 = await sha256Hex(bytes);
   const key = backupKey(kind, at);
   const manifestKey = `${key}.manifest.json`;
@@ -249,6 +295,9 @@ export async function runBackup(
     kind,
     key,
     created_at: createdAt,
+    encrypted: true,
+    crypto: BACKUP_ENCRYPTION,
+    nonce_bytes: BACKUP_NONCE_BYTES,
     files: [{ key, size: bytes.byteLength, sha256 }],
     total_files: 1,
     total_bytes: bytes.byteLength,
@@ -258,9 +307,9 @@ export async function runBackup(
   const manifestText = JSON.stringify(manifest);
   const manifestSha256 = await sha256Hex(manifestText);
 
-  await env.BACKUP.put(key, sql, {
-    httpMetadata: { contentType: 'application/sql; charset=utf-8' },
-    customMetadata: { sha256, kind, manifest_key: manifestKey },
+  await env.BACKUP.put(key, bytes, {
+    httpMetadata: { contentType: 'application/octet-stream' },
+    customMetadata: { sha256, kind, manifest_key: manifestKey, encrypted: BACKUP_ENCRYPTION },
   });
   await env.BACKUP.put(manifestKey, manifestText, {
     httpMetadata: { contentType: 'application/json; charset=utf-8' },
@@ -290,7 +339,18 @@ export async function runBackup(
     rows: totalRows,
     pruned_inc: pruned.inc,
     pruned_full: pruned.full,
+    encrypted: true,
   });
+
+  // Size guard Fase 15: satu file inc > 5 MB -> event backup.large.
+  if (kind === 'inc' && bytes.byteLength > BACKUP_LARGE_BYTES) {
+    await recordEvent(env.DB, 'backup.large', key, {
+      kind,
+      size: bytes.byteLength,
+      threshold: BACKUP_LARGE_BYTES,
+      encrypted: true,
+    });
+  }
 
   const row = await env.DB.prepare(
     'SELECT key, size, sha256, created_at, kind, drill_at FROM backups WHERE key = ?',
@@ -315,9 +375,12 @@ export async function runBackupCron(env: Env, kind: BackupKind): Promise<BackupR
   return runBackup(env, kind, new Date(), { prune: true });
 }
 
-/** JSON semua tabel untuk `GET /api/export`; checksum = SHA-256 byte JSON. */
-export async function buildExport(db: D1Database): Promise<ExportResult> {
-  const snapshot = await readSnapshot(db);
+/**
+ * Semua tabel untuk `GET /api/export`; JSON payload dienkripsi AES-GCM dan
+ * checksum = SHA-256 byte ciphertext.
+ */
+export async function buildExport(env: Env): Promise<ExportResult> {
+  const snapshot = await readSnapshot(env.DB);
   const payload: ExportPayload = {
     format: EXPORT_FORMAT,
     created_at: new Date().toISOString(),
@@ -325,8 +388,9 @@ export async function buildExport(db: D1Database): Promise<ExportResult> {
     row_counts: snapshot.row_counts,
   };
   const json = JSON.stringify(payload);
-  const checksum = await sha256Hex(json);
-  return { payload, json, checksum };
+  const bytes = await encryptBackupBytes(env, new TextEncoder().encode(json));
+  const checksum = await sha256Hex(bytes);
+  return { payload, bytes, checksum };
 }
 
 function normalizeImportValue(value: unknown, table: string, column: string): string | number | null | Uint8Array {
@@ -345,21 +409,25 @@ function normalizeImportValue(value: unknown, table: string, column: string): st
  * tabel tanpa PK diganti utuh. Semua statement dieksekusi dalam satu batch D1.
  */
 export async function importExport(
-  db: D1Database,
+  env: Env,
   bodyBytes: Uint8Array,
   checksumHeader: string | undefined,
 ): Promise<ImportResult> {
   const provided = (checksumHeader ?? '').trim().toLowerCase();
   if (provided === '') throw new AppError('VALIDATION', { field: 'x-checksum' });
+  // Checksum diverifikasi atas ciphertext SEBELUM dekripsi dan penulisan apa pun.
   const actual = await sha256Hex(bodyBytes);
   if (provided !== actual) {
     throw new AppError('CHECKSUM_MISMATCH', { expected: actual, received: provided });
   }
 
+  const db = env.DB;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(new TextDecoder().decode(bodyBytes));
-  } catch {
+    const plain = await decryptBackupBytes(env, bodyBytes);
+    parsed = JSON.parse(new TextDecoder().decode(plain));
+  } catch (error) {
+    if (error instanceof AppError) throw error;
     throw new AppError('VALIDATION', { field: 'body' });
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
