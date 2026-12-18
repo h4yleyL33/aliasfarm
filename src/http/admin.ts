@@ -103,6 +103,8 @@ import {
 import { probeAccountNow } from '../modules/probes.js';
 import { listCircuits, resetCircuit } from '../modules/circuits.js';
 import { clearCache } from '../modules/cache.js';
+import { rotateStatus, rotateVaultKey } from '../modules/vault-rotate.js';
+import { rotateRouterKey, routerKeyStatus } from '../modules/router-key.js';
 
 export type AppEnv = { Bindings: Env; Variables: { bodyBytes: Uint8Array } };
 
@@ -114,7 +116,7 @@ export type AppEnv = { Bindings: Env; Variables: { bodyBytes: Uint8Array } };
 export const admin = new Hono<AppEnv>();
 
 admin.use('*', async (c, next) => {
-  assertBearer(c.req.header('authorization'), c.env.API_KEY);
+  await assertBearer(c.req.header('authorization'), c.env.API_KEY);
   await next();
 });
 
@@ -762,6 +764,35 @@ admin.post('/circuits/:slug/reset', async (c) => {
 admin.delete('/cache', async (c) => {
   const deleted = await clearCache(c.env.DB);
   return c.json({ deleted });
+});
+
+// ---------- M19: rotasi kunci & error handling (Fase 10) ----------
+
+admin.post('/vault/rotate', async (c) => {
+  const result = await rotateVaultKey(c.env, c.env.DB);
+  return c.json(result);
+});
+
+admin.get('/vault/rotate', async (c) => {
+  const result = await rotateStatus(c.env, c.env.DB);
+  return c.json(result);
+});
+
+admin.post('/keys/rotate-router', async (c) => {
+  const rotated = await rotateRouterKey(c.env, c.env.DB);
+  return c.json(rotated);
+});
+
+admin.get('/keys/rotate-router', async (c) => {
+  const status = await routerKeyStatus(c.env.DB);
+  return c.json(status);
+});
+
+/** Jalur debug: lempar error mentah (bukan AppError) untuk menguji catch-all. */
+admin.post('/internal/probe-500', async () => {
+  const internal = new Error('ALIASFARM_INTERNAL_BOOM at src/http/admin.ts:1');
+  internal.name = 'InternalSecretError';
+  throw internal;
 });
 
 admin.all('*', () => {

@@ -79,7 +79,7 @@ interface RouterHeaders {
 
 type AttemptOutcome =
   | { kind: 'result'; status: number; body: BodyInit | null; contentType: string; headers: RouterHeaders }
-  | { kind: 'failover' };
+  | { kind: 'failover'; category: 'throttled' | 'server' | 'client' };
 
 function parseExtraHeaders(raw: string | null): Record<string, string> {
   if (!raw) return {};
@@ -152,8 +152,8 @@ async function refreshToken(
   baseUrl: string,
   refreshTok: string | null,
   timeoutMs: number,
-): Promise<{ ok: boolean; accessToken: string | null }> {
-  if (!provider.refresh_url) return { ok: false, accessToken: null };
+): Promise<{ ok: boolean; accessToken: string | null; status: number | null }> {
+  if (!provider.refresh_url) return { ok: false, accessToken: null, status: null };
   const url = /^https?:\/\//i.test(provider.refresh_url)
     ? provider.refresh_url
     : `${baseUrl.replace(/\/+$/, '')}/${provider.refresh_url.replace(/^\/+/, '')}`;
@@ -166,7 +166,7 @@ async function refreshToken(
       body: JSON.stringify({ refresh_token: refreshTok }),
       signal: controller.signal,
     });
-    if (res.status < 200 || res.status >= 300) return { ok: false, accessToken: null };
+    if (res.status < 200 || res.status >= 300) return { ok: false, accessToken: null, status: res.status };
     let token: string | null = null;
     try {
       const data = (await res.json()) as Record<string, unknown>;
@@ -174,9 +174,9 @@ async function refreshToken(
     } catch {
       // respons tanpa JSON tetap dianggap sukses
     }
-    return { ok: true, accessToken: token };
+    return { ok: true, accessToken: token, status: res.status };
   } catch {
-    return { ok: false, accessToken: null };
+    return { ok: false, accessToken: null, status: null };
   } finally {
     clearTimeout(timer);
   }
@@ -337,7 +337,7 @@ async function attemptAccount(args: {
         err,
       });
       await release();
-      return { kind: 'failover' };
+      return { kind: 'failover', category: 'server' };
     }
 
     if (upstream.status === 401) {
@@ -363,7 +363,8 @@ async function attemptAccount(args: {
           err: 'refresh_failed',
         });
         await release();
-        return { kind: 'failover' };
+        // Kegagalan refresh 5xx/timeout ikut dihitung kegagalan server.
+        return { kind: 'failover', category: refreshed.status !== null && refreshed.status >= 500 ? 'server' : 'client' };
       }
       if (refreshed.accessToken) {
         token = refreshed.accessToken;
@@ -391,7 +392,7 @@ async function attemptAccount(args: {
           err,
         });
         await release();
-        return { kind: 'failover' };
+        return { kind: 'failover', category: 'server' };
       }
     }
 
@@ -412,7 +413,7 @@ async function attemptAccount(args: {
         err: 'unauthorized',
       });
       await release();
-      return { kind: 'failover' };
+      return { kind: 'failover', category: 'client' };
     }
 
     if (status === 429) {
@@ -434,7 +435,7 @@ async function attemptAccount(args: {
         err: 'rate_limited',
       });
       await release();
-      return { kind: 'failover' };
+      return { kind: 'failover', category: 'throttled' };
     }
 
     if (status >= 500) {
@@ -453,7 +454,7 @@ async function attemptAccount(args: {
         err: `http_${status}`,
       });
       await release();
-      return { kind: 'failover' };
+      return { kind: 'failover', category: 'server' };
     }
 
     if (status >= 400) {
@@ -502,7 +503,7 @@ async function attemptAccount(args: {
             err: errorClass(error),
           });
           await release();
-          return { kind: 'failover' };
+          return { kind: 'failover', category: 'server' };
         }
       }
       await saveSuccess(env, candidate.id, sessionHash, candidate.provider_slug);
@@ -729,6 +730,10 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
 
   const plan = candidates.slice(0, MAX_ATTEMPTS);
   let attempt = 0;
+  // Kategori kegagalan request ini: 5xx/timeout -> ALL_FAILED (502),
+  // hanya 429 -> NO_ACCOUNT reason=all_throttled (503).
+  let sawServer = false;
+  let sawThrottle = false;
   for (const candidate of plan) {
     attempt += 1;
     const claimed = await env.DB.prepare(
@@ -793,6 +798,8 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
       });
       return response;
     }
+    if (outcome.category === 'server') sawServer = true;
+    if (outcome.category === 'throttled') sawThrottle = true;
     // Probe half_open yang gagal karena status tak terhitung circuit (401/429)
     // harus melepas kunci probe-nya agar bisa dicoba lagi.
     if (permit === 'half_open') {
@@ -811,8 +818,24 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
     await releaseHalfOpenProbe(env.DB, providerSlug);
   }
 
-  // Semua percobaan gagal: bila akun habis karena cooldown/kuota -> NO_ACCOUNT
-  // dengan Retry-After; selain itu ALL_FAILED.
+  // Circuit mungkin dibuka oleh kegagalan di atas: laporkan NO_ACCOUNT.
+  const circuit = await env.DB.prepare('SELECT state FROM circuits WHERE provider_slug = ?')
+    .bind(providerSlug)
+    .first<{ state: string }>();
+  if (circuit && circuit.state === 'open') {
+    c.header('Retry-After', String(await circuitRetryAfterSeconds(env.DB, providerSlug)));
+    throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug, reason: 'circuit_open' });
+  }
+  // Percobaan habis. Bila ada kegagalan 5xx/timeout -> ALL_FAILED (502).
+  if (sawServer) {
+    throw new AppError('ALL_FAILED', { attempts: attempt });
+  }
+  // Hanya 429 (throttle) -> NO_ACCOUNT all_throttled (503) + Retry-After.
+  if (sawThrottle) {
+    c.header('Retry-After', String(await retryAfterSeconds(env, providerSlug)));
+    throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug, reason: 'all_throttled' });
+  }
+  // Kegagalan lain (401/inflight): laporkan sisa akun yang eligible.
   const remaining = await env.DB.prepare(
     `SELECT COUNT(*) AS n FROM accounts
       WHERE provider_slug = ?
@@ -827,14 +850,6 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
   if (!remaining || remaining.n === 0) {
     c.header('Retry-After', String(await retryAfterSeconds(env, providerSlug)));
     throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug });
-  }
-  // Circuit mungkin dibuka oleh kegagalan di atas: laporkan NO_ACCOUNT.
-  const circuit = await env.DB.prepare('SELECT state FROM circuits WHERE provider_slug = ?')
-    .bind(providerSlug)
-    .first<{ state: string }>();
-  if (circuit && circuit.state === 'open') {
-    c.header('Retry-After', String(await circuitRetryAfterSeconds(env.DB, providerSlug)));
-    throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug, reason: 'circuit_open' });
   }
   throw new AppError('ALL_FAILED', { attempts: attempt });
 }

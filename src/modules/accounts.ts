@@ -54,6 +54,7 @@ export interface AccountDbRow {
   totp_secret_iv: string | null;
   backup_codes_ct: string | null;
   backup_codes_iv: string | null;
+  key_version: number;
   state: string;
   health: string;
   fail_count: number;
@@ -108,6 +109,7 @@ const SAFE_COLUMN_LIST = [
   'totp_secret_iv',
   'backup_codes_ct',
   'backup_codes_iv',
+  'key_version',
   'state',
   'health',
   'fail_count',
@@ -211,27 +213,34 @@ export async function createAccount(
   let passwordSealed = { ct: '', iv: '' };
   let totpSealed = { ct: '', iv: '' };
   let backupSealed = { ct: '', iv: '' };
+  let keyVersion = 1;
 
   if (input.with_password) {
     secrets.password = generatePassword();
-    passwordSealed = await sealSecret(env, secrets.password);
+    const sealed = await sealSecret(env, secrets.password);
+    passwordSealed = sealed.sealed;
+    keyVersion = sealed.keyVersion;
   }
   if (input.with_totp) {
     secrets.totp_secret = generateTotpSecret();
-    totpSealed = await sealSecret(env, secrets.totp_secret);
+    const sealed = await sealSecret(env, secrets.totp_secret);
+    totpSealed = sealed.sealed;
+    keyVersion = sealed.keyVersion;
   }
   if (input.with_backup_codes) {
     secrets.backup_codes = generateBackupCodes();
-    backupSealed = await sealSecret(env, JSON.stringify(secrets.backup_codes));
+    const sealed = await sealSecret(env, JSON.stringify(secrets.backup_codes));
+    backupSealed = sealed.sealed;
+    keyVersion = sealed.keyVersion;
   }
 
   const insert = env.DB.prepare(
     `INSERT INTO accounts
        (alias, provider_slug, persona_id, email,
         password_ct, password_iv, totp_secret_ct, totp_secret_iv,
-        backup_codes_ct, backup_codes_iv,
+        backup_codes_ct, backup_codes_iv, key_version,
         state, health, warmup_day, daily_quota, max_concurrency)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
     .bind(
       input.alias,
@@ -244,6 +253,7 @@ export async function createAccount(
       input.with_totp ? totpSealed.iv : null,
       input.with_backup_codes ? backupSealed.ct : null,
       input.with_backup_codes ? backupSealed.iv : null,
+      keyVersion,
       input.state ?? 'created',
       input.health ?? 'unknown',
       input.warmup_day ?? 1,
@@ -295,14 +305,14 @@ export async function revealAccountSecrets(
   if (!row) throw new AppError('NOT_FOUND');
   if (which === 'password') {
     if (!row.password_ct || !row.password_iv) throw new AppError('NOT_FOUND', { field: 'password' });
-    return { password: await unsealSecret(env, { ct: row.password_ct, iv: row.password_iv }) };
+    return { password: await unsealSecret(env, { ct: row.password_ct, iv: row.password_iv }, row.key_version) };
   }
   if (which === 'totp') {
     if (!row.totp_secret_ct || !row.totp_secret_iv) throw new AppError('NOT_FOUND', { field: 'totp' });
-    return { totp_secret: await unsealSecret(env, { ct: row.totp_secret_ct, iv: row.totp_secret_iv }) };
+    return { totp_secret: await unsealSecret(env, { ct: row.totp_secret_ct, iv: row.totp_secret_iv }, row.key_version) };
   }
   if (!row.backup_codes_ct || !row.backup_codes_iv) throw new AppError('NOT_FOUND', { field: 'backup_codes' });
-  const raw = await unsealSecret(env, { ct: row.backup_codes_ct, iv: row.backup_codes_iv });
+  const raw = await unsealSecret(env, { ct: row.backup_codes_ct, iv: row.backup_codes_iv }, row.key_version);
   return { backup_codes: JSON.parse(raw) as string[] };
 }
 
@@ -310,7 +320,7 @@ export async function revealAccountSecrets(
 export async function verifyAccountTotp(env: Env, id: number, code: string, now?: number): Promise<boolean> {
   const row = await getAccount(env.DB, id);
   if (!row?.totp_secret_ct || !row.totp_secret_iv) throw new AppError('NOT_FOUND', { field: 'totp' });
-  const secret = await unsealSecret(env, { ct: row.totp_secret_ct, iv: row.totp_secret_iv });
+  const secret = await unsealSecret(env, { ct: row.totp_secret_ct, iv: row.totp_secret_iv }, row.key_version);
   const seconds = now ?? Math.floor(Date.now() / 1000);
   return totpVerify(secret, code, seconds);
 }

@@ -12,7 +12,7 @@
  *
  * Exit code 0 hanya bila semua assertion PASS.
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,7 +21,9 @@ import { openLocalDatabase } from './lib/d1.mjs';
 import { base32Decode, totp as referenceTotp, selfTest as rfcSelfTest } from './lib/rfc6238.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const BIN = join(ROOT, 'node_modules', '.bin', IS_WIN ? 'wrangler.cmd' : 'wrangler');
+// Entry wrangler diluncurkan lewat `node` langsung (bukan .cmd via shell) supaya
+// child.pid = PID node sungguhan; taskkill /T lalu treesa ke cli.js + workerd.
+const WRANGLER_JS = join(ROOT, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
 
 // ---------- fixture sementara ----------
 
@@ -119,9 +121,18 @@ function purgeFixtures(label) {
         ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f09-%'],
         ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f09-%'],
         ['DELETE FROM providers WHERE slug LIKE ?', 'f09-%'],
+        // Fase 10: rotate fixtures.
+        ['DELETE FROM accounts WHERE alias LIKE ?', 'f10-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f10-%'],
+        ['DELETE FROM domains WHERE domain LIKE ?', 'f10-%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
+      // Fase 10: settings rotate progress & router key cleanup.
+      const settingsCleanup = [
+        "DELETE FROM settings WHERE key IN ('rotate_progress', 'router_key', 'router_key_prev', 'router_key_prev_expires')",
+      ];
+      for (const sql of settingsCleanup) total += db.prepare(sql).run().changes;
       log.push(`[smoke] ${label}: hapus ${total} baris fixture\n`);
     } finally {
       db.close();
@@ -134,9 +145,10 @@ function purgeFixtures(label) {
 // ---------- server ----------
 
 function startDev() {
-  const child = spawn(BIN, ['dev', '--local', '--port', String(PORT), '--ip', HOST, '--test-scheduled'], {
+  // Sapu workerd yatim dari run/run sebelumnya sebelum start (anti-zombie port).
+  if (IS_WIN) spawnSync('taskkill', ['/F', '/IM', 'workerd.exe'], { stdio: 'ignore' });
+  const child = spawn(process.execPath, [WRANGLER_JS, 'dev', '--local', '--port', String(PORT), '--ip', HOST, '--test-scheduled'], {
     cwd: ROOT,
-    shell: IS_WIN,
     env: { ...process.env, WRANGLER_HIDE_BANNER: 'true', NO_COLOR: '1', CI: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -150,7 +162,10 @@ function startDev() {
 function stopDev(child) {
   if (!child || child.killed) return;
   if (IS_WIN) {
+    // Matikan tree (node -> cli.js -> workerd), lalu sapu workerd yatim yang
+    // mungkin tertinggal (taskkill /T kadang tidak treesa di Windows).
     spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { shell: true, stdio: 'ignore' });
+    spawn('taskkill', ['/F', '/IM', 'workerd.exe'], { shell: true, stdio: 'ignore' });
   } else {
     child.kill('SIGTERM');
   }
@@ -331,7 +346,7 @@ function markHealthy(domains) {
   }
 }
 
-async function sendAndLog(payload) {
+async function sendAndLog(payload, expectForward = false) {
   const mark = log.join('').length;
   const res = await fetch(F4_EXPLORER_EMAIL, {
     method: 'POST',
@@ -339,9 +354,16 @@ async function sendAndLog(payload) {
     body: JSON.stringify(payload),
   });
   const raw = await res.text();
-  await sleep(350);
-  const fresh = log.join('').slice(mark);
-  return { status: res.status, raw, body: parseJson(raw), forwarded: fresh.includes('forwarded message') };
+  // Baris "Email handler forwarded message" muncul ~350ms setelah respons
+  // explorer (diukur via diag); poll supaya tes forward tidak flaky.
+  const budget = expectForward ? 5000 : 1500;
+  let forwarded = false;
+  for (let waited = 0; waited < budget; waited += 200) {
+    await sleep(200);
+    forwarded = log.join('').slice(mark).includes('forwarded message');
+    if (forwarded) break;
+  }
+  return { status: res.status, raw, body: parseJson(raw), forwarded };
 }
 
 const SECRET_KEYS = [
@@ -1272,7 +1294,7 @@ try {
       to: [recovery],
       subject: 'Recovery',
       text: 'isinya apa saja',
-    });
+    }, true);
     expect(sent.status === 200 && sent.forwarded === true, `harus di-forward: ${sent.status} forwarded=${sent.forwarded}`);
     const after = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'mail.recovery'")[0].n;
     expect(after === before + 1, `event mail.recovery tidak bertambah: ${before} -> ${after}`);
@@ -1288,7 +1310,7 @@ try {
       to: ['f04-random@f04-primary.test'],
       subject: 'Asing',
       text: 'tidak dikenal',
-    });
+    }, true);
     expect(sent.status === 200 && sent.forwarded === true, `harus di-forward: ${sent.status} forwarded=${sent.forwarded}`);
     const after = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'mail.unknown_alias'")[0].n;
     expect(after === before + 1, `event mail.unknown_alias tidak bertambah: ${before} -> ${after}`);
@@ -2843,6 +2865,254 @@ try {
     });
   }
 
+  // ================= Fase 10 — rotasi kunci, error handling, body guard =================
+
+  const F10_PROVIDER = 'f10-r';
+  const F10_DOMAIN = 'f10.test';
+  const f10 = { ids: [] };
+
+  await check('F10 unit: timingSafeEqual 4 kasus (sama / beda 1 karakter di akhir / panjang beda / tanpa kebocoran posisi)', async () => {
+    const r = spawnSync(process.execPath, [join(ROOT, 'scripts', 'unit-secure.mjs')], { encoding: 'utf8' });
+    const out = `${r.stdout || ''}${r.stderr || ''}`;
+    expect(r.status === 0, `unit-secure exit=${r.status}:\n${out}`);
+    const passCount = (out.match(/^PASS \[unit\]/gm) || []).length;
+    expect(passCount === 4, `jumlah kasus PASS=${passCount} (harus 4):\n${out}`);
+    const summary = out.split('\n').find((l) => l.startsWith('unit:')) || '';
+    return summary || '4 kasus PASS';
+  });
+
+  // F10 butuh server sendiri: server utama sudah dimatikan di finally (stopDev
+  // di atas) supaya file sqlite bisa dibaca utk cek F2. Spawn ulang di sini dan
+  // matikan lagi sebelum purgeFixtures. waitForHealth bisa throw, jadi dibungkus
+  // try/catch agar report tetap tercetak walau server gagal start.
+  try {
+    child = startDev();
+    await waitForHealth();
+  } catch (error) {
+    log.push(`[smoke] F10: server gagal start: ${error?.message ?? String(error)}\n`);
+  }
+
+  await check('F10 fixture: provider f10-r + 100 akun (key_version=1)', async () => {
+    const dom = await postJson('/api/domains', { domain: F10_DOMAIN });
+    expect(dom.status === 201 || dom.status === 409, `domain f10: ${dom.status} ${dom.raw.slice(0, 200)}`);
+    const prov = await postJson('/api/providers', { slug: F10_PROVIDER, name: 'F10 Rotate' });
+    expect(prov.status === 201 || prov.status === 409, `provider f10-r: ${prov.status} ${prov.raw.slice(0, 200)}`);
+    for (let i = 1; i <= 100; i += 1) {
+      const acc = await postJson('/api/accounts', {
+        alias: `f10-${String(i).padStart(3, '0')}@${F10_DOMAIN}`,
+        provider_slug: F10_PROVIDER,
+        email: `f10-${String(i).padStart(3, '0')}@${F10_DOMAIN}`,
+        with_password: true,
+        with_totp: true,
+      });
+      expect(acc.status === 201, `akun f10 #${i}: ${acc.status} ${acc.raw.slice(0, 200)}`);
+      f10.ids.push(acc.body.account.id);
+    }
+    const rows = allSql('SELECT id, key_version FROM accounts WHERE alias LIKE ?', ['f10-%']);
+    expect(rows.length >= 100 && rows.every((r) => r.key_version === 1), `key_version awal: ${JSON.stringify(rows.slice(0, 3))}`);
+    return `akun=${rows.length} key_version_semua=1`;
+  });
+
+  // Tulis baris VAULT_KEY/VAULT_KEYS di .dev.vars; kembalikan isi asli saat finally.
+  function setDevVarsRing(assignment) {
+    const devVarsPath = join(ROOT, '.dev.vars');
+    const original = readFileSync(devVarsPath, 'utf8');
+    let next;
+    if (/^VAULT_KEYS=.*$/m.test(original)) {
+      next = original.replace(/^VAULT_KEYS=.*$/m, assignment);
+    } else if (/^VAULT_KEY=.*$/m.test(original)) {
+      // Ganti VAULT_KEY tunggal dengan baris VAULT_KEYS (ring versi).
+      next = original.replace(/^VAULT_KEY=.*$/m, assignment);
+    } else {
+      next = `${original.replace(/\s*$/, '')}\n${assignment}\n`;
+    }
+    writeFileSync(devVarsPath, next);
+    return { devVarsPath, original };
+  }
+  // Tunggu port benar-benar dilepas supaya server baru tidak gagal bind
+  // dan waitForHealth tidak kena "server zombie" dari run sebelumnya.
+  async function waitForPortFree(timeoutMs = 20_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        await fetch(`${BASE}/api/health`);
+      } catch {
+        return true; // port sudah bebas
+      }
+      await sleep(300);
+    }
+    return false;
+  }
+  function restartWith(original, devVarsPath) {
+    writeFileSync(devVarsPath, original);
+    stopDev(child);
+    return waitForPortFree().then(() => {
+      child = startDev();
+      return waitForHealth();
+    });
+  }
+  // Restart lalu pastikan ring yang baru benar-benar termuat:
+  // GET /api/vault/rotate (read-only) melaporkan versi target = versi tertinggi ring.
+  async function restartAndProbe(expectedVersion) {
+    stopDev(child);
+    await waitForPortFree();
+    child = startDev();
+    await waitForHealth();
+    await sleep(800);
+    expect(child.exitCode === null, `server baru tidak berjalan (exit=${child.exitCode})`);
+    const probe = await getJson('/api/vault/rotate');
+    expect(probe.status === 200 && probe.body?.version === expectedVersion,
+      `ring belum termuat (expected version=${expectedVersion}): ${probe.status} ${probe.raw.slice(0, 200)}`);
+  }
+
+  await check('F10 POST /api/vault/rotate -> migrasi bertahap 100 baris/panggilan sampai remaining=0', async () => {
+    // Set VAULT_KEYS ring dengan versi 2 di .dev.vars (simulasi ring multi-versi).
+    const ringJson = JSON.stringify({ '1': '00000000000000000000000000000000000000000000000000000000000000ff', '2': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' });
+    const { devVarsPath, original } = setDevVarsRing(`VAULT_KEYS=${ringJson}`);
+    try {
+      // Restart + pastikan ring {1,2} benar-benar termuat di server baru.
+      await restartAndProbe(2);
+
+      // Rotasi bertahap: panggil berulang sampai remaining=0 (batch 100 baris/panggilan).
+      // Jumlah akun di DB bisa > 100 (fixture fase lain), jadi butuh lebih dari satu panggilan.
+      let last = null;
+      let calls = 0;
+      for (; calls < 6; calls += 1) {
+        last = await postJson('/api/vault/rotate', {});
+        expect(last.status === 200 && typeof last.body.remaining === 'number' && typeof last.body.version === 'number',
+          `rotate call ${calls + 1}: ${last.status} ${last.raw.slice(0, 200)}`);
+        if (last.body.remaining === 0) break;
+      }
+      expect(last.body.remaining === 0, `rotate tidak selesai dalam 6 panggilan: remaining=${last.body.remaining}`);
+      expect(last.body.version === 2, `version target harus 2: ${last.body.version}`);
+      const rows = allSql('SELECT id, key_version FROM accounts WHERE alias LIKE ?', ['f10-%']);
+      expect(rows.length >= 100 && rows.every((r) => r.key_version === 2), `key_version setelah rotate: ${JSON.stringify(rows.slice(0, 3))}`);
+      // Reveal akun #100 masih benar dengan kunci versi 2.
+      const reveal = await postJson(`/api/accounts/${f10.ids[99]}/reveal?field=password`, {});
+      expect(reveal.status === 200 && typeof reveal.body.password === 'string', `reveal setelah rotate: ${reveal.status} ${reveal.raw.slice(0, 200)}`);
+      return `calls=${calls} remaining=0 version=2 reveal_ok=true`;
+    } finally {
+      // Pulihkan .dev.vars dan restart bahkan bila assertion gagal.
+      await restartWith(original, devVarsPath);
+    }
+  });
+
+  await check('F10 rollback: hapus kunci versi 2 dari ring -> 503 KEY_MISSING; baris versi 1 tetap terbaca', async () => {
+    // Ring hanya versi 1 (versi 2 dihapus dari ring = rollback di tengah rotasi).
+    const ringJson = JSON.stringify({ '1': '00000000000000000000000000000000000000000000000000000000000000ff' });
+    const { devVarsPath, original } = setDevVarsRing(`VAULT_KEYS=${ringJson}`);
+    try {
+      // Restart + pastikan ring hanya {1} (versi 2 hilang).
+      await restartAndProbe(1);
+
+      // Simulasikan rotasi sedang berjalan: target versi 2 tapi ring hanya punya v1.
+      // rotate_progress ditulis langsung supaya rotate menarget v2 yang hilang -> KEY_MISSING.
+      runSql('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', ['rotate_progress', JSON.stringify({ version: 2, before: 50 })]);
+
+      const rot = await postJson('/api/vault/rotate', {});
+      expect(rot.status === 503 && rot.body?.code === 'KEY_MISSING', `rotate rollback: ${rot.status} ${rot.raw.slice(0, 200)}`);
+
+      // Akun baru di-seal dengan versi 1 (ring hanya v1) dan tetap terbaca.
+      const acc = await postJson('/api/accounts', {
+        alias: `f10-rollback@${F10_DOMAIN}`,
+        provider_slug: F10_PROVIDER,
+        email: `f10-rollback@${F10_DOMAIN}`,
+        with_password: true,
+      });
+      expect(acc.status === 201, `akun rollback: ${acc.status} ${acc.raw.slice(0, 200)}`);
+      const reveal = await postJson(`/api/accounts/${acc.body.account.id}/reveal?field=password`, {});
+      expect(reveal.status === 200 && typeof reveal.body.password === 'string', `reveal baris v1: ${reveal.status} ${reveal.raw.slice(0, 200)}`);
+      return `rollback_key_missing=true v1_readable=true`;
+    } finally {
+      await restartWith(original, devVarsPath);
+      runSql('DELETE FROM accounts WHERE alias = ?', [`f10-rollback@${F10_DOMAIN}`]);
+      runSql("DELETE FROM settings WHERE key = 'rotate_progress'");
+    }
+  });
+
+  await check('F10 POST /api/keys/rotate-router -> kunci baru; kunci lama 200 sebelum 24h; setelah back-date -> 401', async () => {
+    const oldKey = ROUTER_KEY;
+    const rot = await postJson('/api/keys/rotate-router', {});
+    expect(rot.status === 200 && typeof rot.body.router_key === 'string', `rotate-router: ${rot.status} ${rot.raw.slice(0, 200)}`);
+    const newKey = rot.body.router_key;
+    expect(newKey !== oldKey, `kunci baru sama dengan lama: ${newKey}`);
+    // Kunci baru works.
+    const healthNew = await fetch(`${BASE}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${newKey}` },
+      body: JSON.stringify({ model: 'nonexist', messages: [] }),
+    });
+    expect(healthNew.status !== 401, `kunci baru harus accepted: ${healthNew.status}`);
+    // Kunci lama masih valid (24h grace).
+    const healthOld = await fetch(`${BASE}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${oldKey}` },
+      body: JSON.stringify({ model: 'nonexist', messages: [] }),
+    });
+    expect(healthOld.status !== 401, `kunci lama harus valid dalam grace: ${healthOld.status}`);
+    // Back-date expiration ke masa lalu -> kunci lama 401.
+    runSql("UPDATE settings SET value = datetime('now', '-1 second') WHERE key = 'router_key_prev_expires'");
+    const healthExpired = await fetch(`${BASE}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${oldKey}` },
+      body: JSON.stringify({ model: 'nonexist', messages: [] }),
+    });
+    expect(healthExpired.status === 401, `kunci lama setelah expired: ${healthExpired.status}`);
+    // Pulihkan ROUTER_KEY di settings supaya test lain tidak terpengaruh.
+    runSql("DELETE FROM settings WHERE key IN ('router_key', 'router_key_prev', 'router_key_prev_expires')");
+    return `new_key=accepted old_key_grace=ok old_key_expired=401`;
+  });
+
+  await check('F10 forced throw -> 500 INTERNAL tanpa stack/nama internal', async () => {
+    const res = await postJson('/api/internal/probe-500', {});
+    expect(res.status === 500 && res.body?.code === 'INTERNAL' && res.body?.message === 'internal error',
+      `probe-500: ${res.status} ${res.raw.slice(0, 200)}`);
+    expect(!res.raw.includes('InternalSecretError') && !res.raw.includes('admin.ts'), `bocoran internal: ${res.raw.slice(0, 200)}`);
+    return `status=${res.status} code=${res.body.code} message=${res.body.message}`;
+  });
+
+  await check('F10 chunked body tanpa Content-Length 2 MB -> 413', async () => {
+    // Body sebagai ReadableStream -> undici memakai Transfer-Encoding: chunked
+    // (tanpa Content-Length). Guard harus membaca bertahap dan melempar 413
+    // begitu total melewati 1 MB, tanpa menunggu seluruh body terkirim.
+    const res = await fetch(`${BASE}/api/accounts`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${API_KEY}` },
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(1024 * 1024));
+          controller.enqueue(new Uint8Array(1024 * 1024));
+          controller.close();
+        },
+      }),
+      duplex: 'half',
+    });
+    const raw = await res.text();
+    expect(res.status === 413, `chunked 2MB: ${res.status} ${raw.slice(0, 200)}`);
+    const body = parseJson(raw);
+    expect(body?.code === 'PAYLOAD_TOO_LARGE', `code: ${raw.slice(0, 200)}`);
+    return `status=${res.status} code=${body?.code}`;
+  });
+
+  await check('F10 grep: tidak ada nilai kunci asli di wrangler.jsonc atau src/', async () => {
+    const wranglerText = readFileSync(join(ROOT, 'wrangler.jsonc'), 'utf8');
+    const leaked = [];
+    if (wranglerText.includes(API_KEY)) leaked.push('API_KEY di wrangler.jsonc');
+    if (wranglerText.includes(ROUTER_KEY)) leaked.push('ROUTER_KEY di wrangler.jsonc');
+    // Cek src/ tidak hardcode nilai kunci (kecuali .dev.vars.example).
+    const srcFiles = ['src/index.ts', 'src/env.ts', 'src/lib/secure.ts', 'src/modules/router-key.ts'];
+    for (const file of srcFiles) {
+      const text = readFileSync(join(ROOT, file), 'utf8');
+      if (text.includes(API_KEY) || text.includes(ROUTER_KEY)) leaked.push(`${file} mengandung nilai kunci`);
+    }
+    expect(leaked.length === 0, `bocoran: ${leaked.join('; ')}`);
+    return `wrangler_jsonc_bersih=true src_bersih=true`;
+  });
+
+  // Server F10 sudah selesai dipakai; matikan sebelum akses DB (purgeFixtures)
+  // dan sebelum report, supaya tidak ada workerd yatim di akhir run.
+  stopDev(child);
+
   purgeFixtures('pasca-tes');
 
   await check('F2 log wrangler tidak memuat plaintext rahasia', async () => {
@@ -2865,7 +3135,7 @@ try {
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 
-console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9) =====');
+console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10) =====');
 for (const [index, result] of results.entries()) {
   console.log(`${result.ok ? 'PASS' : 'FAIL'} [${index + 1}] ${result.name}`);
   console.log(`     -> ${String(result.detail).split('\n')[0]}`);

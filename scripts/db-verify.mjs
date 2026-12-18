@@ -3,7 +3,7 @@
  * Verifikasi Fase 1 terhadap D1 lokal (sqlite file milik wrangler/miniflare).
  *
  * Yang dilakukan, berurutan:
- *   A. daftar tabel + jumlah (harus 26 tabel aplikasi)
+ *   A. daftar tabel + jumlah (harus 27 tabel aplikasi)
  *   B. PRAGMA table_info untuk setiap tabel
  *   C. PRAGMA index_list untuk setiap tabel
  *   D. seed 002 dijalankan ulang -> jumlah baris harus sama
@@ -110,6 +110,16 @@ for (const required of ['ux_accounts_persona', 'idx_accounts_pick', 'idx_account
   );
   line(
     `cek kolom accounts.probe_streak -> ${probeStreak && probeStreak.type === 'INTEGER' && probeStreak.notnull === 1 && String(probeStreak.dflt_value) === '0' ? 'ADA (INTEGER NOT NULL DEFAULT 0)' : fail('accounts.probe_streak', JSON.stringify(probeStreak ?? null))}`,
+  );
+}
+
+// Fase 10: kolom key_version wajib ada di accounts.
+{
+  const cols = db.prepare('PRAGMA table_info(accounts)').all();
+  const byName = Object.fromEntries(cols.map((c) => [c.name, c]));
+  const keyVersion = byName.key_version;
+  line(
+    `cek kolom accounts.key_version -> ${keyVersion && keyVersion.type === 'INTEGER' && keyVersion.notnull === 1 && String(keyVersion.dflt_value) === '1' ? 'ADA (INTEGER NOT NULL DEFAULT 1)' : fail('accounts.key_version', JSON.stringify(keyVersion ?? null))}`,
   );
 }
 

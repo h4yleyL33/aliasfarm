@@ -1,5 +1,4 @@
 import { Hono } from 'hono';
-import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { Env } from './env.js';
 import { AppError, errorEnvelope, ERROR_STATUS } from './lib/errors.js';
 import { bodyGuard } from './lib/guard.js';
@@ -22,14 +21,18 @@ app.notFound(() => {
   throw new AppError('NOT_FOUND');
 });
 
+/**
+ * Catch-all terakhir (Fase 10): hanya di sini status & body error ditulis.
+ * AppError memakai envelope yang sama; error tak terduga menjadi 500 INTERNAL
+ * dengan pesan tetap, tanpa stack dan tanpa nama internal.
+ */
 app.onError((error, c) => {
   if (error instanceof AppError) {
-    return c.json(errorEnvelope(error), error.status as ContentfulStatusCode);
+    return c.json(errorEnvelope(error), error.status as never);
   }
-  // Detail internal hanya ke log, tidak pernah ke respons.
   console.error('unhandled_error', error);
   const fallback = new AppError('INTERNAL');
-  return c.json(errorEnvelope(fallback), ERROR_STATUS.INTERNAL as ContentfulStatusCode);
+  return c.json(errorEnvelope(fallback), ERROR_STATUS.INTERNAL as never);
 });
 
 /** Email handler (M4): disposisi per penerima, simpan OTP, teruskan sisanya. */

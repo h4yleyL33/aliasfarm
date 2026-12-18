@@ -11,7 +11,7 @@ Sumber kebenaran tunggal: PRD `aliasfarm v2.0`. Peta eksekusi: `PLAN.md` di dire
 
 ## Status
 
-Fase 0–9 selesai (lihat `docs/acceptance/F00.md`–`F09.md`).
+Fase 0–10 selesai (lihat `docs/acceptance/F00.md`–`F10.md`).
 Skema 27 tabel + seed ada; vault kriptografi hidup; admin API untuk
 `personas`, `providers`, `domains` (termasuk cek MX via DNS-over-HTTPS) sudah
 berjalan; pembuatan alias + rantai pemulihan (`POST /api/alias`,
@@ -62,6 +62,18 @@ probe sukses → `closed` (`fails=0`, event `circuit.close`); probe gagal → `o
 body tersimpan + `x-cache: hit` + `hits++` + event `cache.hit`, tanpa upstream/`used_today`;
 miss 2xx ≤ 256 KB disimpan; 4xx/5xx tidak; cron `0 * * * *` hapus kedaluwarsa;
 `DELETE /api/cache` bersihkan semua. Mock `/__stats` menambah `upstream_calls`.
+
+Fase 10 (M19): perbandingan rahasia waktu-konstan (`src/lib/secure.ts`, tanpa
+`!==`/`===` pada kunci — API_KEY, ROUTER_KEY, client key, tanda tangan webhook);
+ring `VAULT_KEYS` (JSON `{"1":"<hex>","2":"<hex>"}`) + migrasi `007_key_version.sql`
+(`accounts.key_version`); `POST /api/vault/rotate` memigrasi 100 baris/panggilan
+(`{remaining, version}`, progres di `settings.rotate_progress`), rollback = hapus
+kunci tujuan dari ring → 503 `KEY_MISSING`; `POST /api/keys/rotate-router`
+mengembalikan kunci baru sekali, kunci lama valid 24 jam (`settings.router_key_prev`
++ `router_key_prev_expires`) lalu 401; error tak tertangani → 500 `INTERNAL`
+(envelope tetap, tanpa stack/nama internal); body chunked tanpa `Content-Length`
+> 1 MB → 413 `PAYLOAD_TOO_LARGE`. Unit test `timingSafeEqual` ada di
+`scripts/unit-secure.mjs` (4 kasus).
 
 ## Perintah
 
@@ -136,8 +148,8 @@ ALL_FAILED, BUDGET, INTERNAL`. Tidak ada stack trace dan tidak ada pesan interna
 
 Hanya di `wrangler secret` (produksi) dan `.dev.vars` (lokal, gitignored):
 
-`VAULT_KEY`, `API_KEY`, `ROUTER_KEY`, `WEBHOOK_SECRET`, `TELEGRAM_TOKEN`,
-`TELEGRAM_CHAT`, `FORWARD_TO`.
+`VAULT_KEY` (atau ring `VAULT_KEYS`), `API_KEY`, `ROUTER_KEY`, `WEBHOOK_SECRET`,
+`TELEGRAM_TOKEN`, `TELEGRAM_CHAT`, `FORWARD_TO`.
 
 Non-secret: `MAIL_DOMAINS` (JSON array di `wrangler.jsonc` `vars`).
 `min_score`, `router_enabled`, `purge_enabled`, `maintenance` tinggal di tabel `settings`
@@ -302,3 +314,15 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
     `Retry-After` (1–30 dtk). Probe `half_open` yang 4xx/401 melepas kunci probe.
     Mock `/__stats` menambah `upstream_calls` (ikut reset) dan header
     `x-mock-pad: N` untuk uji body > 256 KB. Bukti di `docs/acceptance/F09.md`.
+27. Fase 10 (M19) menambah `src/lib/secure.ts` + `src/lib/vault.ts` (ring
+    `VAULT_KEYS`) + `src/modules/vault-rotate.ts` + `src/modules/router-key.ts`,
+    migrasi `007_key_version.sql` (`accounts.key_version`, total 27 tabel), rute
+    admin `POST/GET /api/vault/rotate`, `POST/GET /api/keys/rotate-router`, dan
+    `POST /api/internal/probe-500` (debug catch-all 500). Kode error baru:
+    `KEY_MISSING` (503). Rotasi router menyimpan `router_key_prev` +
+    `router_key_prev_expires` di `settings` (bukan `env`), grace 24 jam; setelah
+    kedaluwarsa kunci lama 401. `routerKeyMatches` memakai `timingSafeEqual`
+    (hash SHA-256 dulu, XOR penuh, tanpa `break`). Body guard membaca body
+    chunked bertahap dan melempar 413 begitu total > 1 MB tanpa menunggu
+    `Content-Length`. Unit test konstant-waktu di `scripts/unit-secure.mjs`
+    (dikompilasi via tsc ke folder sementara). Bukti di `docs/acceptance/F10.md`.
