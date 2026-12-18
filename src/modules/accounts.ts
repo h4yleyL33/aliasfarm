@@ -374,6 +374,12 @@ export async function transitionAccount(
       .prepare("UPDATE accounts SET state = ?, purged_at = datetime('now') WHERE id = ? AND state = ?")
       .bind(target, id, from)
       .run();
+  } else if (target === 'dormant') {
+    // Fase 13 (M11): dormant_at dicatat agar purge dormant > 90 hari punya acuan.
+    await db
+      .prepare("UPDATE accounts SET state = ?, dormant_at = datetime('now') WHERE id = ? AND state = ?")
+      .bind(target, id, from)
+      .run();
   } else {
     await db.prepare('UPDATE accounts SET state = ? WHERE id = ? AND state = ?').bind(target, id, from).run();
   }

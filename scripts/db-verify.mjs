@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const D1_DIR = join(ROOT, '.wrangler', 'state', 'v3', 'd1', 'miniflare-D1DatabaseObject');
-const EXPECTED_TABLES = 28;
+const EXPECTED_TABLES = 29;
 
 const failures = [];
 const line = (text = '') => console.log(text);
@@ -150,6 +150,24 @@ for (const required of ['ux_accounts_persona', 'idx_accounts_pick', 'idx_account
     `cek tabel login_failures -> ${ip && ip.type === 'TEXT' && ip.notnull === 1 && ts && ts.type === 'INTEGER' && ts.notnull === 1 ? 'ADA (ip TEXT NOT NULL, ts INTEGER NOT NULL)' : fail('login_failures', JSON.stringify(cols))}`,
   );
   line(`cek index idx_login_failures_ip_ts -> ${idx.length === 1 ? 'ADA' : fail('idx_login_failures_ip_ts', 'tidak ada')}`);
+}
+
+// Fase 13: tabel tombstones (purge & arsip).
+{
+  const cols = db.prepare('PRAGMA table_info(tombstones)').all();
+  const byName = Object.fromEntries(cols.map((c) => [c.name, c]));
+  const expected = ['id', 'alias', 'provider_slug', 'reason', 'archive_key', 'deleted_at'];
+  const names = cols.map((c) => c.name);
+  const shapeOk =
+    expected.every((name) => names.includes(name)) &&
+    byName.alias?.notnull === 1 &&
+    byName.reason?.notnull === 1 &&
+    byName.deleted_at?.notnull === 1;
+  line(`cek tabel tombstones -> ${shapeOk ? 'ADA (id, alias, provider_slug, reason, archive_key, deleted_at)' : fail('tombstones', JSON.stringify(cols))}`);
+  const idx = db
+    .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='ix_tombstones_alias'")
+    .all();
+  line(`cek index ix_tombstones_alias -> ${idx.length === 1 ? 'ADA' : fail('ix_tombstones_alias', 'tidak ada')}`);
 }
 
 // ---------- D. seed idempoten ----------

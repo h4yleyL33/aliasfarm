@@ -12,6 +12,7 @@ import { resetUsedToday, runWarmupCron } from './modules/accounts.js';
 import { runProbeCron } from './modules/probes.js';
 import { purgeExpiredCache } from './modules/cache.js';
 import { resetClientKeyTokens } from './modules/client-keys.js';
+import { runPurgeCron } from './modules/purge.js';
 
 const app = new Hono<AppEnv>();
 
@@ -83,6 +84,11 @@ async function scheduled(controller: ScheduledController, env: Env): Promise<voi
     const clientKeys = await resetClientKeyTokens(env.DB);
     const accounts = await resetUsedToday(env.DB);
     console.log('cron_daily_reset', JSON.stringify({ client_keys: clientKeys, accounts }));
+  }
+  if (controller.cron === '30 3 * * *') {
+    // M11: selalu dry-run + `purge.report`; apply hanya bila purge_enabled=1.
+    const purge = await runPurgeCron(env);
+    console.log('cron_purge', JSON.stringify(purge));
   }
 }
 

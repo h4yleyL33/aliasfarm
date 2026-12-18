@@ -53,6 +53,18 @@ async function addressTaken(db: D1Database, address: string): Promise<boolean> {
   return Boolean(row);
 }
 
+/** Alias yang dipurge tidak boleh dipakai ulang selama 30 hari (tombstone). */
+export async function aliasTombstoned(db: D1Database, alias: string): Promise<boolean> {
+  const row = await db
+    .prepare("SELECT 1 AS x FROM tombstones WHERE alias = ? AND deleted_at > datetime('now', '-30 days') LIMIT 1")
+    .bind(alias)
+    .first<{ x: number }>();
+  return Boolean(row);
+}
+
+const REQUESTED_ALIAS_RE =
+  /^[a-z0-9][a-z0-9._+-]*@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+
 async function freshLocalPart(
   db: D1Database,
   provider: string,
@@ -63,7 +75,10 @@ async function freshLocalPart(
   for (let attempt = 0; attempt < 20; attempt += 1) {
     const local = `${slug}-${randomChars(8)}`;
     if (avoidLocal && local === avoidLocal) continue;
-    if (!(await addressTaken(db, `${local}@${domain}`))) return local;
+    const address = `${local}@${domain}`;
+    if (await addressTaken(db, address)) continue;
+    if (await aliasTombstoned(db, address)) continue;
+    return local;
   }
   throw new AppError('INTERNAL');
 }
@@ -159,11 +174,35 @@ export async function createAlias(
 
   // (5) domain sehat -> 503 NO_DOMAIN
   const domains = await healthyDomains(db);
-  const chosen = domains[0] ?? null;
-  if (!chosen) throw new AppError('NO_DOMAIN');
+  const defaultChosen = domains[0] ?? null;
+  if (!defaultChosen) throw new AppError('NO_DOMAIN');
 
-  const local = await freshLocalPart(db, provider.slug, chosen.domain);
-  const alias = `${local}@${chosen.domain}`;
+  // (6) Fase 13: alias boleh diminta eksplisit; alias yang dipurge terkunci 30 hari.
+  const requestedRaw = optionalString(body, 'alias', { min: 3, max: 200 });
+  const requested = typeof requestedRaw === 'string' ? requestedRaw.toLowerCase() : null;
+  let chosen: HealthyDomain;
+  let local: string;
+  let alias: string;
+  if (requested !== null) {
+    if (!REQUESTED_ALIAS_RE.test(requested)) throw new AppError('VALIDATION', { field: 'alias' });
+    const at = requested.lastIndexOf('@');
+    const requestedDomain = requested.slice(at + 1);
+    const match = domains.find((d) => d.domain === requestedDomain);
+    if (!match) throw new AppError('VALIDATION', { field: 'alias' });
+    if (await aliasTombstoned(db, requested)) {
+      throw new AppError('ALIAS_TOMBSTONED', { field: 'alias', alias: requested });
+    }
+    if (await addressTaken(db, requested)) {
+      throw new AppError('CONFLICT', { field: 'alias', alias: requested });
+    }
+    chosen = match;
+    local = requested.slice(0, at);
+    alias = requested;
+  } else {
+    chosen = defaultChosen;
+    local = await freshLocalPart(db, provider.slug, chosen.domain);
+    alias = `${local}@${chosen.domain}`;
+  }
 
   const recoveryDomain = pickRecoveryDomain(domains, chosen.domain);
   let recoveryAlias: string;

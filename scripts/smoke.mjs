@@ -145,6 +145,11 @@ function purgeFixtures(label) {
         ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f12-%'],
         ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f12-%'],
         ['DELETE FROM providers WHERE slug LIKE ?', 'f12-%'],
+        // Fase 13: purge & arsip fixtures.
+        ['DELETE FROM aliases WHERE provider_slug LIKE ?', 'f13-%'],
+        ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f13-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f13-%'],
+        ['DELETE FROM tombstones WHERE alias LIKE ?', 'f13-%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
@@ -153,6 +158,7 @@ function purgeFixtures(label) {
         "DELETE FROM settings WHERE key IN ('rotate_progress', 'router_key', 'router_key_prev', 'router_key_prev_expires')",
       ];
       for (const sql of settingsCleanup) total += db.prepare(sql).run().changes;
+      total += db.prepare("DELETE FROM events WHERE kind IN ('purge.report', 'purge.done')").run().changes;
       log.push(`[smoke] ${label}: hapus ${total} baris fixture\n`);
     } finally {
       db.close();
@@ -3838,6 +3844,177 @@ try {
     return `heartbeat=${hb.length} alive=true waited_ms=20000 interval=15000`;
   });
 
+  // ================= Fase 13 — M11 purge & arsip =================
+
+  const f13 = {};
+  const F13_PROVIDER = 'f13-t';
+  const F13_DURABLE = 'f13-d';
+  const F13_DOMAIN = 'f05-primary.test';
+  const F13_EXPIRED_ALIAS = `f13-exp@${F13_DOMAIN}`;
+  const F13_KEEP_ALIAS = `f13-keep@${F13_DOMAIN}`;
+
+  await check('F13 fixture: provider throwaway f13-t + durable f13-d, domain sehat, alias kedaluwarsa, akun dormant 100 hari, akun aktif', async () => {
+    const dom = await postJson('/api/domains', { domain: F13_DOMAIN, role: 'primary' });
+    expect(dom.status === 201 || dom.status === 409, `domain f13: ${dom.status} ${dom.raw.slice(0, 200)}`);
+    runSql("UPDATE domains SET retired_at = NULL, health = 'ok', mx_ok = 1, last_ok = datetime('now') WHERE domain = ?", [F13_DOMAIN]);
+    const p1 = await postJson('/api/providers', { slug: F13_PROVIDER, name: 'F13 Throwaway', trial_kind: 'throwaway', status: 'active', score: 80, window_days: 2 });
+    expect(p1.status === 201 || p1.status === 409, `provider f13-t: ${p1.status} ${p1.raw.slice(0, 200)}`);
+    if (p1.status === 409) {
+      const up = await patchJson(`/api/providers/${F13_PROVIDER}`, { trial_kind: 'throwaway', status: 'active', score: 80, window_days: 2 });
+      expect(up.status === 200, `update f13-t: ${up.status} ${up.raw.slice(0, 200)}`);
+    }
+    const p2 = await postJson('/api/providers', { slug: F13_DURABLE, name: 'F13 Durable', trial_kind: 'durable', status: 'active', score: 80, window_days: 2 });
+    expect(p2.status === 201 || p2.status === 409, `provider f13-d: ${p2.status} ${p2.raw.slice(0, 200)}`);
+    if (p2.status === 409) {
+      const up = await patchJson(`/api/providers/${F13_DURABLE}`, { trial_kind: 'durable', status: 'active', score: 80, window_days: 2 });
+      expect(up.status === 200, `update f13-d: ${up.status} ${up.raw.slice(0, 200)}`);
+    }
+    const exp = await postJson('/api/alias', { provider: F13_PROVIDER, alias: F13_EXPIRED_ALIAS });
+    expect(exp.status === 201 && exp.body?.alias === F13_EXPIRED_ALIAS, `alias kedaluwarsa: ${exp.status} ${exp.raw.slice(0, 200)}`);
+    runSql("UPDATE aliases SET expires_at = datetime('now', '-1 hour') WHERE alias = ?", [F13_EXPIRED_ALIAS]);
+    const keep = await postJson('/api/alias', { provider: F13_PROVIDER, alias: F13_KEEP_ALIAS });
+    expect(keep.status === 201 && keep.body?.alias === F13_KEEP_ALIAS, `alias keep: ${keep.status} ${keep.raw.slice(0, 200)}`);
+    const aThrow = await postJson('/api/accounts', {
+      alias: 'f13-acc-throw@f13.test',
+      provider_slug: F13_PROVIDER,
+      email: 'f13-acc-throw@f13.test',
+      health: 'unknown',
+    });
+    expect(aThrow.status === 201, `akun throwaway: ${aThrow.status} ${aThrow.raw.slice(0, 200)}`);
+    runSql("UPDATE accounts SET state = 'dormant', dormant_at = datetime('now', '-100 days') WHERE id = ?", [aThrow.body.account.id]);
+    f13.throwId = aThrow.body.account.id;
+    const aDurable = await postJson('/api/accounts', {
+      alias: 'f13-acc-durable@f13.test',
+      provider_slug: F13_DURABLE,
+      email: 'f13-acc-durable@f13.test',
+      health: 'unknown',
+    });
+    expect(aDurable.status === 201, `akun durable: ${aDurable.status} ${aDurable.raw.slice(0, 200)}`);
+    runSql("UPDATE accounts SET state = 'dormant', dormant_at = datetime('now', '-100 days') WHERE id = ?", [aDurable.body.account.id]);
+    f13.durableId = aDurable.body.account.id;
+    const aActive = await postJson('/api/accounts', {
+      alias: F13_EXPIRED_ALIAS,
+      provider_slug: F13_PROVIDER,
+      email: F13_EXPIRED_ALIAS,
+      health: 'ok',
+    });
+    expect(aActive.status === 201, `akun aktif: ${aActive.status} ${aActive.raw.slice(0, 200)}`);
+    runSql("UPDATE accounts SET state = 'active', health = 'ok', daily_quota = 20, access_token = 'f13-token' WHERE id = ?", [aActive.body.account.id]);
+    f13.activeId = aActive.body.account.id;
+    const aRecent = await postJson('/api/accounts', {
+      alias: 'f13-acc-recent@f13.test',
+      provider_slug: F13_PROVIDER,
+      email: 'f13-acc-recent@f13.test',
+      health: 'unknown',
+    });
+    expect(aRecent.status === 201, `akun recent: ${aRecent.status} ${aRecent.raw.slice(0, 200)}`);
+    runSql("UPDATE accounts SET state = 'dormant', dormant_at = datetime('now', '-10 days') WHERE id = ?", [aRecent.body.account.id]);
+    f13.recentId = aRecent.body.account.id;
+    runSql("UPDATE settings SET value = '0' WHERE key = 'purge_enabled'");
+    return `throw_id=${f13.throwId} durable_id=${f13.durableId} active_id=${f13.activeId} recent_id=${f13.recentId} expired_alias=${F13_EXPIRED_ALIAS}`;
+  });
+
+  await check('F13 dry-run POST /api/purge: kandidat benar (alias kedaluwarsa + akun throwaway dormant >90h), D1 & R2 tidak berubah', async () => {
+    const before = allSql("SELECT (SELECT COUNT(*) FROM accounts) AS accounts, (SELECT COUNT(*) FROM aliases) AS aliases, (SELECT COUNT(*) FROM tombstones) AS tombstones, (SELECT COUNT(*) FROM events) AS events")[0];
+    const res = await postJson('/api/purge', {});
+    expect(res.status === 200, `dry-run: ${res.status} ${res.raw.slice(0, 200)}`);
+    expect(res.body?.alias_candidates === 1, `alias_candidates: ${res.raw.slice(0, 240)}`);
+    expect(res.body?.account_candidates === 1, `account_candidates: ${res.raw.slice(0, 240)}`);
+    expect(typeof res.body?.bytes_estimate === 'number' && res.body.bytes_estimate > 0, `bytes_estimate: ${res.raw.slice(0, 240)}`);
+    const after = allSql("SELECT (SELECT COUNT(*) FROM accounts) AS accounts, (SELECT COUNT(*) FROM aliases) AS aliases, (SELECT COUNT(*) FROM tombstones) AS tombstones, (SELECT COUNT(*) FROM events) AS events")[0];
+    expect(JSON.stringify(before) === JSON.stringify(after), `D1 berubah: before=${JSON.stringify(before)} after=${JSON.stringify(after)}`);
+    const date = new Date().toISOString().slice(0, 10);
+    f13.expectKey = `archive/${date}/account-${f13.throwId}.json`;
+    const r2 = await getJson(`/api/internal/r2-check?key=${encodeURIComponent(f13.expectKey)}`);
+    expect(r2.status === 200 && r2.body?.exists === false, `R2 sudah ada setelah dry-run: ${r2.status} ${r2.raw.slice(0, 200)}`);
+    f13.bytesEstimate = res.body.bytes_estimate;
+    return `alias_candidates=${res.body.alias_candidates} account_candidates=${res.body.account_candidates} bytes_estimate=${res.body.bytes_estimate} d1_sama=true r2_ada=false`;
+  });
+
+  await check('F13 cron 03:30 purge_enabled=0: hanya menulis purge.report, tidak menghapus apa pun', async () => {
+    const before = allSql("SELECT (SELECT COUNT(*) FROM accounts) AS accounts, (SELECT COUNT(*) FROM aliases) AS aliases, (SELECT COUNT(*) FROM tombstones) AS tombstones")[0];
+    const beforeDone = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'purge.done'")[0].n;
+    const res = await runCron('30 3 * * *');
+    expect(res.status === 200, `cron 03:30: ${res.status} ${res.raw.slice(0, 200)}`);
+    const reports = allSql("SELECT body FROM events WHERE kind = 'purge.report' ORDER BY rowid DESC LIMIT 1");
+    expect(reports.length === 1, 'event purge.report tidak ada');
+    const body = parseJson(reports[0].body);
+    expect(body?.alias_candidates === 1 && body?.account_candidates === 1 && body?.purge_enabled === false, `report: ${reports[0].body}`);
+    const after = allSql("SELECT (SELECT COUNT(*) FROM accounts) AS accounts, (SELECT COUNT(*) FROM aliases) AS aliases, (SELECT COUNT(*) FROM tombstones) AS tombstones")[0];
+    expect(JSON.stringify(before) === JSON.stringify(after), `baris berubah: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+    const afterDone = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'purge.done'")[0].n;
+    expect(afterDone === beforeDone, `purge.done tidak boleh bertambah: ${beforeDone} -> ${afterDone}`);
+    return `report=${reports[0].body} baris_sama=true purge_done_sama=true`;
+  });
+
+  await check('F13 apply POST /api/purge?apply=1: arsip R2 + sha256 cocok, akun throwaway terhapus, durable/aktif/recent bertahan, alias kedaluwarsa terhapus, tombstone+archive_key', async () => {
+    const res = await postJson('/api/purge?apply=1', {});
+    expect(res.status === 200 && res.body?.applied === true, `apply: ${res.status} ${res.raw.slice(0, 240)}`);
+    expect(res.body?.accounts_purged === 1 && res.body?.aliases_purged === 1, `hitungan apply: ${res.raw.slice(0, 300)}`);
+    expect(Array.isArray(res.body?.failed) && res.body.failed.length === 0, `failed: ${res.raw.slice(0, 300)}`);
+    const arch = res.body?.archived?.find((a) => a.id === f13.throwId);
+    expect(arch && /^archive\/\d{4}-\d{2}-\d{2}\/account-\d+\.json$/.test(arch.archive_key), `archived: ${JSON.stringify(res.body?.archived)}`);
+    const r2 = await getJson(`/api/internal/r2-check?key=${encodeURIComponent(arch.archive_key)}`);
+    expect(r2.status === 200 && r2.body?.exists === true, `r2-check: ${r2.status} ${r2.raw.slice(0, 200)}`);
+    expect(r2.body.sha256 === arch.sha256 && r2.body.metadata_sha256 === arch.sha256, `sha256 beda: apply=${arch.sha256} r2=${r2.body.sha256} meta=${r2.body.metadata_sha256}`);
+    expect(r2.body.bytes === f13.bytesEstimate, `bytes arsip=${r2.body.bytes} estimate=${f13.bytesEstimate}`);
+    expect(r2.body.row && r2.body.row.id === f13.throwId && r2.body.row.state === 'dormant', `row arsip: ${JSON.stringify(r2.body.row)?.slice(0, 200)}`);
+    expect(Boolean(r2.body.row.password_ct) && Boolean(r2.body.row.password_iv) && !('password' in r2.body.row), `ciphertext arsip: ${JSON.stringify(r2.body.row)?.slice(0, 300)}`);
+    const accIds = allSql('SELECT id, state FROM accounts WHERE id IN (?, ?, ?, ?)', [f13.throwId, f13.durableId, f13.activeId, f13.recentId]);
+    const byId = Object.fromEntries(accIds.map((r) => [r.id, r]));
+    expect(!byId[f13.throwId], 'akun throwaway masih ada');
+    expect(byId[f13.durableId]?.state === 'dormant', `durable harus bertahan: ${JSON.stringify(byId[f13.durableId])}`);
+    expect(byId[f13.activeId]?.state === 'active', `akun aktif harus bertahan: ${JSON.stringify(byId[f13.activeId])}`);
+    expect(byId[f13.recentId]?.state === 'dormant', `dormant recent harus bertahan: ${JSON.stringify(byId[f13.recentId])}`);
+    const aliasRows = allSql('SELECT alias FROM aliases WHERE alias IN (?, ?)', [F13_EXPIRED_ALIAS, F13_KEEP_ALIAS]).map((r) => r.alias);
+    expect(!aliasRows.includes(F13_EXPIRED_ALIAS) && aliasRows.includes(F13_KEEP_ALIAS), `alias tersisa: ${JSON.stringify(aliasRows)}`);
+    const tAccount = allSql('SELECT alias, provider_slug, reason, archive_key, deleted_at FROM tombstones WHERE alias = ? ORDER BY id DESC LIMIT 1', ['f13-acc-throw@f13.test'])[0];
+    expect(tAccount && tAccount.archive_key === arch.archive_key && tAccount.provider_slug === F13_PROVIDER && tAccount.reason === 'account_dormant_90d', `tombstone akun: ${JSON.stringify(tAccount)}`);
+    const tAlias = allSql('SELECT alias, provider_slug, reason, archive_key, deleted_at FROM tombstones WHERE alias = ? ORDER BY id DESC LIMIT 1', [F13_EXPIRED_ALIAS])[0];
+    expect(tAlias && tAlias.reason === 'alias_expired' && tAlias.provider_slug === F13_PROVIDER && tAlias.archive_key === null, `tombstone alias: ${JSON.stringify(tAlias)}`);
+    const done = allSql("SELECT body FROM events WHERE kind = 'purge.done' ORDER BY rowid DESC LIMIT 1")[0];
+    const doneBody = parseJson(done?.body);
+    expect(doneBody?.accounts_purged === 1 && doneBody?.aliases_purged === 1 && doneBody?.failed === 0, `purge.done: ${done?.body}`);
+    f13.archiveKey = arch.archive_key;
+    f13.archiveSha = arch.sha256;
+    return `accounts_purged=${res.body.accounts_purged} aliases_purged=${res.body.aliases_purged} archive_key=${arch.archive_key} sha256_match=true bytes=${r2.body.bytes} durable=ada active=ada recent=ada tombstone_archive_key=ada`;
+  });
+
+  await check('F13 tombstone alias: 409 ALIAS_TOMBSTONED dalam 30 hari; back-date 31 hari -> 201 alias sama', async () => {
+    const blocked = await postJson('/api/alias', { provider: F13_PROVIDER, alias: F13_EXPIRED_ALIAS });
+    expect(blocked.status === 409 && blocked.body?.code === 'ALIAS_TOMBSTONED', `blokir: ${blocked.status} ${blocked.raw.slice(0, 200)}`);
+    expect(blocked.body?.detail?.field === 'alias', `detail: ${blocked.raw.slice(0, 200)}`);
+    runSql("UPDATE tombstones SET deleted_at = datetime('now', '-31 days') WHERE alias = ?", [F13_EXPIRED_ALIAS]);
+    const ok = await postJson('/api/alias', { provider: F13_PROVIDER, alias: F13_EXPIRED_ALIAS });
+    expect(ok.status === 201 && ok.body?.alias === F13_EXPIRED_ALIAS, `setelah back-date: ${ok.status} ${ok.raw.slice(0, 200)}`);
+    const exists = allSql('SELECT 1 AS x FROM aliases WHERE alias = ?', [F13_EXPIRED_ALIAS]);
+    expect(exists.length === 1, 'alias baru tidak tersimpan');
+    return `blocked=${blocked.status}/${blocked.body.code} after_backdate=${ok.status} alias=${ok.body.alias}`;
+  });
+
+  await check('F13 cron 03:30 purge_enabled=1: menerapkan purge + menulis purge.done; flag dikembalikan ke 0', async () => {
+    const exp2 = `f13-exp2@${F13_DOMAIN}`;
+    const al = await postJson('/api/alias', { provider: F13_PROVIDER, alias: exp2 });
+    expect(al.status === 201, `alias exp2: ${al.status} ${al.raw.slice(0, 200)}`);
+    runSql("UPDATE aliases SET expires_at = datetime('now', '-1 hour') WHERE alias = ?", [exp2]);
+    const ac = await postJson('/api/accounts', { alias: 'f13-acc-throw2@f13.test', provider_slug: F13_PROVIDER, email: 'f13-acc-throw2@f13.test' });
+    expect(ac.status === 201, `akun throw2: ${ac.status} ${ac.raw.slice(0, 200)}`);
+    runSql("UPDATE accounts SET state = 'dormant', dormant_at = datetime('now', '-100 days') WHERE id = ?", [ac.body.account.id]);
+    runSql("UPDATE settings SET value = '1' WHERE key = 'purge_enabled'");
+    const beforeDone = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'purge.done'")[0].n;
+    const res = await runCron('30 3 * * *');
+    expect(res.status === 200, `cron enabled: ${res.status} ${res.raw.slice(0, 200)}`);
+    const afterDone = allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'purge.done'")[0].n;
+    expect(afterDone === beforeDone + 1, `purge.done bertambah: ${beforeDone} -> ${afterDone}`);
+    const done = allSql("SELECT body FROM events WHERE kind = 'purge.done' ORDER BY rowid DESC LIMIT 1")[0];
+    const body = parseJson(done?.body);
+    expect(body?.accounts_purged === 1 && body?.aliases_purged === 1, `purge.done body: ${done?.body}`);
+    expect(allSql('SELECT 1 AS x FROM aliases WHERE alias = ?', [exp2]).length === 0, 'alias exp2 masih ada');
+    expect(allSql('SELECT 1 AS x FROM accounts WHERE id = ?', [ac.body.account.id]).length === 0, 'akun throw2 masih ada');
+    runSql("UPDATE settings SET value = '0' WHERE key = 'purge_enabled'");
+    return `purge_done_bertambah=1 accounts_purged=${body.accounts_purged} aliases_purged=${body.aliases_purged} flag_reset=0`;
+  });
+
   stopMock(mockChild);
 
   // Server F10/F11/F12 sudah selesai dipakai; matikan sebelum akses DB (purgeFixtures)
@@ -3866,7 +4043,7 @@ try {
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 
-console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10 + Fase 11 + Fase 12) =====');
+console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10 + Fase 11 + Fase 12 + Fase 13) =====');
 for (const [index, result] of results.entries()) {
   console.log(`${result.ok ? 'PASS' : 'FAIL'} [${index + 1}] ${result.name}`);
   console.log(`     -> ${String(result.detail).split('\n')[0]}`);

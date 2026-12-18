@@ -11,8 +11,8 @@ Sumber kebenaran tunggal: PRD `aliasfarm v2.0`. Peta eksekusi: `PLAN.md` di dire
 
 ## Status
 
-Fase 0–12 selesai (lihat `docs/acceptance/F00.md`–`F12.md`).
-Skema 27 tabel + seed ada; vault kriptografi hidup; admin API untuk
+Fase 0–13 selesai (lihat `docs/acceptance/F00.md`–`F13.md`).
+Skema 29 tabel + seed ada; vault kriptografi hidup; admin API untuk
 `personas`, `providers`, `domains` (termasuk cek MX via DNS-over-HTTPS) sudah
 berjalan; pembuatan alias + rantai pemulihan (`POST /api/alias`,
 `POST /api/alias/backfill-recovery`), parser OTP (`/api/parsers`), pembacaan OTP
@@ -133,6 +133,26 @@ Halaman monitor memuat editor `model_map` + tombol test adapter, bar kuota per
 akun + hitung mundur cooldown, tombol reveal password (password tidak pernah
 dirender di daftar), dan `POST /api/logout`.
 
+Fase 13 (M11 purge & arsip): `POST /api/purge` (tanpa `apply=1`) adalah
+dry-run yang mengembalikan `{alias_candidates, account_candidates,
+bytes_estimate}` tanpa menulis D1 maupun R2; `POST /api/purge?apply=1`
+mengeksekusi purge. Kandidat alias: `status='active'` dengan `expires_at`
+sudah lewat (alias dihapus saja; akun tetap). Kandidat akun: `state='dormant'`
+dengan `dormant_at` > 90 hari dan provider `trial_kind='throwaway'` (durable
+dan active tidak pernah; `unknown` diperlakukan non-throwaway). Sebelum akun
+dihapus, baris JSON lengkapnya ditulis ke R2 `ARCHIVE`
+`archive/YYYY-MM-DD/account-<id>.json` (field terenkripsi tetap ciphertext,
+`customMetadata.sha256` + sha256 di respons/event); gagal tulis R2 → akun
+tidak dihapus, lanjut ke berikutnya, dicatat di `failed`. Setiap purge menulis
+`tombstones(alias, provider_slug, reason, archive_key, deleted_at)` (retensi
+90 hari, dibersihkan saat apply; alias terkunci dari pembuatan ulang 30 hari
+→ `409 ALIAS_TOMBSTONED`; `archive_key` terisi untuk purge akun, NULL untuk
+alias). Cron `30 3 * * *` selalu menjalankan dry-run + event `purge.report`,
+dan apply (event `purge.done` berisi hitungan) hanya bila `purge_enabled=1`.
+`transitionAccount` mengisi `dormant_at` saat target `'dormant'`.
+`GET /api/internal/r2-check?key=...` (Bearer) memeriksa objek arsip untuk tes.
+`POST /api/alias` menerima `alias` opsional untuk meminta alamat eksplisit.
+
 ## Perintah
 
 ```bash
@@ -164,6 +184,7 @@ src/
   modules/cache.ts     # M15: cache non-stream — key kanonik sha256, TTL, hit/hits, purge kedaluwarsa
   modules/adapters.ts  # M12: CRUD adapter, validasi base_url/auth_style/auth_name/extra_headers/timeout_ms, testAdapter
   modules/model-map.ts # M12: model_map + alias enabled untuk /v1/models
+  modules/purge.ts     # M11: kandidat purge, dry-run, arsip R2 + sha256, tombstone, cron 03:30
   modules/probes.ts    # M9: probe akun, cron */15, cooling/recovered/dormant, alert latensi
   modules/accounts.ts  # tulis/baca akun, segel rahasia, transisi state, warmup, eligible, cron warmup
   modules/personas.ts  # CRUD persona + usage + proteksi hapus
@@ -203,7 +224,7 @@ mailfarm/           # Worker lama yang masih live - tidak disentuh sampai Fase 1
 
 `code` adalah enum tertutup: `UNAUTHORIZED, FORBIDDEN, NOT_FOUND, MODEL_NOT_FOUND, VALIDATION, CONFLICT,
 ILLEGAL_TRANSITION, SAME_STATE, NEED_TEST, PROVIDER_SKIP, PROVIDER_LOW_SCORE, PERSONA_REUSED,
-NEED_SECOND_DOMAIN, PAYLOAD_TOO_LARGE, ROUTER_OFF, MAINTENANCE, NO_ACCOUNT, NO_DOMAIN,
+ALIAS_TOMBSTONED, NEED_SECOND_DOMAIN, PAYLOAD_TOO_LARGE, ROUTER_OFF, MAINTENANCE, NO_ACCOUNT, NO_DOMAIN,
 ALL_FAILED, BUDGET, INTERNAL`. Tidak ada stack trace dan tidak ada pesan internal Cloudflare yang bocor ke respons.
 
 ## Secret
@@ -420,3 +441,23 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
     memakai `PATCH /api/dashboard/model_map/:provider/:model` (versi mesin tetap
     ada) agar alias ber-slash tidak perlu di-encode. Bukti di
     `docs/acceptance/F12.md`.
+30. Fase 13 (M11 purge & arsip) menambah migrasi `011_purge_tombstones.sql`
+    (tabel `tombstones` — kolom persis `id, alias, provider_slug, reason,
+    archive_key, deleted_at`, indeks `ix_tombstones_alias` dan
+    `ix_tombstones_deleted`; total 29 tabel), `src/modules/purge.ts`, rute
+    `POST /api/purge` + `GET /api/internal/r2-check`, dan cron `30 3 * * *`.
+    Keputusan/deviasi: (a) pembeda throwaway/durable diambil dari
+    `providers.trial_kind`; `unknown` diperlakukan non-throwaway agar tidak
+    menghapus akun yang mungkin berharga. (b) `bytes_estimate` = jumlah byte
+    UTF-8 dari JSON baris akun yang akan diarsipkan. (c) sha256 arsip disimpan
+    di `customMetadata.sha256` objek R2, respons apply, dan event
+    `purge.done`; skema tombstone tetap 6 kolom tanpa kolom sha256.
+    (d) Pembersihan tombstone > 90 hari hanya terjadi saat apply (dry-run
+    tidak boleh menulis D1). (e) `dormant_at` diisi `datetime('now')` saat
+    transisi ke `dormant` (sebelumnya kolom ada tetapi tak pernah diisi).
+    (f) `POST /api/alias` menerima field `alias` opsional (huruf kecil,
+    domain sehat terdaftar) untuk menguji larangan pakai ulang 30 hari;
+    tanpa field itu perilaku lama tidak berubah (alias acak juga melewati
+    cek tombstone). (g) `r2-check` adalah rute support/tes berpagar Bearer
+    `API_KEY` (preseden `POST /api/internal/probe-500`). Bukti di
+    `docs/acceptance/F13.md`.

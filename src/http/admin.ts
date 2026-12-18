@@ -108,6 +108,7 @@ import {
   type ModelTier,
 } from '../modules/model-map.js';
 import { getOverview, setFlags, type FlagsPatch } from '../modules/dashboard.js';
+import { purgeApply, purgeDryRun } from '../modules/purge.js';
 import { probeAccountNow } from '../modules/probes.js';
 import { listCircuits, resetCircuit } from '../modules/circuits.js';
 import { clearCache } from '../modules/cache.js';
@@ -715,6 +716,16 @@ admin.post('/alias/backfill-recovery', async (c) => {
   return c.json(result);
 });
 
+/** Fase 13 (M11): purge & arsip — tanpa apply = dry-run, `?apply=1` = eksekusi. */
+admin.post('/purge', async (c) => {
+  if (c.req.query('apply') === '1') {
+    const result = await purgeApply(c.env);
+    return c.json(result);
+  }
+  const result = await purgeDryRun(c.env.DB);
+  return c.json(result);
+});
+
 // ---------- M4: OTP & parsers ----------
 
 admin.get('/otp/:alias', async (c) => {
@@ -908,6 +919,34 @@ admin.post('/internal/probe-500', async () => {
   const internal = new Error('ALIASFARM_INTERNAL_BOOM at src/http/admin.ts:1');
   internal.name = 'InternalSecretError';
   throw internal;
+});
+
+/** Fase 13: verifikasi objek R2 (khusus tes/support, Bearer API_KEY). */
+admin.get('/internal/r2-check', async (c) => {
+  const key = c.req.query('key');
+  if (!key) throw new AppError('VALIDATION', { field: 'key' });
+  const obj = await c.env.ARCHIVE.get(key);
+  if (!obj) {
+    return c.json({ exists: false, bytes: 0, sha256: null, metadata_sha256: null, row: null });
+  }
+  const buffer = await obj.arrayBuffer();
+  const digest = await crypto.subtle.digest('SHA-256', buffer);
+  const sha256 = Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  let row: unknown = null;
+  try {
+    row = JSON.parse(new TextDecoder().decode(buffer));
+  } catch {
+    row = null;
+  }
+  return c.json({
+    exists: true,
+    bytes: obj.size,
+    sha256,
+    metadata_sha256: obj.customMetadata?.sha256 ?? null,
+    row,
+  });
 });
 
 // ---------- M14: client key & pagar (Fase 11) ----------
