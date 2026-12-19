@@ -20,6 +20,15 @@
   `docs/spec/F24.md`.
 - Ringkas spec: audit §33 satu per satu, rate limit admin, log redaksi;
   acceptance = checklist §33 semua tercentang dengan bukti.
+- Acceptance Fase 24 lengkap: 11 item (a)–(k) di `docs/spec/F24.md`:
+  (a) akar masalah [148] terminated, bukan retry; (b) 50 request paralel ke 3 akun, 0 5xx,
+  inflight 0, tepat 50 baris requests; (c) p95 overhead router < 150 ms dari 20 sampel;
+  (d) p95 /monitor < 500 ms dari 20 sampel; (e) metode salah pada rute ada -> 405;
+  (f) sapu envelope, tidak ada stack di body; (g) XSS provider name/notes;
+  (h) provider_slug `' OR 1=1 --` dan alias berkutip; (i) semua timestamp UTC;
+  (j) grep tidak ada secret nyata; (k) events cap 100.000 dengan event ringkasan.
+- **Dua keputusan yang harus dijawab pemilik repo (bukan dikerjakan):** visibilitas repo
+  (public/private) dan branch protection pada `main`.
 - Sesi berikutnya mulai dari Fase 24; berhenti di akhir fase.
 
 ## 3. Aturan tetap yang wajib dipatuhi sesi berikutnya
@@ -56,15 +65,28 @@
     (585 junction: 328 ECC + 257 non-ECC; target asli tidak disentuh).
   - `%USERPROFILE%\.claude\skills` sudah tidak ada (sebelumnya sudah menjadi
     `skills.disabled` berisi `graphify`, `mineru`).
+  - `%USERPROFILE%\.agents\skills` → `skills.disabled` (anatomy, caveman, mineru, sculta;
+    di-rename 2026-12-20 atas instruksi).
 - Tidak ada (tidak perlu rename): `%USERPROFILE%\.dsh\skills`, repo `.opencode\skill`,
-  `.claude\skills`, `.agents\skills`.
+  `.claude\skills`.
 - Daftar lengkap path + nama skill yang dimatikan: `scripts/skills-disabled.md`.
-- Non-ECC yang dibiarkan & dilaporkan: `%USERPROFILE%\.agents\skills` (anatomy, caveman,
-  mineru, sculta), `.codex\skills` (24), `.pencil\skills` (10), `.gemini\config\skills`
-  (3d-asset-pipeline), `.gemini\antigravity\skills` (sculta).
+- Non-ECC yang dibiarkan & dilaporkan: `.codex\skills` (24), `.pencil\skills` (10),
+  `.gemini\config\skills` (3d-asset-pipeline), `.gemini\antigravity\skills` (sculta).
 - `opencode.json` global tidak punya kunci `plugin`/`hooks`/`skill`/`skills` dan tidak
   merujuk `delivery-gate`, `gateguard`, `config-health`; `opencode.json` project tidak ada.
   Tidak ada perubahan kunci lain.
-- Repo root tidak punya `AGENTS.md`/`CLAUDE.md`; `~/AGENTS.md` hanya merujuk skill `mineru`
-  yang tetap aktif; `~/CLAUDE.md` kosong; `%USERPROFILE%\.claude` tidak disentuh selain
-  subdirektori `skills` (yang sudah di-rename sebelum tugas ini).
+- Repo root tidak punya `AGENTS.md`/`CLAUDE.md`; `~/CLAUDE.md` kosong;
+  `%USERPROFILE%\.claude` tidak disentuh selain subdirektori `skills` (yang sudah di-rename
+  sebelum tugas ini).
+- 5 berkas instruksi global yang termuat (dibiarkan, hanya dilaporkan): lihat
+  `docs/acceptance/F24-pra.md` untuk status rujukan skill tiap berkas.
+  - `~/.claude/CLAUDE.md` — MERUJUK SKILL MATI: `mineru` (kini `~/.agents/skills.disabled/mineru`)
+    dan `graphify` (`~/.claude/skills.disabled/graphify`).
+  - `~/.gemini/config/plugins/graphify/rules/AGENTS.md` — tidak menyebut skill/SKILL.md;
+    merujuk CLI/MCP `graphify` dan `graphify-out/` (masih berdiri sendiri).
+  - `~/.gemini/config/plugins/firebase/rules/remote-env-auth.md` — tidak merujuk skill mati;
+    hanya `npx skills add/update` generik.
+  - `~/.gemini/config/plugins/tavily/rules/tavily-awareness.md` — tidak merujuk skill; hanya
+    MCP `tavily_search`/`tavily_extract`.
+  - `~/.gemini/config/plugins/antigravity-flow/rules/AGENTS.md` — tidak merujuk skill; hanya
+    subagent `browser`.

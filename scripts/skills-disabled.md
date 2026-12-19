@@ -10,6 +10,7 @@ Tujuan: daftar path + nama tiap skill yang dimatikan, supaya bisa dipulihkan.
 | `%USERPROFILE%\.config\opencode\skills` | `%USERPROFILE%\.config\opencode\skills.disabled` | 0 | Direktori kosong (sisa skill-manager 2026-12-19T10:14:12) |
 | `%USERPROFILE%\.config\opencode\skills-library` | `%USERPROFILE%\.config\opencode\skills-library.disabled` | 585 | Seluruh 585 junction skill (328 ECC + 257 non-ECC); target asli tidak disentuh |
 | `%USERPROFILE%\.claude\skills` | `%USERPROFILE%\.claude\skills.disabled` | 2 | Sudah di-rename sebelumnya (backup skill-manager 2026-12-19T10:14:12); isi: graphify, mineru |
+| `%USERPROFILE%\.agents\skills` | `%USERPROFILE%\.agents\skills.disabled` | 4 | Di-rename 2026-12-20 atas instruksi; isi: anatomy, caveman, mineru, sculta (dir asli, bukan junction) |
 
 Tidak ada (tidak perlu rename): `%USERPROFILE%\.dsh\skills`, `.\.opencode\skill`, `.\.claude\skills`, `.\.agents\skills` (di repo), `%USERPROFILE%\.config\opencode\skill` (tunggal).
 
@@ -608,9 +609,13 @@ Tidak ada (tidak perlu rename): `%USERPROFILE%\.dsh\skills`, `.\.opencode\skill`
 
 ## 3. Direktori non-ECC yang TIDAK dimatikan (dibiarkan, dilaporkan)
 
+Catatan 2026-12-20: `%USERPROFILE%\.agents\skills` (anatomy, caveman, mineru, sculta)
+sudah di-rename menjadi `%USERPROFILE%\.agents\skills.disabled` (lihat §1) atas
+instruksi; baris di bawah ditandai agar tidak dianggap masih aktif.
+
 | Path | Jumlah subdir | Nama skill |
 |---|---|---|
-| `%USERPROFILE%\.agents\skills` | 4 | anatomy, caveman, mineru, sculta |
+| `%USERPROFILE%\.agents\skills.disabled` (di-rename dari `skills` 2026-12-20) | 4 | anatomy, caveman, mineru, sculta |
 | `%USERPROFILE%\.codex\skills` | 24 | .system, blender-previs, cloudflare-deploy, data-science-competition, figma, figma-code-connect-components, figma-generate-design, figma-generate-library, figma-use, humanizer, jupyter-notebook, openai-docs, pdf, playwright, playwright-interactive, roblox-studio-dev, screenshot, security-best-practices, sentry, shoot-planning, speech, transcribe, unity-game-dev, vercel-deploy |
 | `%USERPROFILE%\.pencil\skills` | 10 | better-accessibility, better-colors, better-interface, better-layout, better-typography, better-ui, better-writing, interface-review, transitions-dev, transitions-polish |
 | `%USERPROFILE%\.gemini\config\skills` | 1 | 3d-asset-pipeline |
@@ -625,5 +630,6 @@ Sumber SKILL.md lain di kedalaman <=4 (bukan direktori registri skill, dibiarkan
 1. `Rename-Item "$env:USERPROFILE\.config\opencode\skills-library.disabled" "skills-library"`
 2. `Rename-Item "$env:USERPROFILE\.config\opencode\skills.disabled" "skills"` (hanya bila ingin direktori kosong itu kembali)
 3. `Rename-Item "$env:USERPROFILE\.claude\skills.disabled" "skills"` (bila ingin skill graphify/mineru di .claude aktif lagi)
-4. Target asli di `~\.gemini\config\plugins\*\skills\` dan `~\.agents\skills\` tidak pernah disentuh.
+4. `Rename-Item "$env:USERPROFILE\.agents\skills.disabled" "skills"` (bila ingin skill anatomy/caveman/mineru/sculta aktif lagi)
+5. Target asli di `~\.gemini\config\plugins\*\skills\` tidak pernah disentuh.
 
