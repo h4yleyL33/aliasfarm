@@ -6855,6 +6855,31 @@ try {
           };
         }),
       );
+      // cf-connecting-ip diprioritaskan di atas x-forwarded-for: 200 request
+      // paralel dengan cf-connecting-ip SAMA (IP D baru) tetapi x-forwarded-for
+      // BERBEDA satu per satu. Bila server mengunci x-forwarded-for, semuanya
+      // akan 200; karena kunci cf-connecting-ip, sebagian tetap kena 429 BUDGET.
+      const ipD = '203.0.113.80';
+      const xfTotal = 200;
+      const xfBurst = await Promise.all(
+        Array.from({ length: xfTotal }, async (_, i) => {
+          const res = await fetch(`${BASE}/api/providers`, {
+            headers: authHeaders({ 'cf-connecting-ip': ipD, 'x-forwarded-for': `198.51.100.${(i % 250) + 1}` }),
+          });
+          const raw = await res.text();
+          return { status: res.status, raw };
+        }),
+      );
+      const xfAllowed = xfBurst.filter((r) => r.status === 200);
+      const xfDenied = xfBurst.filter((r) => r.status === 429);
+      const xfOther = xfBurst.filter((r) => r.status !== 200 && r.status !== 429);
+      expect(xfOther.length === 0, `xf burst status tak terduga: ${[...new Set(xfOther.map((r) => r.status))].join(',')}`);
+      expect(xfDenied.length >= 1, `xf beda + cf sama tidak pernah kena batas: 200=${xfAllowed.length} 429=${xfDenied.length}`);
+      for (const r of xfDenied) {
+        const body = parseJson(r.raw);
+        expect(body?.error === true && body?.code === 'BUDGET', `xf 429 body: ${r.raw.slice(0, 160)}`);
+      }
+      const xfSummary = `${xfAllowed.length}/${xfDenied.length}`;
       const allowed = burst.filter((r) => r.status === 200);
       const denied = burst.filter((r) => r.status === 429);
       const other = burst.filter((r) => r.status !== 200 && r.status !== 429);
@@ -6895,7 +6920,7 @@ try {
       const dashRes = await fetch(`${BASE}/api/dashboard/overview`, { headers: { cookie: f12.sessionPair, 'cf-connecting-ip': ipA } });
       await dashRes.text();
       expect(dashRes.status === 200, `/api/dashboard/* kena rate limit admin: ${dashRes.status}`);
-      return `burst=${total} 200=${allowed.length} 429=${denied.length} limit=120 refill=20/s ip_lain=200 tanpa_key=401 health/v1/dashboard=200`;
+      return `burst=${total} 200=${allowed.length} 429=${denied.length} limit=120 refill=20/s ip_lain=200 tanpa_key=401 xf_beda_cf_sama=${xfSummary} health/v1/dashboard=200`;
     });
 
     await check('F24 redaksi log: unit-log 5 kasus + log runtime tanpa secret nyata', async () => {

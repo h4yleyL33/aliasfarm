@@ -2,38 +2,34 @@
 
 ## 1. Fase terakhir yang lulus
 
-- **Fase 24 — hardening** lulus, di-commit dan di-push ke
-  `https://github.com/h4yleyL33/aliasfarm` (`main`).
+- **Fase 25 — serah terima** lulus, di-commit dan di-push ke
+  `https://github.com/h4yleyL33/aliasfarm` (`main`), lalu ditandai tag
+  **`v1.0.0`** (di-push ke remote). Sistem dinyatakan serah terima.
 - Verifikasi lokal terakhir: `npm run db:reset:local` + `npm run verify` →
   `RESET_EXIT=0 VERIFY_EXIT=0`, `----- 260 pass / 0 fail -----`,
-  `tabel_aplikasi=30 ... target=30 -> COCOK`, `SEMUA ASSERTION LULUS`.
-- Bukti mentah: `docs/acceptance/F24.md` (dan `docs/acceptance/F00.md`–`F23.md`).
-- Rangkaian Fase 23 (sebelumnya): `dc95bfb`, `0dfe7e7`, `086d6f3`; CI hijau
-  run `50446125959`, job `verify`, conclusion `success`.
+  `tabel_aplikasi=30 ... target=30 -> COCOK`, `SEMUA ASSERTION LULUS`; drill
+  restore F14 `[190]` ikut lulus di rangkaian yang sama.
+- Bukti mentah: `docs/acceptance/F25.md` (dan `docs/acceptance/README.md`
+  mengindeks F00–F25).
+- Rangkaian Fase 24 (sebelumnya): `d9cbec5`; CI hijau pada commit Fase 25
+  (URL run dicatat di `docs/acceptance/F25.md`).
 
-## 2. Fase 24 — hardening (selesai)
+## 2. Fase 25 — serah terima (selesai)
 
-- **Fase 24 — hardening** sudah dikerjakan: audit §33 satu per satu (9 larangan),
-  rate limit admin (`120`/`20` per detik per IP), redaksi log (`log.ts` + unit-log),
-  `events` cap 100.000 + event ringkasan `events.pruned`, envelope/405/keamanan
-  respons, normalisasi timestamp UTC, perbaikan akar `[148]` di `bodyGuard`.
-- Seluruh teks spec Fase 24 (verbatim, termasuk PRD §33 yang dirujuknya) ada di
-  `docs/spec/F24.md`.
-- Acceptance Fase 24 lengkap: 11 item (a)–(k) di `docs/spec/F24.md`:
-  (a) akar masalah [148] terminated, bukan retry; (b) 50 request paralel ke 3 akun, 0 5xx,
-  inflight 0, tepat 50 baris requests; (c) p95 overhead router < 150 ms dari 20 sampel;
-  (d) p95 /monitor < 500 ms dari 20 sampel; (e) metode salah pada rute ada -> 405;
-  (f) sapu envelope, tidak ada stack di body; (g) XSS provider name/notes;
-  (h) provider_slug `' OR 1=1 --` dan alias berkutip; (i) semua timestamp UTC;
-  (j) grep tidak ada secret nyata; (k) events cap 100.000 dengan event ringkasan.
-- **Keputusan pemilik repo (dijawab 2026-12-20):**
-  - Visibilitas repo: **PRIVATE** (tetap privat).
-  - Branch protection: **tidak diaktifkan** — akun GitHub Free tidak mendukung branch
-    protection untuk repo privat.
-  - Gantinya: `.githooks/pre-push` menjalankan `npm run verify` (di Windows/MinGit
-    lewat `npm.cmd`, di POSIX lewat `npm`), dan `git config core.hooksPath` diset ke
-    `.githooks`; keduanya di-commit.
-- Sesi berikutnya mulai dari Fase 24; berhenti di akhir fase.
+- `legacy/` dihapus (riwayat aman di commit snapshot); `tsconfig.json` tidak
+  lagi mengecualikan `legacy`; `tsc --listFiles` dan `wrangler deploy --dry-run`
+  tidak menyentuh `legacy/`; `git log --diff-filter=D -- legacy/` menunjukkan
+  commit penghapusan.
+- `LIMITS.md` dibuat (batas Cloudflare Workers/D1/cron/R2, rate limit, retensi)
+  dan seluruh isi `TODO.md` dipindah ke sana dengan tanggal; `TODO.md` dihapus.
+- `README.md` final: ringkasan, arsitektur singkat, prasyarat, setup dari nol,
+  daftar secret, tabel rute lengkap, indeks runbook, LIMITS.md, verify sebelum push.
+- `docs/acceptance/README.md`: indeks F00–F25 (26 entri).
+- Tag rilis: `v1.0.0` (package.json ikut 1.0.0).
+- Rate limit admin dikunci `cf-connecting-ip` (diuji: dua request dengan
+  `x-forwarded-for` berbeda + `cf-connecting-ip` sama tetap 429) dan sapuan
+  `toLocaleString|toLocaleDateString|getHours|getDate(` di `src/` kosong.
+- Sesi berikutnya: tidak ada fase lanjutan; serah terima selesai.
 
 ## 3. Aturan tetap yang wajib dipatuhi sesi berikutnya
 
@@ -42,7 +38,7 @@
 - Tiap fase = **satu commit** (commit hanya setelah acceptance fase hijau).
 - Tempel output mentah ke chat **dan** ke `docs/acceptance/FNN.md`.
 - Berhenti di akhir fase; jangan lanjut fase berikutnya tanpa instruksi.
-- Jangan mengarang URL, header, atau model id yang belum terverifikasi (catat di `TODO.md`).
+- Jangan mengarang URL, header, atau model id yang belum terverifikasi (catat di `LIMITS.md`).
 - `router_enabled` dan `purge_enabled` tetap `0` kecuali fase memintanya.
 - Hanya 4 dependensi: `hono`, `wrangler`, `typescript`, `@cloudflare/workers-types`.
 - Shell PowerShell 5.1: setiap perintah diawali `. .\scripts\_env.ps1; # cek <tujuan>`.
@@ -55,18 +51,19 @@
 
 ## 4. Daftar berkas kunci
 
-- `README.md` — ringkasan proyek, daftar runbook di bagian atas, langkah CI, setup Node 22.
+- `README.md` — ringkasan, arsitektur, prasyarat, setup dari nol, secret, tabel
+  rute lengkap, indeks runbook, LIMITS.md, verify sebelum push.
+- `LIMITS.md` — batas nyata sistem + data belum terverifikasi (pengganti `TODO.md`).
 - `RUNBOOK.md` — 5 skenario (domain/MX mati, akun massal cooling/dormant, kunci bocor,
   purge salah hapus, provider ubah API), masing-masing 5 bagian.
 - `ONBOARDING.md` — 11 langkah onboarding provider baru (contoh provider `nimbus`).
 - `RESTORE.md` — prosedur restore D1/R2.
-- `docs/acceptance/` — bukti mentah tiap fase (`F00.md`–`F24.md`), termasuk
-  `F24-pra.md` (pemeriksaan global pra-fase).
+- `docs/acceptance/README.md` — indeks F00–F25; tiap fase punya `FNN.md` bukti mentah
+  (termasuk `F24-pra.md`, pemeriksaan global pra-F24).
 - `docs/spec/F24.md` — spec Fase 24 verbatim (sudah dikerjakan).
 - `docs/HANDOVER.md` — berkas ini.
 - `.githooks/pre-push` — hook lokal: `npm run verify || exit 1` sebelum push
   (`core.hooksPath` = `.githooks`).
-- `TODO.md` — data yang belum terverifikasi (tidak dikarang).
 
 ## 5. Pembersihan registri skill (sesi ini, di luar kode aliasfarm)
 
