@@ -598,6 +598,17 @@ lewat `SMOKE_PORT`), `8788` (mock provider), serta `8790`/`8791` untuk server
 aux Fase 14; jangan jalankan dua smoke bersamaan di mesin yang sama. Smoke
 membuat `.dev.vars` dari `.dev.vars.example` bila belum ada (gitignored).
 
+### Visibilitas repo, branch protection, dan hook lokal
+
+- **Visibilitas repo: PRIVATE** (keputusan pemilik repo, 2026-12-20).
+- **Branch protection tidak diaktifkan** — akun GitHub Free tidak mendukung
+  branch protection untuk repo privat.
+- **Gantinya:** `.githooks/pre-push` menjalankan `npm run verify` sebelum push,
+  dan `core.hooksPath` diset ke `.githooks` (keduanya di-commit). Clone baru
+  mengaktifkannya dengan `git config core.hooksPath .githooks`. Di Windows
+  (MinGit) hook memanggil `npm.cmd` bila ada — skrip `npm` POSIX memicu WSL
+  bash yang salah di mesin ini; di POSIX tetap memakai `npm`.
+
 ## Deviasi yang dicatat
 
 1. `scripts/smoke.mjs` membuat `.dev.vars` dari `.dev.vars.example` bila belum ada,

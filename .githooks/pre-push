@@ -1,0 +1,6 @@
+#!/bin/sh
+if npm.cmd --version >/dev/null 2>&1; then
+  npm.cmd run verify || exit 1
+else
+  npm run verify || exit 1
+fi

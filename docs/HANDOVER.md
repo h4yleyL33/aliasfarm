@@ -27,8 +27,13 @@
   (f) sapu envelope, tidak ada stack di body; (g) XSS provider name/notes;
   (h) provider_slug `' OR 1=1 --` dan alias berkutip; (i) semua timestamp UTC;
   (j) grep tidak ada secret nyata; (k) events cap 100.000 dengan event ringkasan.
-- **Dua keputusan yang harus dijawab pemilik repo (bukan dikerjakan):** visibilitas repo
-  (public/private) dan branch protection pada `main`.
+- **Keputusan pemilik repo (dijawab 2026-12-20):**
+  - Visibilitas repo: **PRIVATE** (tetap privat).
+  - Branch protection: **tidak diaktifkan** — akun GitHub Free tidak mendukung branch
+    protection untuk repo privat.
+  - Gantinya: `.githooks/pre-push` menjalankan `npm run verify` (di Windows/MinGit
+    lewat `npm.cmd`, di POSIX lewat `npm`), dan `git config core.hooksPath` diset ke
+    `.githooks`; keduanya di-commit.
 - Sesi berikutnya mulai dari Fase 24; berhenti di akhir fase.
 
 ## 3. Aturan tetap yang wajib dipatuhi sesi berikutnya
@@ -44,6 +49,10 @@
 - Shell PowerShell 5.1: setiap perintah diawali `. .\scripts\_env.ps1; # cek <tujuan>`.
 - Git via `$env:LOCALAPPDATA\Programs\MinGit\cmd\git.exe`; lokal `master` → remote `main`.
 - Node >= 22.19.0 (syarat wrangler 4.173.1).
+- Repo PRIVATE; tidak ada branch protection GitHub (Free tidak mendukung untuk repo privat) —
+  penggantinya hook lokal: `core.hooksPath` = `.githooks`, `.githooks/pre-push` menjalankan
+  `npm run verify` (`npm.cmd` di Windows/MinGit, `npm` di POSIX). Clone baru:
+  `git config core.hooksPath .githooks`.
 
 ## 4. Daftar berkas kunci
 
@@ -55,6 +64,8 @@
 - `docs/acceptance/` — bukti mentah tiap fase (`F00.md`–`F23.md`).
 - `docs/spec/F24.md` — spec Fase 24 verbatim (belum dikerjakan).
 - `docs/HANDOVER.md` — berkas ini.
+- `.githooks/pre-push` — hook lokal: `npm run verify || exit 1` sebelum push
+  (`core.hooksPath` = `.githooks`).
 - `TODO.md` — data yang belum terverifikasi (tidak dikarang).
 
 ## 5. Pembersihan registri skill (sesi ini, di luar kode aliasfarm)

@@ -1,0 +1,2 @@
+# Hook sh harus tetap LF supaya shebang jalan di Git for Windows
+.githooks/* text eol=lf
