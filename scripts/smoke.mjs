@@ -6177,13 +6177,14 @@ try {
 
   const f24RealSecrets = () => {
     const actual = readDevVars(ROOT);
-    const example = f24ParseEnvFile(join(ROOT, '.dev.vars.example'));
     const real = [];
     let placeholders = 0;
     for (const key of f24SensitiveKeys) {
       const value = actual[key];
       if (typeof value !== 'string' || value.length < 6) continue;
-      if (value === example[key] && f24IsPlaceholder(value)) {
+      // Nilai dummy/placeholder (termasuk dummy CI di .github/workflows/ci.yml)
+      // bukan secret nyata; nilai acak/hex panjang tetap dianggap nyata.
+      if (f24IsPlaceholder(value)) {
         placeholders += 1;
         continue;
       }
