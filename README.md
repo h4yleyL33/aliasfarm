@@ -10,8 +10,9 @@ cache, client key, dan kuota.
 
 - Nama resource (Worker, D1, R2, binding) semuanya **aliasfarm**.
 - Sumber kebenaran: PRD `aliasfarm v2.0`. Bukti per fase:
-  [`docs/acceptance/README.md`](docs/acceptance/README.md) (F00–F25).
-- Status: **Fase 0–25 selesai**, rilis **v1.0.0** (serah terima).
+  [`docs/acceptance/README.md`](docs/acceptance/README.md) (F00–F26).
+- Status: **Fase 0–25 selesai** (rilis **v1.0.0**, serah terima) + **Fase 26**
+  deploy produksi pertama di akun Cloudflare nyata.
 - `mailfarm/` adalah Worker lama yang disimpan sebagai referensi + sumber impor
   data; tidak dipakai runtime aliasfarm.
 
@@ -21,7 +22,7 @@ cache, client key, dan kuota.
 Klien / Telegram webhook / Email  ──►  Worker aliasfarm (src/index.ts)
                                         ├─ fetch  : Hono app (/api, /v1, /login, /monitor)
                                         ├─ email  : handleInboundEmail (OTP + forward)
-                                        └─ scheduled: 8 cron trigger (wrangler.jsonc)
+                                        └─ scheduled: 5 cron trigger (wrangler.jsonc)
 Bindings: D1 DB (30 tabel aplikasi, migrasi 001–020)
           R2 BACKUP (aliasfarm-backup), R2 ARCHIVE (aliasfarm-archive)
           Vars: MAIL_DOMAINS; Secrets: lihat §Daftar secret
@@ -42,11 +43,12 @@ Bindings: D1 DB (30 tabel aplikasi, migrasi 001–020)
   `vault.ts`), perbandingan waktu-konstan (`secure.ts`), redaksi log (`log.ts`),
   rate limit token bucket (`ratelimit.ts`), validasi (`validate.ts`), MIME/OTP,
   DoH MX (`dns.ts`), events cap 100.000 (`events.ts`).
-- **Cron** (`wrangler.jsonc`): tiap menit (alert Telegram + antrean webhook),
-  `*/15` (probe akun + rescue stale), tiap jam (cache purge + rollup metrik 1h
-  + backup inkremental), `0 3 * * *` (purge harian), `30 3 * * *` (laporan/apply
-  purge), `0 4 * * *` (backup penuh), `0 */6 * * *` (cek MX domain), `0 0 * * *`
-  (reset kuota harian + rollup harian + retensi).
+- **Cron** (`wrangler.jsonc`, 5 trigger — batas Workers Free): `* * * * *`
+  (alert Telegram + antrean webhook), `*/15 * * * *` (probe akun + rescue
+  stale), `0 * * * *` (cache purge + rollup metrik 1h + backup inkremental;
+  jam UTC kelipatan 6 sekaligus cek MX domain; jam UTC 03:00 sekaligus laporan
+  purge harian), `0 4 * * *` (backup penuh), `0 0 * * *` (reset kuota harian +
+  rollup harian + retensi).
 - **Error**: semua respons error memakai
   `{"error":true,"code":"…","message":"…","detail":?}` dengan enum tertutup di
   `src/lib/errors.ts`; tanpa stack trace. Metode salah pada rute yang ada →
@@ -120,11 +122,12 @@ Disimpan di `wrangler secret` (produksi) dan `.dev.vars` (lokal, gitignored).
 | `TELEGRAM_TOKEN` | ya | Token Bot API Telegram untuk alert |
 | `TELEGRAM_CHAT` | ya | Chat id tujuan alert Telegram |
 | `TELEGRAM_SEND_URL` | opsional | Override URL kirim Telegram (mock/smoke) |
-| `FORWARD_TO` | ya | Tujuan forward email non-OTP |
+| `FORWARD_TO` | ya | Tujuan forward email non-OTP (produksi: `afanakhilputra@gmail.com`) |
+| `MAIL_DOMAINS` | ya | JSON array domain email yang dilayani (produksi: `["hayleee.site"]`) |
 
-Non-secret di `wrangler.jsonc` `vars`: `MAIL_DOMAINS` (JSON array, mis.
-`["example.com","example.net"]`). `ROUTER_KEY_PREV`/`ROUTER_KEY_PREV_EXPIRES`
-diisi otomatis saat rotasi ROUTER_KEY.
+`ROUTER_KEY_PREV`/`ROUTER_KEY_PREV_EXPIRES` diisi otomatis saat rotasi
+ROUTER_KEY. Semua nama di atas disimpan sebagai Cloudflare secret di produksi
+(`.dev.vars` lokal memuat nama yang sama).
 
 ## Tabel rute lengkap
 
@@ -283,7 +286,7 @@ rute yang ada → `405 METHOD_NOT_ALLOWED` + header `Allow`.
 - [`LIMITS.md`](LIMITS.md) — batas nyata sistem (kuota Cloudflare, biaya R2,
   rate limit, retensi, data belum terverifikasi).
 - [`docs/acceptance/README.md`](docs/acceptance/README.md) — indeks bukti
-  acceptance F00–F25.
+  acceptance F00–F26.
 - [`docs/HANDOVER.md`](docs/HANDOVER.md) — status serah terima & aturan tetap.
 
 ## LIMITS.md
@@ -291,10 +294,9 @@ rute yang ada → `405 METHOD_NOT_ALLOWED` + header `Allow`.
 Batas nyata sistem ada di [`LIMITS.md`](LIMITS.md): kuota Workers/D1/cron,
 biaya R2, rate limit aplikasi, retensi, serta seluruh data yang belum
 terverifikasi (provider tanpa HTTP API, model id kosong, domain tunggal sampai
-domain kedua dibeli). Ringkas: `wrangler.jsonc` memakai 8 cron trigger,
-sedangkan Workers Free hanya mengizinkan 5 per akun — produksi butuh Workers
-Paid; akun Free juga dibatasi 100.000 request/hari dan D1 100.000 baris
-ditulis/hari.
+domain kedua dibeli). Ringkas: `wrangler.jsonc` memakai 5 cron trigger (batas
+Workers Free); job 6-jam dan purge harian digabung ke slot `0 * * * *`.
+Akun Free dibatasi 100.000 request/hari dan D1 100.000 baris ditulis/hari.
 
 ## Verify sebelum push
 

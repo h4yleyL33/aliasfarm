@@ -29,12 +29,12 @@ Sumber: `developers.cloudflare.com/workers/platform/limits/`,
 
 Catatan aliasfarm:
 
-- `wrangler.jsonc` mendeklarasikan **8 cron trigger** (`* * * * *`,
-  `*/15 * * * *`, `0 * * * *`, `0 3 * * *`, `30 3 * * *`, `0 4 * * *`,
-  `0 */6 * * *`, `0 0 * * *`). Akun Workers Free hanya mengizinkan 5 cron
-  trigger per akun, jadi produksi membutuhkan **Workers Paid** (minimum
-  $5/bulan) atau menggabungkan jadwal di kode. Ini batas nyata yang belum
-  diatasi di kode.
+- `wrangler.jsonc` mendeklarasikan **5 cron trigger** (batas Workers Free):
+  `* * * * *`, `*/15 * * * *`, `0 * * * *`, `0 4 * * *`, `0 0 * * *`. Job
+  tambahan digabung ke slot yang ada: cek MX domain tiap 6 jam dijalankan dari
+  slot `0 * * * *` saat jam UTC kelipatan 6, dan laporan/apply purge harian
+  dijalankan dari slot `0 * * * *` saat jam UTC 03:00. Menambah jadwal baru
+  membutuhkan Workers Paid (1.000 cron trigger per akun).
 - Karena permintaan HTTP tak punya batas durasi, streaming SSE `/api/stream`
   boleh panjang; `waitUntil` memperpanjang kerja setelah respons sampai 30 detik.
 - Body request Cloudflare plan Free/Pro: 100 MB; tetapi aplikasi membatasi
@@ -181,8 +181,8 @@ migrasi baru.
 ### 2026-12-17 — Domain tunggal sampai domain kedua dibeli (mode degradasi)
 (asal: Fase 4; `TODO.md` §6)
 
-`MAIL_DOMAINS` di repo ini masih `["example.com","example.net"]`; domain
-produksi kedua belum terdaftar. Alias baru lahir `degraded = 1`,
+Produksi memakai `MAIL_DOMAINS = ["hayleee.site"]` (satu domain; Fase 26).
+Domain produksi kedua belum terdaftar. Alias baru lahir `degraded = 1`,
 `recovery_depth = 1`, `recovery_alias` di domain yang sama dengan local-part
 berbeda, dan event `alias.degraded` tercatat. Endpoint
 `POST /api/alias/backfill-recovery` sudah ada (idempoten, hanya menyentuh
@@ -190,13 +190,13 @@ berbeda, dan event `alias.degraded` tercatat. Endpoint
 ada). **Tinjau ulang 2027-01-16**: bila domain kedua belum juga terdaftar,
 putuskan apakah tetap degradasi atau daftar domain baru.
 
-### 2026-12-15 — Bucket R2 belum dibuat di akun Cloudflare
-(asal: Fase 0; `TODO.md` §9)
+### 2026-12-20 — R2 aktif & bucket dibuat di akun Cloudflare
+(asal: Fase 0; `TODO.md` §9; selesai di Fase 26)
 
-Nama bucket `aliasfarm-backup` dan `aliasfarm-archive` sudah dipakai di
-`wrangler.jsonc`; pembuatan nyata belum dilakukan. `wrangler dev --local`
-mensimulasikan keduanya. Produksi butuh `wrangler r2 bucket create` untuk
-keduanya sebelum backup/purge arsip dipakai.
+Bucket `aliasfarm-backup` dan `aliasfarm-archive` sudah dibuat di akun
+Cloudflare (`wrangler r2 bucket create`, 2026-12-19T22:36Z) dan terikat ke
+`env.BACKUP`/`env.ARCHIVE`. R2 subscription aktif (rate plan `r2_paid`, free
+tier 10 GB-month; aktivasi butuh payment method di dashboard).
 
 ### Sudah terverifikasi (bukan TODO, asal 2026-12-15)
 

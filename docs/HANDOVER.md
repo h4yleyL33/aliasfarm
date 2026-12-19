@@ -2,19 +2,43 @@
 
 ## 1. Fase terakhir yang lulus
 
-- **Fase 25 — serah terima** lulus, di-commit dan di-push ke
-  `https://github.com/h4yleyL33/aliasfarm` (`main`), lalu ditandai tag
-  **`v1.0.0`** (di-push ke remote). Sistem dinyatakan serah terima.
+- **Fase 26 — deploy produksi** selesai: Worker `aliasfarm` ter-deploy di akun
+  Cloudflare nyata → **https://aliasfarm.afanakhalitputra.workers.dev**
+  (Version ID `b55b3966-46fe-453c-9282-af833d97107c`).
 - Verifikasi lokal terakhir: `npm run db:reset:local` + `npm run verify` →
   `RESET_EXIT=0 VERIFY_EXIT=0`, `----- 260 pass / 0 fail -----`,
   `tabel_aplikasi=30 ... target=30 -> COCOK`, `SEMUA ASSERTION LULUS`; drill
   restore F14 `[190]` ikut lulus di rangkaian yang sama.
-- Bukti mentah: `docs/acceptance/F25.md` (dan `docs/acceptance/README.md`
-  mengindeks F00–F25).
-- Rangkaian Fase 24 (sebelumnya): `d9cbec5`; CI hijau pada commit Fase 25
-  (URL run dicatat di `docs/acceptance/F25.md`).
+- Bukti mentah: `docs/acceptance/F26.md` (dan `docs/acceptance/README.md`
+  mengindeks F00–F26).
+- Fase sebelumnya: Fase 25 serah terima (tag **`v1.0.0`**, CI hijau dicatat di
+  `docs/acceptance/F25.md`).
 
-## 2. Fase 25 — serah terima (selesai)
+## 2. Fase 26 — deploy produksi (selesai)
+
+- Cron dikonsolidasi dari 8 menjadi **5 trigger** di `wrangler.jsonc`:
+  `* * * * *`, `*/15 * * * *`, `0 * * * *`, `0 4 * * *`, `0 0 * * *`. Cek MX
+  domain tiap 6 jam dan laporan/apply purge harian digabung ke slot
+  `0 * * * *` (UTC hour % 6 === 0 dan UTC hour 03:00). Slot lama tetap
+  dikenali untuk harness.
+- D1 remote `aliasfarm` (`da531f1e-db4d-4a92-b632-e7c75687ca4e`, APAC) sudah
+  ada dan seluruh migrasi 001–020 diterapkan (`✅ No migrations to apply!`).
+- R2 diaktifkan (rate plan `r2_paid`); bucket `aliasfarm-backup` dan
+  `aliasfarm-archive` dibuat dan terikat ke `env.BACKUP`/`env.ARCHIVE`.
+- Secret produksi: `VAULT_KEY`, `API_KEY`, `ROUTER_KEY`, `WEBHOOK_SECRET`
+  (acak hex 64 char), `FORWARD_TO=afanakhilputra@gmail.com`,
+  `MAIL_DOMAINS=["hayleee.site"]`; `TELEGRAM_*` dibiarkan kosong. Blok
+  `vars.MAIL_DOMAINS` di `wrangler.jsonc` dihapus agar tidak menimpa secret.
+- Uji curl produksi: `/api/health` 200; `/api/accounts` tanpa key 401, dengan
+  `x-api-key`/Bearer 200; `/v1/models` tanpa key 401, dengan ROUTER_KEY 200
+  (`data: []`); `POST /v1/chat/completions` dengan ROUTER_KEY 503
+  `ROUTER_OFF`. Catatan: `GET /v1/models` di kode memang bebas kill switch.
+- `wrangler tail` menangkap 42 event HTTP berurutan: semua `outcome=ok`,
+  `exceptions=[]`, tanpa log error/warn.
+- State produksi: `router_enabled=0`, `purge_enabled=0`, `maintenance=0`,
+  `providers=5` (seed `002_seed.sql`), `accounts=0`, `model_map=0`.
+
+## 3. Fase 25 — serah terima (selesai)
 
 - `legacy/` dihapus (riwayat aman di commit snapshot); `tsconfig.json` tidak
   lagi mengecualikan `legacy`; `tsc --listFiles` dan `wrangler deploy --dry-run`
@@ -31,7 +55,7 @@
   `toLocaleString|toLocaleDateString|getHours|getDate(` di `src/` kosong.
 - Sesi berikutnya: tidak ada fase lanjutan; serah terima selesai.
 
-## 3. Aturan tetap yang wajib dipatuhi sesi berikutnya
+## 4. Aturan tetap yang wajib dipatuhi sesi berikutnya
 
 - Envelope error: `{error, code, message, detail?}` (code enum tertutup; tanpa stack trace).
 - `VALIDATION` → HTTP **422**; `CONFLICT` → HTTP **409**.
@@ -49,7 +73,7 @@
   `npm run verify` (`npm.cmd` di Windows/MinGit, `npm` di POSIX). Clone baru:
   `git config core.hooksPath .githooks`.
 
-## 4. Daftar berkas kunci
+## 5. Daftar berkas kunci
 
 - `README.md` — ringkasan, arsitektur, prasyarat, setup dari nol, secret, tabel
   rute lengkap, indeks runbook, LIMITS.md, verify sebelum push.
@@ -58,14 +82,14 @@
   purge salah hapus, provider ubah API), masing-masing 5 bagian.
 - `ONBOARDING.md` — 11 langkah onboarding provider baru (contoh provider `nimbus`).
 - `RESTORE.md` — prosedur restore D1/R2.
-- `docs/acceptance/README.md` — indeks F00–F25; tiap fase punya `FNN.md` bukti mentah
+- `docs/acceptance/README.md` — indeks F00–F26; tiap fase punya `FNN.md` bukti mentah
   (termasuk `F24-pra.md`, pemeriksaan global pra-F24).
 - `docs/spec/F24.md` — spec Fase 24 verbatim (sudah dikerjakan).
 - `docs/HANDOVER.md` — berkas ini.
 - `.githooks/pre-push` — hook lokal: `npm run verify || exit 1` sebelum push
   (`core.hooksPath` = `.githooks`).
 
-## 5. Pembersihan registri skill (sesi ini, di luar kode aliasfarm)
+## 6. Pembersihan registri skill (sesi ini, di luar kode aliasfarm)
 
 - Di-rename menjadi `.disabled`:
   - `%USERPROFILE%\.config\opencode\skills` → `skills.disabled` (direktori kosong).

@@ -7,9 +7,6 @@
     "enabled": true
   },
   "upload_source_maps": true,
-  "vars": {
-    "MAIL_DOMAINS": "[\"example.com\",\"example.net\"]"
-  },
   "d1_databases": [
     {
       "binding": "DB",
@@ -30,7 +27,7 @@
     }
   ],
   "triggers": {
-    "crons": ["* * * * *", "*/15 * * * *", "0 * * * *", "0 3 * * *", "30 3 * * *", "0 4 * * *", "0 */6 * * *", "0 0 * * *"]
+    "crons": ["* * * * *", "*/15 * * * *", "0 * * * *", "0 4 * * *", "0 0 * * *"]
   },
   "preview_urls": false
 }

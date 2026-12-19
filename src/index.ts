@@ -137,16 +137,24 @@ async function email(message: ForwardableEmailMessage, env: Env): Promise<void> 
 }
 
 /**
- * Cron: slot dideklarasikan di wrangler.jsonc.
+ * Cron: 5 slot di wrangler.jsonc (maksimal Workers Free = 5 cron trigger).
  * - setiap slot: pelacak warmup (`onboarded→warm`, `warmup_day > 7` → `warm→active`)
- * - `0 * * * *`: bersihkan cache kedaluwarsa + backup inkremental per jam (retensi 7 hari)
+ * - `* * * * *`: alert Telegram + antrean webhook berurutan (setiap menit)
+ * - tiap 15 menit: probe akun + rescue stale
+ * - `0 * * * *`: cache purge + rollup metrik 1h + backup inkremental; pada jam
+ *   UTC kelipatan 6 juga cek MX domain lewat DoH; pada jam UTC 03:00 juga
+ *   laporan purge harian (apply bila purge_enabled=1 atau purge_once=1)
  * - `0 4 * * *`: backup penuh harian (retensi 30 hari)
- * - tiap 6 jam (0 slash-6): cek kesehatan MX semua domain aktif lewat DoH
- * - `30 3 * * *`: laporan purge; apply bila purge_enabled=1 atau purge_once=1
- * - `0 0 * * *`: reset token bucket client key + used_today
+ * - `0 0 * * *`: reset token bucket client key + used_today + rollup harian
+ *
+ * Slot lama tiap-6-jam dan 03:30 tetap dikenali agar harness lokal
+ * (`/__scheduled?cron=...`) bisa menguji job gabungan tanpa menunggu jam UTC.
  */
 async function scheduled(controller: ScheduledController, env: Env): Promise<void> {
   logInfo('cron', env, controller.cron);
+  const scheduledMs = typeof controller.scheduledTime === 'number' ? controller.scheduledTime : Number.NaN;
+  const utcHour = Number.isNaN(scheduledMs) ? null : new Date(scheduledMs).getUTCHours();
+  const isHourlySlot = controller.cron === '0 * * * *';
   const result = await runWarmupCron(env.DB);
   if (result.warmed > 0 || result.activated > 0) {
     logInfo('cron_warmup', env, JSON.stringify(result));
@@ -166,7 +174,9 @@ async function scheduled(controller: ScheduledController, env: Env): Promise<voi
     const stale = await checkStaleRescue(env);
     if (stale > 0) logInfo('cron_rescue_stale', env, JSON.stringify({ alerts: stale }));
   }
-  if (controller.cron === '0 */6 * * *') {
+  const runDomainHealth =
+    controller.cron === '0 */6 * * *' || (isHourlySlot && utcHour !== null && utcHour % 6 === 0);
+  if (runDomainHealth) {
     // M2/Fase 15: cek MX lewat DoH tiap 6 jam; transisi tulis domain.mx_ok/mx_fail.
     const domains = await runDomainHealthCron(env);
     logInfo('cron_domain_health', env, JSON.stringify(domains));
@@ -195,7 +205,8 @@ async function scheduled(controller: ScheduledController, env: Env): Promise<voi
     const metrics = await runMetricsDailyCron(env);
     logInfo('cron_metrics_daily', env, JSON.stringify(metrics));
   }
-  if (controller.cron === '30 3 * * *') {
+  const runPurge = controller.cron === '30 3 * * *' || (isHourlySlot && utcHour === 3);
+  if (runPurge) {
     // M11: selalu dry-run + `purge.report`; apply bila purge_enabled=1
     // (permanen, tidak direset) atau purge_once=1 (sekali pakai).
     const purge = await runPurgeCron(env);
