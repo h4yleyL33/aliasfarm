@@ -483,8 +483,18 @@ function backupEnvelopeSaltHex(buf) {
   return null;
 }
 
+let authIpCounter = 0;
 function authHeaders(extra = {}) {
-  return { authorization: `Bearer ${API_KEY}`, ...extra };
+  const headers = { authorization: `Bearer ${API_KEY}`, ...extra };
+  // Tiap panggilan harness adalah klien berbeda: beri cf-connecting-ip unik
+  // agar bucket rate limit admin (kapasitas 120, refill 20/detik per IP) tidak
+  // terpakai bersama oleh ratusan check dan membuat CI lambat kena 429.
+  // Check rate limit admin sendiri menyetel cf-connecting-ip eksplisit.
+  if (!('cf-connecting-ip' in headers)) {
+    authIpCounter += 1;
+    headers['cf-connecting-ip'] = `198.18.${Math.floor(authIpCounter / 250) % 256}.${(authIpCounter % 250) + 1}`;
+  }
+  return headers;
 }
 
 async function getJson(path, options = {}) {
