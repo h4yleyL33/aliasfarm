@@ -9,6 +9,19 @@ sekarang disimpan apa adanya di `mailfarm/` sebagai referensi + sumber impor dat
 
 Sumber kebenaran tunggal: PRD `aliasfarm v2.0`. Peta eksekusi: `PLAN.md` di direktori plan.
 
+## Runbook & onboarding (M22)
+
+- [`RUNBOOK.md`](RUNBOOK.md) — 5 skenario operasi: (a) domain primary mati / MX
+  hilang, (b) banyak akun cooling/dormant, (c) kebocoran kunci (`API_KEY`,
+  `ROUTER_KEY`, `VAULT_KEY`), (d) penghapusan purge tidak sengaja, (e) provider
+  mengubah API (adapter tiba-tiba 4xx). Tiap skenario punya gejala, cek cepat,
+  langkah berurutan berisi perintah PowerShell yang bisa ditempel apa adanya,
+  verifikasi pemulihan, dan rollback.
+- [`ONBOARDING.md`](ONBOARDING.md) — menambah provider baru (`nimbus`) dari nol:
+  probe manual, parser, adapter + tes, `trial_kind` + score, naik status dari
+  `probe` ke `active`.
+- [`RESTORE.md`](RESTORE.md) — prosedur restore D1/R2 dari backup.
+
 ## Status
 
 Fase 0–14 selesai (lihat `docs/acceptance/F00.md`–`F14.md`).
@@ -558,20 +571,27 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
 ## CI
 
 `.github/workflows/ci.yml` berjalan pada `push` ke `main` dan **semua**
-`pull_request`. Langkah berurutan (gagal di langkah mana pun = job gagal):
+`pull_request`, satu job bernama `verify`. Langkah berurutan (gagal di langkah
+mana pun = job gagal):
 
 1. `actions/checkout`
 2. `actions/setup-node` Node 20 (cache npm)
 3. `npm ci`
-4. `npm run db:reset:local` — menghapus `.wrangler/state`, apply migrasi
+4. Siapkan `.dev.vars` dari `.dev.vars.example` dengan nilai dummy — `cp
+   .dev.vars.example .dev.vars` lalu `sed` mengganti `API_KEY`, `ROUTER_KEY`,
+   `VAULT_KEY`, `WEBHOOK_SECRET`, `TELEGRAM_TOKEN` ke nilai dummy; baris kosong
+   dicacah dengan `grep -c '^[A-Z_]*=.' .dev.vars` sebagai bukti file terisi.
+   Langkah ini memastikan `.dev.vars.example` memuat semua kunci yang dibutuhkan
+   smoke dan clone bersih tidak gagal karena file gitignored.
+5. `npm run db:reset:local` — menghapus `.wrangler/state`, apply migrasi
    `001`–`020` dari nol, lalu seed `002` (idempoten, `INSERT OR IGNORE`)
-5. `npm run check` — `tsc --noEmit` + `node scripts/smoke.mjs`
-6. `npm run db:verify` — assertion skema (30 tabel aplikasi + indeks/kolom kunci)
+6. `npm run check` — `tsc --noEmit` + `node scripts/smoke.mjs`
+7. `npm run db:verify` — assertion skema (30 tabel aplikasi + indeks/kolom kunci)
 
 `npm run verify` menjalankan rangkaian yang sama secara lokal dalam satu
 perintah (`typecheck` + `smoke` + `db:verify`), setelah `db:reset:local`.
 
-**Syarat hijau sebelum merge:** CI harus hijau seluruhnya (keenam langkah exit
+**Syarat hijau sebelum merge:** CI harus hijau seluruhnya (ketujuh langkah exit
 0). Smoke butuh port bebas di `127.0.0.1`: `8787` (wrangler dev, bisa digeser
 lewat `SMOKE_PORT`), `8788` (mock provider), serta `8790`/`8791` untuk server
 aux Fase 14; jangan jalankan dua smoke bersamaan di mesin yang sama. Smoke

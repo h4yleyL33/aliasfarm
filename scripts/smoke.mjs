@@ -3355,7 +3355,9 @@ try {
     let res = null;
     let raw = '';
     let lastErr = null;
+    let attempts = 0;
     for (let attempt = 1; attempt <= 3 && res === null; attempt++) {
+      attempts = attempt;
       try {
         res = await fetch(`${BASE}/api/accounts`, {
           method: 'POST',
@@ -3379,7 +3381,7 @@ try {
     expect(res.status === 413, `chunked 2MB: ${res.status} ${raw.slice(0, 200)}`);
     const body = parseJson(raw);
     expect(body?.code === 'PAYLOAD_TOO_LARGE', `code: ${raw.slice(0, 200)}`);
-    return `status=${res.status} code=${body?.code}`;
+    return `status=${res.status} code=${body?.code} attempts=${attempts} retried=${attempts > 1}`;
   });
 
   await check('F10 grep: tidak ada nilai kunci asli di wrangler.jsonc atau src/', async () => {

@@ -22,6 +22,16 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Siapkan .dev.vars dari .dev.vars.example (nilai dummy)
+        run: |
+          cp .dev.vars.example .dev.vars
+          sed -i 's|^API_KEY=.*|API_KEY=ci_dummy_api_key_123456|' .dev.vars
+          sed -i 's|^ROUTER_KEY=.*|ROUTER_KEY=ci_dummy_router_key_123456|' .dev.vars
+          sed -i 's|^VAULT_KEY=.*|VAULT_KEY=00000000000000000000000000000000000000000000000000000000000000ff|' .dev.vars
+          sed -i 's|^WEBHOOK_SECRET=.*|WEBHOOK_SECRET=ci_dummy_webhook_secret_01|' .dev.vars
+          sed -i 's|^TELEGRAM_TOKEN=.*|TELEGRAM_TOKEN=000000000:ci-dummy-telegram-token|' .dev.vars
+          grep -c '^[A-Z_]*=.' .dev.vars
+
       - name: Reset database lokal (migrasi 001-020 + seed)
         run: npm run db:reset:local
 
