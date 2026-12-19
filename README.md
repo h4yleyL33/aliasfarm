@@ -575,7 +575,8 @@ supaya kill switch bisa live tanpa redeploy (lihat `PLAN.md` §5.3).
 mana pun = job gagal):
 
 1. `actions/checkout`
-2. `actions/setup-node` Node 20 (cache npm)
+2. `actions/setup-node` Node 22 (cache npm; wrangler 4.173 mensyaratkan
+   Node.js ≥ 22.19.0)
 3. `npm ci`
 4. Siapkan `.dev.vars` dari `.dev.vars.example` dengan nilai dummy — `cp
    .dev.vars.example .dev.vars` lalu `sed` mengganti `API_KEY`, `ROUTER_KEY`,
