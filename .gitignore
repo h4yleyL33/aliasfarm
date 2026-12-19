@@ -3,3 +3,11 @@ node_modules/
 .dev.vars
 dist/
 *.log
+
+# Direktori skill lokal repo (jika ada) tidak ikut ter-commit
+.opencode/skill/
+.opencode/skill.disabled/
+.claude/skills/
+.claude/skills.disabled/
+.agents/skills/
+.agents/skills.disabled/
