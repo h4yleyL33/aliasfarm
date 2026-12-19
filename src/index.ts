@@ -3,6 +3,7 @@ import { getCookie } from 'hono/cookie';
 import type { Env } from './env.js';
 import { AppError, errorEnvelope, ERROR_STATUS } from './lib/errors.js';
 import { bodyGuard } from './lib/guard.js';
+import { logError, logInfo } from './lib/log.js';
 import { SESSION_COOKIE, verifySessionToken } from './lib/session.js';
 import { api, v1 } from './http/router.js';
 import { loginPageHtml, monitorPageHtml } from './http/dashboard-page.js';
@@ -21,6 +22,74 @@ import { checkStaleRescue } from './modules/rescue.js';
 import { runWebhookCron } from './modules/webhooks.js';
 
 const app = new Hono<AppEnv>();
+
+/** Fase 24: header keamanan dasar untuk semua respons (termasuk error). */
+const SECURITY_HEADERS: Record<string, string> = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  // Halaman /login dan /monitor memakai script/style inline tanpa CDN.
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+};
+
+app.use('*', async (c, next) => {
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) c.header(name, value);
+  await next();
+});
+
+/** Cache pola regex per path rute Hono (`:param` satu segmen, `*` sisa path). */
+const routePatternCache = new Map<string, RegExp>();
+
+function compileRoutePath(path: string): RegExp {
+  const cached = routePatternCache.get(path);
+  if (cached) return cached;
+  const parts = path.split('/').map((segment) => {
+    if (segment === '*') return '.*';
+    if (segment.startsWith(':') && segment.length > 1) return '[^/]+';
+    return segment.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  });
+  const pattern = new RegExp(`^${parts.join('/')}$`);
+  routePatternCache.set(path, pattern);
+  return pattern;
+}
+
+const METHOD_ORDER = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
+
+/**
+ * Fase 24: metode salah pada rute yang ADA -> 405 METHOD_NOT_ALLOWED + Allow.
+ * Path yang tidak dikenal sama sekali dilepas ke alur normal (auth/404).
+ */
+app.use('*', async (c, next) => {
+  const method = c.req.method.toUpperCase();
+  const pathname = new URL(c.req.url).pathname;
+  let matched = false;
+  let methodMatched = false;
+  const allowed = new Set<string>();
+  for (const route of app.routes) {
+    const routeMethod = String(route.method ?? '').toUpperCase();
+    if (!routeMethod || routeMethod === 'ALL') continue;
+    if (!compileRoutePath(route.path).test(pathname)) continue;
+    matched = true;
+    allowed.add(routeMethod);
+    if (routeMethod === 'GET') allowed.add('HEAD');
+    // Hono melayani HEAD lewat handler GET; anggap cocok agar tidak 405.
+    if (routeMethod === method || (method === 'HEAD' && routeMethod === 'GET')) methodMatched = true;
+  }
+  if (!matched || methodMatched) return next();
+  const allow = [...allowed].sort((a, b) => {
+    const ai = METHOD_ORDER.indexOf(a);
+    const bi = METHOD_ORDER.indexOf(b);
+    if (ai === -1 && bi === -1) return a.localeCompare(b);
+    if (ai === -1) return 1;
+    if (bi === -1) return -1;
+    return ai - bi;
+  });
+  c.header('Allow', allow.join(', '));
+  const error = new AppError('METHOD_NOT_ALLOWED', { method, allow });
+  return c.json(errorEnvelope(error), 405 as never);
+});
 
 app.use('/api/*', bodyGuard);
 app.use('/v1/*', bodyGuard);
@@ -46,12 +115,13 @@ app.notFound(() => {
  * Catch-all terakhir (Fase 10): hanya di sini status & body error ditulis.
  * AppError memakai envelope yang sama; error tak terduga menjadi 500 INTERNAL
  * dengan pesan tetap, tanpa stack dan tanpa nama internal.
+ * Fase 24: log error diredaksi lewat `logError` (nilai secret tidak ditulis).
  */
 app.onError((error, c) => {
   if (error instanceof AppError) {
     return c.json(errorEnvelope(error), error.status as never);
   }
-  console.error('unhandled_error', error);
+  logError('unhandled_error', c.env, error);
   const fallback = new AppError('INTERNAL');
   return c.json(errorEnvelope(fallback), ERROR_STATUS.INTERNAL as never);
 });
@@ -61,7 +131,7 @@ async function email(message: ForwardableEmailMessage, env: Env): Promise<void> 
   try {
     await handleInboundEmail(env, message);
   } catch (error) {
-    console.error('email_handler_error', error);
+    logError('email_handler_error', env, error);
     message.setReject('aliasfarm: email handler gagal');
   }
 }
@@ -76,60 +146,60 @@ async function email(message: ForwardableEmailMessage, env: Env): Promise<void> 
  * - `0 0 * * *`: reset token bucket client key + used_today
  */
 async function scheduled(controller: ScheduledController, env: Env): Promise<void> {
-  console.log('cron', controller.cron);
+  logInfo('cron', env, controller.cron);
   const result = await runWarmupCron(env.DB);
   if (result.warmed > 0 || result.activated > 0) {
-    console.log('cron_warmup', JSON.stringify(result));
+    logInfo('cron_warmup', env, JSON.stringify(result));
   }
   if (controller.cron === '* * * * *') {
     // M16: kirim alert yang belum terkirim & memenuhi ambang ke Telegram.
     const alerts = await runAlertCron(env);
-    console.log('cron_alerts', JSON.stringify(alerts));
+    logInfo('cron_alerts', env, JSON.stringify(alerts));
     // M20 (Fase 21): proses antrean webhook (retry/DLQ) tiap menit.
     const hooks = await runWebhookCron(env);
-    console.log('cron_webhooks', JSON.stringify(hooks));
+    logInfo('cron_webhooks', env, JSON.stringify(hooks));
   }
   if (controller.cron === '*/15 * * * *') {
     const probe = await runProbeCron(env);
-    console.log('cron_probe', JSON.stringify(probe));
+    logInfo('cron_probe', env, JSON.stringify(probe));
     // M10: item rescue terbuka > 14 hari -> alert warn rescue.stale sekali.
     const stale = await checkStaleRescue(env);
-    if (stale > 0) console.log('cron_rescue_stale', JSON.stringify({ alerts: stale }));
+    if (stale > 0) logInfo('cron_rescue_stale', env, JSON.stringify({ alerts: stale }));
   }
   if (controller.cron === '0 */6 * * *') {
     // M2/Fase 15: cek MX lewat DoH tiap 6 jam; transisi tulis domain.mx_ok/mx_fail.
     const domains = await runDomainHealthCron(env);
-    console.log('cron_domain_health', JSON.stringify(domains));
+    logInfo('cron_domain_health', env, JSON.stringify(domains));
   }
   if (controller.cron === '0 * * * *') {
     const removed = await purgeExpiredCache(env.DB);
-    console.log('cron_cache_purge', JSON.stringify({ removed }));
+    logInfo('cron_cache_purge', env, JSON.stringify({ removed }));
     // M17: rollup metrik per bucket jam (idempoten, hitung ulang).
     const metrics = await runMetricsHourlyCron(env);
-    console.log('cron_metrics_hourly', JSON.stringify(metrics));
+    logInfo('cron_metrics_hourly', env, JSON.stringify(metrics));
     // M18: backup per jam ke inc/YYYY-MM-DDTHH.sql + manifest, prune > 7 hari.
     const inc = await runBackupCron(env, 'inc');
-    console.log('cron_backup_inc', JSON.stringify({ key: inc.key, size: inc.size, sha256: inc.sha256, pruned: inc.pruned }));
+    logInfo('cron_backup_inc', env, JSON.stringify({ key: inc.key, size: inc.size, sha256: inc.sha256, pruned: inc.pruned }));
   }
   if (controller.cron === '0 4 * * *') {
     // M18: backup penuh harian ke backup/YYYY-MM-DD.sql + manifest, prune > 30 hari.
     const full = await runBackupCron(env, 'full');
-    console.log('cron_backup_full', JSON.stringify({ key: full.key, size: full.size, sha256: full.sha256, pruned: full.pruned }));
+    logInfo('cron_backup_full', env, JSON.stringify({ key: full.key, size: full.size, sha256: full.sha256, pruned: full.pruned }));
   }
   if (controller.cron === '0 0 * * *') {
     // M14: reset token bucket client key ke min(daily_cap, 5) + used_today 00:00 UTC.
     const clientKeys = await resetClientKeyTokens(env.DB);
     const accounts = await resetUsedToday(env.DB);
-    console.log('cron_daily_reset', JSON.stringify({ client_keys: clientKeys, accounts }));
+    logInfo('cron_daily_reset', env, JSON.stringify({ client_keys: clientKeys, accounts }));
     // M17: gabung bucket jam -> hari, retensi requests 30 hari + metrics 400 hari.
     const metrics = await runMetricsDailyCron(env);
-    console.log('cron_metrics_daily', JSON.stringify(metrics));
+    logInfo('cron_metrics_daily', env, JSON.stringify(metrics));
   }
   if (controller.cron === '30 3 * * *') {
     // M11: selalu dry-run + `purge.report`; apply bila purge_enabled=1
     // (permanen, tidak direset) atau purge_once=1 (sekali pakai).
     const purge = await runPurgeCron(env);
-    console.log('cron_purge', JSON.stringify(purge));
+    logInfo('cron_purge', env, JSON.stringify(purge));
   }
 }
 

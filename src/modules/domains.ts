@@ -13,6 +13,7 @@
 import type { Env } from '../env.js';
 import { AppError } from '../lib/errors.js';
 import { recordEvent } from '../lib/events.js';
+import { logError } from '../lib/log.js';
 import { parseMailDomains } from '../lib/mail.js';
 import { lookupMx, mxUsable, type MxLookup } from '../lib/dns.js';
 
@@ -264,7 +265,7 @@ export async function runDomainHealthCron(env: Env): Promise<DomainHealthCronRes
       else result.down += 1;
     } catch (error) {
       result.failed += 1;
-      console.error('domain_health_check_error', {
+      logError('domain_health_check_error', env, {
         domain: row.domain,
         error: error instanceof Error ? error.message : String(error),
       });

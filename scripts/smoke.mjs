@@ -14,7 +14,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { createDecipheriv, createHash, createHmac, hkdfSync } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BASE, HOST, PORT, IS_WIN, readApiKey, readDevVars } from './lib/env.mjs';
@@ -206,9 +206,28 @@ function purgeFixtures(label) {
         ['DELETE FROM accounts WHERE alias LIKE ?', 'f21-%'],
         ['DELETE FROM providers WHERE slug LIKE ?', 'f21-%'],
         ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f21-%'],
+        // Fase 24: hardening fixtures.
+        ['DELETE FROM webhook_queue WHERE body_json LIKE ?', '%f24-%'],
+        ['DELETE FROM events WHERE ref LIKE ?', 'f24-%'],
+        ['DELETE FROM requests WHERE provider_slug LIKE ?', 'f24-%'],
+        ['DELETE FROM model_map WHERE provider_slug LIKE ?', 'f24-%'],
+        ['DELETE FROM model_map WHERE alias LIKE ?', 'f24-%'],
+        ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f24-%'],
+        ['DELETE FROM circuits WHERE provider_slug LIKE ?', 'f24-%'],
+        ['DELETE FROM sticky WHERE provider_slug LIKE ?', 'f24-%'],
+        ['DELETE FROM cache WHERE provider_slug LIKE ?', 'f24-%'],
+        ['DELETE FROM rescue_queue WHERE account_id IN (SELECT id FROM accounts WHERE alias LIKE ?)', 'f24-%'],
+        ['DELETE FROM aliases WHERE alias LIKE ?', 'f24-%'],
+        ['DELETE FROM aliases WHERE provider_slug LIKE ?', 'f24-%'],
+        ['DELETE FROM accounts WHERE alias LIKE ?', 'f24-%'],
+        ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f24-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f24-%'],
+        ['DELETE FROM domains WHERE domain LIKE ?', 'f24-%'],
+        ['DELETE FROM domains WHERE domain LIKE ?', 'f24.%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
+      total += db.prepare("DELETE FROM events WHERE kind IN ('f24.bulk', 'events.pruned')").run().changes;
       total += db
         .prepare("DELETE FROM alerts WHERE kind = 'incident.open' AND ref IN (SELECT 'incident:' || id FROM incidents WHERE title LIKE 'f16-%')")
         .run().changes;
@@ -3345,43 +3364,36 @@ try {
     return `status=${res.status} code=${res.body.code} message=${res.body.message}`;
   });
 
-  await check('F10 chunked body tanpa Content-Length 2 MB -> 413', async () => {
+  await check('F10 chunked body tanpa Content-Length 2 MB -> 413 (satu percobaan, sisa stream dihabiskan)', async () => {
     // Body sebagai ReadableStream -> undici memakai Transfer-Encoding: chunked
-    // (tanpa Content-Length). Guard harus membaca bertahap dan melempar 413
-    // begitu total melewati 1 MB, tanpa menunggu seluruh body terkirim.
-    // Server boleh menutup koneksi begitu guard melempar 413 (sebelum seluruh
-    // body terkirim); undici kadang melaporkan itu sebagai "terminated".
-    // Ulangi permintaan yang sama supaya tidak flaky tanpa melonggarkan assertion.
+    // (tanpa Content-Length). Guard membaca bertahap, menandai kelebihan 1 MB,
+    // lalu menghabiskan sisa stream sampai `done` sebelum mengirim 413.
+    // Fase 24 (akar masalah [148]): stream yang dihabiskan sebelum release
+    // membuat respons 413 terkirim utuh dalam SATU percobaan (tanpa retry dan
+    // tanpa "terminated").
     let res = null;
     let raw = '';
-    let lastErr = null;
-    let attempts = 0;
-    for (let attempt = 1; attempt <= 3 && res === null; attempt++) {
-      attempts = attempt;
-      try {
-        res = await fetch(`${BASE}/api/accounts`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${API_KEY}` },
-          body: new ReadableStream({
-            start(controller) {
-              controller.enqueue(new Uint8Array(1024 * 1024));
-              controller.enqueue(new Uint8Array(1024 * 1024));
-              controller.close();
-            },
-          }),
-          duplex: 'half',
-        });
-        raw = await res.text();
-      } catch (error) {
-        lastErr = error;
-        res = null;
-      }
+    try {
+      res = await fetch(`${BASE}/api/accounts`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${API_KEY}` },
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array(1024 * 1024));
+            controller.enqueue(new Uint8Array(1024 * 1024));
+            controller.close();
+          },
+        }),
+        duplex: 'half',
+      });
+      raw = await res.text();
+    } catch (error) {
+      throw new Error(`chunked 2MB terminated: ${error instanceof Error ? error.message : String(error)}`);
     }
-    expect(res !== null, `chunked 2MB: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
     expect(res.status === 413, `chunked 2MB: ${res.status} ${raw.slice(0, 200)}`);
     const body = parseJson(raw);
     expect(body?.code === 'PAYLOAD_TOO_LARGE', `code: ${raw.slice(0, 200)}`);
-    return `status=${res.status} code=${body?.code} attempts=${attempts} retried=${attempts > 1}`;
+    return `status=${res.status} code=${body?.code} retried=false`;
   });
 
   await check('F10 grep: tidak ada nilai kunci asli di wrangler.jsonc atau src/', async () => {
@@ -6133,6 +6145,853 @@ try {
     return `webhook_id=${wh.id} antrean_sebelum=${queuedBefore} antrean_sesudah=${queuedAfter} dlq_id=${dlqAfter[0].id} dlq_webhook_id=${dlqAfter[0].webhook_id} dlq_status=${dlqAfter[0].status} webhook_terhapus=${gone}`;
   });
 
+  // ================= Fase 24 — hardening =================
+
+  const f24 = {
+    ids: [],
+    alias: null,
+    setupDone: false,
+  };
+
+  const f24ParseEnvFile = (target) => {
+    if (!existsSync(target)) return {};
+    const out = {};
+    for (const row of readFileSync(target, 'utf8').split(/\r?\n/)) {
+      if (!row || row.startsWith('#')) continue;
+      const index = row.indexOf('=');
+      if (index < 1) continue;
+      out[row.slice(0, index).trim()] = row.slice(index + 1).trim();
+    }
+    return out;
+  };
+
+  /** Nilai secret `.dev.vars` dianggap placeholder bila sama dengan `.dev.vars.example` dan berpola placeholder. */
+  const f24IsPlaceholder = (value) => {
+    if (typeof value !== 'string' || value.length < 6) return true;
+    if (/^0+$/.test(value)) return true;
+    if (/^0{6,}/.test(value) && new Set(value).size <= 4) return true;
+    return /(dev|example|placeholder|changeme|dummy|test)/i.test(value);
+  };
+
+  const f24SensitiveKeys = ['API_KEY', 'ROUTER_KEY', 'WEBHOOK_SECRET', 'TELEGRAM_TOKEN', 'VAULT_KEY'];
+
+  const f24RealSecrets = () => {
+    const actual = readDevVars(ROOT);
+    const example = f24ParseEnvFile(join(ROOT, '.dev.vars.example'));
+    const real = [];
+    let placeholders = 0;
+    for (const key of f24SensitiveKeys) {
+      const value = actual[key];
+      if (typeof value !== 'string' || value.length < 6) continue;
+      if (value === example[key] && f24IsPlaceholder(value)) {
+        placeholders += 1;
+        continue;
+      }
+      real.push({ key, value });
+    }
+    return { real, placeholders };
+  };
+
+  const f24SecurityHeaderProblems = (res) => {
+    const problems = [];
+    if (res.headers.get('x-content-type-options') !== 'nosniff') problems.push('x-content-type-options');
+    if (res.headers.get('x-frame-options') !== 'DENY') problems.push('x-frame-options');
+    if (res.headers.get('referrer-policy') !== 'no-referrer') problems.push('referrer-policy');
+    const perm = res.headers.get('permissions-policy') || '';
+    if (!perm.includes('camera=()') || !perm.includes('microphone=()')) problems.push('permissions-policy');
+    const csp = res.headers.get('content-security-policy') || '';
+    if (!csp.includes("default-src 'self'") || !csp.includes("frame-ancestors 'none'")) problems.push('content-security-policy');
+    return problems;
+  };
+
+  const f24AllowedCodes = new Set([
+    'UNAUTHORIZED', 'FORBIDDEN', 'NOT_FOUND', 'MODEL_NOT_FOUND', 'METHOD_NOT_ALLOWED',
+    'VALIDATION', 'CHECKSUM_MISMATCH', 'DECRYPT_FAILED', 'CONFLICT', 'ILLEGAL_TRANSITION',
+    'SAME_STATE', 'NEED_TEST', 'PROVIDER_SKIP', 'PROVIDER_LOW_SCORE', 'PERSONA_REUSED',
+    'ALIAS_TOMBSTONED', 'NEED_SECOND_DOMAIN', 'ASSET_EXHAUSTED', 'ASSET_EXPIRED',
+    'INSUFFICIENT_CREDIT', 'ALREADY_REPLAYED', 'PAYLOAD_TOO_LARGE', 'KEY_MISSING',
+    'ROUTER_OFF', 'MAINTENANCE', 'NO_ACCOUNT', 'NO_DOMAIN', 'ALL_FAILED', 'BUDGET', 'INTERNAL',
+  ]);
+
+  async function f24ExpectEnvelope(res, expectedStatus, expectedCode, label) {
+    const isResponse = typeof res?.text === 'function';
+    const raw = isResponse ? await res.text() : String(res?.raw ?? '');
+    const body = parseJson(raw);
+    const headers = isResponse ? res.headers : null;
+    const ct = (headers?.get('content-type') || '').toLowerCase();
+    expect(res.status === expectedStatus, `${label}: status ${res.status} != ${expectedStatus} body=${raw.slice(0, 200)}`);
+    if (headers) expect(ct.includes('application/json'), `${label}: content-type bukan JSON (${ct})`);
+    expect(body !== null && typeof body === 'object' && !Array.isArray(body), `${label}: body bukan objek JSON: ${raw.slice(0, 160)}`);
+    expect(body.error === true, `${label}: error !== true`);
+    expect(typeof body.code === 'string' && f24AllowedCodes.has(body.code), `${label}: code tidak dikenal (${body.code})`);
+    expect(body.code === expectedCode, `${label}: code ${body.code} != ${expectedCode}`);
+    expect(typeof body.message === 'string' && body.message.length > 0, `${label}: message kosong`);
+    const keys = Object.keys(body);
+    for (const key of keys) {
+      expect(['error', 'code', 'message', 'detail'].includes(key), `${label}: key terlarang ${key}`);
+    }
+    expect(!/\bstack\b/i.test(raw), `${label}: raw memuat kata stack`);
+    expect(!/\bat\s+[\w./-]+:\d+/.test(raw), `${label}: raw memuat pola stack trace`);
+    expect(!/\.ts:\d+/.test(raw), `${label}: raw memuat lokasi source .ts`);
+    if (headers) {
+      const headerProblems = f24SecurityHeaderProblems(res);
+      expect(headerProblems.length === 0, `${label}: header keamanan hilang (${headerProblems.join(',')})`);
+    }
+    return { raw, body, allow: headers?.get('allow') ?? null };
+  }
+
+  try {
+    await check('F24 setup: provider f24-p, domain f24.test sehat, adapter+model_map, 3 akun aktif', async () => {
+      const prov = await postJson('/api/providers', {
+        slug: 'f24-p',
+        name: 'F24 Perf',
+        score: 80,
+        status: 'active',
+        window_days: 30,
+      });
+      expect(prov.status === 201, `buat provider f24-p: ${prov.status} ${prov.raw.slice(0, 200)}`);
+      const dom = await postJson('/api/domains', { domain: 'f24.test', role: 'standby' });
+      expect(dom.status === 201, `buat domain f24.test: ${dom.status} ${dom.raw.slice(0, 200)}`);
+      markHealthy(['f24.test']);
+      const ad = await postJson('/api/adapters', {
+        provider_slug: 'f24-p',
+        base_url: F6_MOCK_BASE,
+        auth_style: 'bearer',
+        extra_headers: { 'x-mock-ua': F6_MOCK_UA },
+        timeout_ms: 5000,
+      });
+      expect(ad.status === 201, `buat adapter f24-p: ${ad.status} ${ad.raw.slice(0, 200)}`);
+      const tested = await postJson('/api/adapters/f24-p/test', {});
+      expect(tested.status === 200 && tested.body?.status === 200, `test adapter f24-p: ${tested.status} ${tested.raw.slice(0, 200)}`);
+      const enabled = await patchJson('/api/adapters/f24-p', { enabled: true });
+      expect(enabled.status === 200, `enable adapter f24-p: ${enabled.status} ${enabled.raw.slice(0, 200)}`);
+      const mm = await postJson('/api/model_map', {
+        alias: 'f24-p/m1',
+        provider_slug: 'f24-p',
+        upstream_model: 'mock-1',
+        tier: 'cheap',
+        cache_ttl: 0,
+      });
+      expect(mm.status === 201, `buat model_map f24-p/m1: ${mm.status} ${mm.raw.slice(0, 200)}`);
+      const ids = [];
+      for (let i = 1; i <= 3; i += 1) {
+        const alias = `f24-a${i}@f24.test`;
+        const acc = await postJson('/api/accounts', {
+          alias,
+          provider_slug: 'f24-p',
+          email: alias,
+          state: 'active',
+          health: 'ok',
+        });
+        expect(acc.status === 201, `buat akun ${alias}: ${acc.status} ${acc.raw.slice(0, 200)}`);
+        const id = acc.body?.account?.id;
+        expect(typeof id === 'number', `id akun ${alias} tidak ada`);
+        ids.push(id);
+        runSql(
+          `UPDATE accounts
+              SET access_token = 'code:200;delay=120', refresh_token = NULL,
+                  daily_quota = 100, max_concurrency = 100,
+                  used_today = 0, used_total = 0, inflight = 0, fail_count = 0,
+                  cooldown_until = NULL, last_used = ?
+            WHERE id = ?`,
+          [`2026-01-01T00:0${i}:00Z`, id],
+        );
+      }
+      f24.ids = ids;
+      f24.setupDone = true;
+      return `provider=f24-p akun=${ids.join(',')} adapter=200 enabled=true model_map=f24-p/m1`;
+    });
+
+    await check('F24 (a) akar masalah [148]: chunked 2 MB diulang 5x single-attempt -> 413 utuh tanpa terminated/retry', async () => {
+      const attempts = [];
+      for (let i = 0; i < 5; i += 1) {
+        let res = null;
+        let raw = '';
+        let failed = null;
+        try {
+          res = await fetch(`${BASE}/api/accounts`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${API_KEY}` },
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue(new Uint8Array(1024 * 1024));
+                controller.enqueue(new Uint8Array(1024 * 1024));
+                controller.close();
+              },
+            }),
+            duplex: 'half',
+          });
+          raw = await res.text();
+        } catch (error) {
+          failed = error instanceof Error ? error.message : String(error);
+        }
+        expect(failed === null, `percobaan ${i + 1} terminated: ${failed}`);
+        expect(res.status === 413, `percobaan ${i + 1}: status ${res.status} ${raw.slice(0, 160)}`);
+        const body = parseJson(raw);
+        expect(body?.error === true && body?.code === 'PAYLOAD_TOO_LARGE', `percobaan ${i + 1}: body ${raw.slice(0, 160)}`);
+        attempts.push(`${res.status}:${body.code}`);
+      }
+      return `percobaan=5 hasil=${attempts.join(',')} retried=false terminated=0`;
+    });
+
+    await check('F24 (b) 50 request paralel ke 3 akun: 0 5xx, inflight 0, tepat 50 baris requests', async () => {
+      expect(f24.setupDone, 'setup F24 belum selesai');
+      const ids = f24.ids;
+      // Reset counter + seed sticky deterministik supaya 50 request paralel
+      // tersebar merata ke 3 akun (17/17/16) tanpa fallback inflight_full.
+      runSql(
+        "UPDATE accounts SET used_today = 0, used_total = 0, inflight = 0, fail_count = 0, cooldown_until = NULL WHERE provider_slug = 'f24-p'",
+      );
+      const sessionIds = Array.from({ length: 50 }, (_, i) => `f24-sess-${i}`);
+      {
+        const { db } = openLocalDatabase(ROOT);
+        try {
+          db.exec("DELETE FROM sticky WHERE provider_slug = 'f24-p'");
+          db.exec('BEGIN');
+          const stmt = db.prepare(
+            "INSERT INTO sticky (session_hash, account_id, provider_slug, expires_at) VALUES (?, ?, 'f24-p', datetime('now', '+1 hour'))",
+          );
+          for (let i = 0; i < 50; i += 1) {
+            const hash = createHash('sha256').update(sessionIds[i]).digest('hex');
+            stmt.run(hash, ids[i % ids.length]);
+          }
+          db.exec('COMMIT');
+        } finally {
+          db.close();
+        }
+      }
+      runSql("UPDATE settings SET value = '1' WHERE key = 'router_enabled'");
+      runSql("UPDATE settings SET value = '0' WHERE key = 'maintenance'");
+      await mockStats(true);
+      const results = await Promise.all(
+        sessionIds.map(async (sid) => {
+          try {
+            const res = await fetch(`${BASE}/v1/chat/completions`, {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                authorization: `Bearer ${ROUTER_KEY}`,
+                'x-session-id': sid,
+              },
+              body: JSON.stringify({ model: 'f24-p/m1', messages: [{ role: 'user', content: 'ping-f24' }] }),
+            });
+            const raw = await res.text();
+            return { status: res.status, raw, account: res.headers.get('x-router-account') };
+          } catch (error) {
+            return { status: 0, raw: String(error), account: null };
+          }
+        }),
+      );
+      const fiveXx = results.filter((r) => r.status === 0 || r.status >= 500);
+      expect(fiveXx.length === 0, `ada ${fiveXx.length} respons 5xx/error: ${fiveXx[0]?.status} ${fiveXx[0]?.raw?.slice(0, 160)}`);
+      const non200 = results.filter((r) => r.status !== 200);
+      expect(non200.length === 0, `ada ${non200.length} respons non-200: ${non200[0]?.status} ${non200[0]?.raw?.slice(0, 160)}`);
+      const requestRows = allSql("SELECT account_id, status, err FROM requests WHERE provider_slug = 'f24-p'");
+      expect(requestRows.length === 50, `jumlah baris requests=${requestRows.length} (harus 50)`);
+      expect(requestRows.every((r) => r.status === 200 && r.err === null), 'ada baris requests non-200/err');
+      const perAccount = allSql(
+        "SELECT account_id, COUNT(*) AS n FROM requests WHERE provider_slug = 'f24-p' GROUP BY account_id ORDER BY account_id",
+      );
+      expect(perAccount.length === 3, `akun terpakai=${perAccount.length} (harus 3)`);
+      expect(perAccount.every((r) => Number(r.n) > 0), `distribusi akun: ${JSON.stringify(perAccount)}`);
+      const accounts = allSql("SELECT id, inflight, used_today, used_total FROM accounts WHERE provider_slug = 'f24-p' ORDER BY id");
+      expect(accounts.every((a) => Number(a.inflight) === 0), `inflight belum 0: ${JSON.stringify(accounts)}`);
+      const usedSum = accounts.reduce((sum, a) => sum + Number(a.used_today), 0);
+      expect(usedSum === 50, `total used_today=${usedSum} (harus 50)`);
+      const stats = await mockStats();
+      const maxInflight = Number(stats.max_chat_inflight ?? 0);
+      expect(maxInflight >= 20, `mock max_chat_inflight=${maxInflight} (bukti paralelisme kurang)`);
+      return `status_200=50 5xx=0 requests=50 akun=${perAccount.map((r) => r.n).join('/')} inflight=0 used_today=${usedSum} max_paralel_mock=${maxInflight}`;
+    });
+
+    await check('F24 (c) p95 overhead router < 150 ms dari 20 sampel (vs baseline mock langsung)', async () => {
+      runSql("UPDATE accounts SET access_token = 'code:200', refresh_token = NULL, inflight = 0 WHERE provider_slug = 'f24-p'");
+      const direct = [];
+      const routed = [];
+      for (let i = 0; i < 20; i += 1) {
+        const t0 = performance.now();
+        const directRes = await fetch(`${F6_MOCK_BASE}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-mock-ua': F6_MOCK_UA },
+          body: JSON.stringify({ model: 'mock-1', messages: [{ role: 'user', content: 'ping-direct' }] }),
+        });
+        await directRes.text();
+        expect(directRes.status === 200, `mock langsung #${i + 1}: ${directRes.status}`);
+        direct.push(performance.now() - t0);
+
+        const t1 = performance.now();
+        const res = await fetch(`${BASE}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${ROUTER_KEY}` },
+          body: JSON.stringify({ model: 'f24-p/m1', messages: [{ role: 'user', content: 'ping-router' }] }),
+        });
+        const raw = await res.text();
+        expect(res.status === 200, `router #${i + 1}: ${res.status} ${raw.slice(0, 160)}`);
+        routed.push(performance.now() - t1);
+      }
+      const overhead = routed.map((v, i) => Math.max(0, v - direct[i]));
+      const p95 = (arr) => {
+        const sorted = arr.slice().sort((a, b) => a - b);
+        return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)];
+      };
+      const p95Routed = p95(routed);
+      const p95Direct = p95(direct);
+      const p95Overhead = p95(overhead);
+      expect(routed.length === 20 && direct.length === 20, 'jumlah sampel bukan 20');
+      expect(p95Overhead < 150, `p95 overhead=${p95Overhead.toFixed(1)}ms (harus < 150ms)`);
+      return `sampel=20 p95_overhead=${p95Overhead.toFixed(1)}ms p95_router=${p95Routed.toFixed(1)}ms p95_mock=${p95Direct.toFixed(1)}ms <150=true`;
+    });
+
+    await check('F24 (d) p95 GET /monitor < 500 ms dari 20 sampel (dengan cookie sesi)', async () => {
+      expect(typeof f12.sessionPair === 'string' && f12.sessionPair.length > 0, 'cookie sesi F12 tidak tersedia');
+      const warm = await fetch(`${BASE}/monitor`, { headers: { cookie: f12.sessionPair } });
+      expect(warm.status === 200, `warmup /monitor: ${warm.status}`);
+      await warm.text();
+      const samples = [];
+      let okCount = 0;
+      for (let i = 0; i < 20; i += 1) {
+        const t0 = performance.now();
+        const res = await fetch(`${BASE}/monitor`, { headers: { cookie: f12.sessionPair } });
+        const html = await res.text();
+        samples.push(performance.now() - t0);
+        if (res.status === 200 && html.includes('aliasfarm monitor') && html.includes("EventSource('/api/stream')")) okCount += 1;
+      }
+      expect(okCount === 20, `respons /monitor valid=${okCount}/20`);
+      const sorted = samples.slice().sort((a, b) => a - b);
+      const p95 = sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)];
+      expect(p95 < 500, `p95 /monitor=${p95.toFixed(1)}ms (harus < 500ms)`);
+      return `sampel=20 ok=${okCount} p95=${p95.toFixed(1)}ms max=${sorted[sorted.length - 1].toFixed(1)}ms <500=true`;
+    });
+
+    await check('F24 (e) metode salah pada rute ada -> 405 METHOD_NOT_ALLOWED + Allow terurut; path tak dikenal tetap 404', async () => {
+      const cases = [
+        ['POST', '/api/health', 'GET, HEAD'],
+        ['POST', '/v1/models', 'GET, HEAD'],
+        ['DELETE', '/api/providers', 'GET, HEAD, POST'],
+        ['PUT', '/api/providers/f24-p', 'GET, HEAD, PATCH, DELETE'],
+        ['POST', '/monitor', 'GET, HEAD'],
+        ['GET', '/v1/chat/completions', 'POST'],
+      ];
+      const detail = [];
+      for (const [method, path, allow] of cases) {
+        const res = await fetch(`${BASE}${path}`, { method });
+        const out = await f24ExpectEnvelope(res, 405, 'METHOD_NOT_ALLOWED', `${method} ${path}`);
+        expect(out.allow === allow, `${method} ${path}: Allow="${out.allow}" harusnya "${allow}"`);
+        expect(
+          out.body.detail && out.body.detail.method === method && Array.isArray(out.body.detail.allow),
+          `${method} ${path}: detail tidak lengkap: ${out.raw.slice(0, 160)}`,
+        );
+        expect(out.body.detail.allow.join(', ') === allow, `${method} ${path}: detail.allow beda`);
+        detail.push(`${method} ${path}->405 Allow=${out.allow}`);
+      }
+      // HEAD mengikuti GET: bukan 405.
+      const head = await fetch(`${BASE}/api/health`, { method: 'HEAD' });
+      expect(head.status === 200, `HEAD /api/health: ${head.status}`);
+      // Path tidak dikenal tidak boleh menjadi 405, harus 404 envelope.
+      const unknownNoAuth = await fetch(`${BASE}/tidak-ada-f24`, { method: 'POST' });
+      await f24ExpectEnvelope(unknownNoAuth, 404, 'NOT_FOUND', 'POST /tidak-ada-f24');
+      const unknownApi = await fetch(`${BASE}/api/tidak-ada-f24`, { headers: authHeaders() });
+      await f24ExpectEnvelope(unknownApi, 404, 'NOT_FOUND', 'GET /api/tidak-ada-f24');
+      return `${detail.join('; ')}; HEAD=200; unknown=404`;
+    });
+
+    await check('F24 (f) sapu envelope gulungan error: bentuk, code enum tertutup, tanpa stack, header keamanan ada', async () => {
+      const bigPayload = JSON.stringify({
+        alias: 'f24-big@f24.test',
+        provider_slug: 'f24-p',
+        email: 'f24-big@f24.test',
+        pad: 'x'.repeat(1024 * 1024 + 128),
+      });
+      const scenarios = [];
+      scenarios.push(['404 root GET', await fetch(`${BASE}/tidak-ada-envelope`), 404, 'NOT_FOUND']);
+      scenarios.push(['404 root POST', await fetch(`${BASE}/tidak-ada-envelope`, { method: 'POST' }), 404, 'NOT_FOUND']);
+      scenarios.push(['401 tanpa key', await fetch(`${BASE}/api/providers`), 401, 'UNAUTHORIZED']);
+      scenarios.push(['405 POST health', await fetch(`${BASE}/api/health`, { method: 'POST' }), 405, 'METHOD_NOT_ALLOWED']);
+      scenarios.push([
+        '422 slug invalid',
+        await fetch(`${BASE}/api/providers`, {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: JSON.stringify({ slug: 'BAD SLUG!', name: 'x' }),
+        }),
+        422,
+        'VALIDATION',
+      ]);
+      scenarios.push([
+        '409 provider duplikat',
+        await fetch(`${BASE}/api/providers`, {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: JSON.stringify({ slug: 'f24-p', name: 'duplikat' }),
+        }),
+        409,
+        'CONFLICT',
+      ]);
+      scenarios.push([
+        '413 body > 1 MB',
+        await fetch(`${BASE}/api/accounts`, {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: bigPayload,
+        }),
+        413,
+        'PAYLOAD_TOO_LARGE',
+      ]);
+      scenarios.push([
+        '500 internal',
+        await fetch(`${BASE}/api/internal/probe-500`, {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: '{}',
+        }),
+        500,
+        'INTERNAL',
+      ]);
+      scenarios.push([
+        '422 JSON rusak',
+        await fetch(`${BASE}/api/providers`, {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: '{bad',
+        }),
+        422,
+        'VALIDATION',
+      ]);
+      scenarios.push([
+        '422 tipe salah',
+        await fetch(`${BASE}/api/providers`, {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: JSON.stringify({ slug: 'f24-salah', name: 123 }),
+        }),
+        422,
+        'VALIDATION',
+      ]);
+      const seenCodes = new Set();
+      for (const [label, res, expectedStatus, expectedCode] of scenarios) {
+        const out = await f24ExpectEnvelope(res, expectedStatus, expectedCode, label);
+        seenCodes.add(out.body.code);
+        if (label === '500 internal') {
+          expect(!out.raw.includes('ALIASFARM_INTERNAL_BOOM'), 'pesan internal bocor');
+          expect(!out.raw.includes('InternalSecretError'), 'nama error internal bocor');
+          expect(!out.raw.includes('admin.ts'), 'lokasi source internal bocor');
+          expect(out.body.detail === undefined, '500 internal memiliki detail');
+        }
+        if (label === '405 POST health') {
+          expect(out.allow === 'GET, HEAD', `Allow 405 di envelope sweep="${out.allow}"`);
+        }
+        if (label === '413 body > 1 MB') {
+          expect(out.body.code === 'PAYLOAD_TOO_LARGE', '413 code salah');
+        }
+      }
+      expect(seenCodes.size >= 6, `ragam code hanya ${seenCodes.size}`);
+      return `skenario=${scenarios.length} code=${[...seenCodes].sort().join(',')} tanpa_stack=true header_keamanan=ok`;
+    });
+
+    await check('F24 (g) XSS provider name/notes: JSON mentah aman, /monitor tidak memuat payload, CSP + DOM API aman', async () => {
+      const xssName = "<script>alert('f24x')</script><img src=x onerror=alert(1)>";
+      const xssNotes = "<svg onload=alert('f24n')></svg><script>alert('f24note')</script>";
+      const created = await postJson('/api/providers', { slug: 'f24-xss', name: xssName, notes: xssNotes });
+      expect(created.status === 201, `buat provider f24-xss: ${created.status} ${created.raw.slice(0, 200)}`);
+      const gotRes = await fetch(`${BASE}/api/providers/f24-xss`, { headers: authHeaders() });
+      expect(gotRes.status === 200, `GET provider f24-xss: ${gotRes.status}`);
+      expect((gotRes.headers.get('content-type') || '').includes('application/json'), 'provider bukan JSON');
+      expect(gotRes.headers.get('x-content-type-options') === 'nosniff', 'nosniff tidak ada di provider JSON');
+      const got = parseJson(await gotRes.text());
+      expect(got?.provider?.name === xssName && got?.provider?.notes === xssNotes, 'name/notes tidak tersimpan mentah');
+      const list = await getJson('/api/providers');
+      const listed = (list.body?.providers ?? []).find((p) => p.slug === 'f24-xss');
+      expect(listed?.name === xssName && listed?.notes === xssNotes, 'list provider tidak memuat mentah');
+      const monitorRes = await fetch(`${BASE}/monitor`, { headers: { cookie: f12.sessionPair } });
+      const monitorHtml = await monitorRes.text();
+      expect(monitorRes.status === 200, `GET /monitor: ${monitorRes.status}`);
+      for (const needle of ["<script>alert('f24x')</script>", "onerror=alert(1)", "alert('f24n')", "alert('f24note')"]) {
+        expect(!monitorHtml.includes(needle), `/monitor memuat payload XSS: ${needle}`);
+      }
+      const headerProblems = f24SecurityHeaderProblems(monitorRes);
+      expect(headerProblems.length === 0, `/monitor header keamanan hilang: ${headerProblems.join(',')}`);
+      const loginRes = await fetch(`${BASE}/login`);
+      const loginHtml = await loginRes.text();
+      expect(loginRes.status === 200 && loginHtml.includes('login-form'), `GET /login: ${loginRes.status}`);
+      const loginProblems = f24SecurityHeaderProblems(loginRes);
+      expect(loginProblems.length === 0, `/login header keamanan hilang: ${loginProblems.join(',')}`);
+      const overviewRes = await fetch(`${BASE}/api/dashboard/overview`, { headers: { cookie: f12.sessionPair } });
+      const overviewRaw = await overviewRes.text();
+      expect(overviewRes.status === 200, `overview dashboard: ${overviewRes.status}`);
+      expect(!overviewRaw.includes("alert('f24x')") && !overviewRaw.includes('onerror=alert(1)'), 'overview memuat payload XSS');
+      const pageSource = readFileSync(join(ROOT, 'src', 'http', 'dashboard-page.ts'), 'utf8');
+      const dangerous = ['innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'eval(', 'new Function', 'srcdoc'];
+      const foundDangerous = dangerous.filter((token) => pageSource.includes(token));
+      expect(foundDangerous.length === 0, `dashboard-page.ts memakai API berbahaya: ${foundDangerous.join(',')}`);
+      expect(pageSource.includes('textContent') && pageSource.includes('createElement'), 'dashboard-page.ts tidak memakai DOM API aman');
+      return `name_mentah_json=true monitor_payload_absent=true csp=ok header_error=ok dashboard_dom_bersih=true`;
+    });
+
+    await check('F24 (h) SQLi provider_slug + alias berkutip ditolak 422; data tidak berubah; alias valid 201', async () => {
+      const countSnapshot = () => ({
+        providers: Number(allSql('SELECT COUNT(*) AS n FROM providers')[0].n),
+        accounts: Number(allSql('SELECT COUNT(*) AS n FROM accounts')[0].n),
+        adapters: Number(allSql('SELECT COUNT(*) AS n FROM adapters')[0].n),
+        model_map: Number(allSql('SELECT COUNT(*) AS n FROM model_map')[0].n),
+        aliases: Number(allSql('SELECT COUNT(*) AS n FROM aliases')[0].n),
+      });
+      const before = countSnapshot();
+      const sqli = "' OR 1=1 --";
+      const enc = encodeURIComponent(sqli);
+      const checks = [];
+      const expectFieldError = async (label, res) => {
+        await f24ExpectEnvelope(res, 422, 'VALIDATION', label);
+        return label;
+      };
+      checks.push(await expectFieldError('GET provider slug SQLi', await fetch(`${BASE}/api/providers/${enc}`, { headers: authHeaders() })));
+      checks.push(await expectFieldError('PATCH provider slug SQLi', await fetch(`${BASE}/api/providers/${enc}`, {
+        method: 'PATCH',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ name: 'pwn' }),
+      })));
+      checks.push(await expectFieldError('DELETE provider slug SQLi', await fetch(`${BASE}/api/providers/${enc}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      })));
+      checks.push(await expectFieldError('POST accounts provider_slug SQLi', await postJson('/api/accounts', {
+        alias: 'f24-sqli@f24.test',
+        provider_slug: sqli,
+        email: 'f24-sqli@f24.test',
+      })));
+      checks.push(await expectFieldError('POST adapters provider_slug SQLi', await postJson('/api/adapters', {
+        provider_slug: sqli,
+        base_url: F6_MOCK_BASE,
+        auth_style: 'none',
+        timeout_ms: 5000,
+      })));
+      checks.push(await expectFieldError('POST adapters slug SQLi test', await postJson(`/api/adapters/${enc}/test`, {})));
+      checks.push(await expectFieldError('GET adapters slug SQLi', await getJson(`/api/adapters/${enc}`)));
+      checks.push(await expectFieldError('POST circuits slug SQLi reset', await postJson(`/api/circuits/${enc}/reset`, {})));
+      checks.push(await expectFieldError('PATCH model_map provider SQLi', await patchJson(`/api/model_map/${enc}/m1`, { enabled: true })));
+      checks.push(await expectFieldError('POST model_map provider_slug SQLi', await postJson('/api/model_map', {
+        alias: 'f24-p/m1',
+        provider_slug: sqli,
+        upstream_model: 'mock-x',
+      })));
+      checks.push(await expectFieldError('POST model_map alias berkutip', await postJson('/api/model_map', {
+        alias: "f24-p/m'1",
+        provider_slug: 'f24-p',
+        upstream_model: 'mock-x',
+      })));
+      checks.push(await expectFieldError('POST alias berkutip', await postJson('/api/alias', {
+        provider: 'f24-p',
+        alias: "f24' OR '1'='1@f24.test",
+      })));
+      checks.push(await expectFieldError('POST alias kutip lokal', await postJson('/api/alias', {
+        provider: 'f24-p',
+        alias: "f24-ok'@f24.test",
+      })));
+      // Provider SQLi di endpoint alias: parameterized -> 404, bukan 500/200.
+      const aliasBadProv = await postJson('/api/alias', { provider: sqli });
+      await f24ExpectEnvelope(aliasBadProv, 404, 'NOT_FOUND', 'POST alias provider SQLi');
+      checks.push('POST alias provider SQLi->404');
+      const afterBad = countSnapshot();
+      expect(JSON.stringify(afterBad) === JSON.stringify(before), `data berubah oleh input berbahaya: ${JSON.stringify(before)} -> ${JSON.stringify(afterBad)}`);
+      // Alias valid dengan domain sehat harus tetap bisa dibuat.
+      const valid = await postJson('/api/alias', { provider: 'f24-p', alias: 'f24-ok@f24.test' });
+      expect(valid.status === 201, `alias valid: ${valid.status} ${valid.raw.slice(0, 200)}`);
+      expect(valid.body?.alias === 'f24-ok@f24.test', `alias valid salah: ${valid.raw.slice(0, 200)}`);
+      f24.alias = valid.body;
+      const dup = await postJson('/api/alias', { provider: 'f24-p', alias: 'f24-ok@f24.test' });
+      await f24ExpectEnvelope(dup, 409, 'CONFLICT', 'alias duplikat');
+      const afterValid = countSnapshot();
+      expect(afterValid.aliases === before.aliases + 1, `jumlah alias ${before.aliases} -> ${afterValid.aliases} (harus +1)`);
+      expect(afterValid.providers === before.providers && afterValid.accounts === before.accounts, 'providers/accounts berubah setelah alias valid');
+      return `ditolak_422=${checks.length - 1} provider_sqli_404=1 data_tetap=true alias_valid=201 alias_dup=409`;
+    });
+
+    await check('F24 (i) semua timestamp UTC: normalisasi zona waktu, stempel waktu API/DB, audit tanpa fungsi waktu lokal', async () => {
+      const utcFmt = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+      const now = Date.now();
+      const withinTolerance = (value) => {
+        if (typeof value !== 'string' || !utcFmt.test(value)) return false;
+        const ms = Date.parse(`${value.replace(' ', 'T')}Z`);
+        return Number.isFinite(ms) && Math.abs(now - ms) < 120000;
+      };
+      const domRes = await getJson('/api/domains');
+      const dom = (domRes.body?.domains ?? []).find((d) => d.domain === 'f24.test');
+      expect(Boolean(dom), 'domain f24.test tidak ditemukan');
+      expect(withinTolerance(dom.added_at), `domains.added_at bukan UTC terkini: ${dom.added_at}`);
+      expect(withinTolerance(dom.last_ok), `domains.last_ok bukan UTC terkini: ${dom.last_ok}`);
+      const accRes = await getJson(`/api/accounts/${f24.ids[0]}`);
+      const acc = accRes.body?.account;
+      expect(Boolean(acc), 'akun f24 tidak ditemukan');
+      expect(withinTolerance(acc.created_at), `accounts.created_at bukan UTC terkini: ${acc.created_at}`);
+      const reqRow = allSql("SELECT ts FROM requests WHERE provider_slug = 'f24-p' ORDER BY rowid DESC LIMIT 1")[0];
+      expect(Boolean(reqRow), 'tidak ada baris requests f24-p');
+      expect(withinTolerance(reqRow.ts), `requests.ts bukan UTC terkini: ${reqRow.ts}`);
+      const evRow = allSql("SELECT created_at FROM events ORDER BY rowid DESC LIMIT 1")[0];
+      expect(Boolean(evRow), 'tabel events kosong');
+      expect(withinTolerance(evRow.created_at), `events.created_at bukan UTC terkini: ${evRow.created_at}`);
+      // Normalisasi input berzona waktu (+07:00 dan -05:00).
+      const rv1 = await patchJson('/api/providers/f24-p', { reviewed_at: '2026-01-01T07:00:00+07:00' });
+      expect(rv1.status === 200 && rv1.body?.provider?.reviewed_at === '2026-01-01 00:00:00',
+        `normalisasi +07:00: ${rv1.status} ${rv1.raw.slice(0, 160)}`);
+      const rv2 = await patchJson('/api/providers/f24-p', { reviewed_at: '2025-12-31T19:00:00-05:00' });
+      expect(rv2.status === 200 && rv2.body?.provider?.reviewed_at === '2026-01-01 00:00:00',
+        `normalisasi -05:00: ${rv2.status} ${rv2.raw.slice(0, 160)}`);
+      const rvBad = await patchJson('/api/providers/f24-p', { reviewed_at: '01-01-2026' });
+      await f24ExpectEnvelope(rvBad, 422, 'VALIDATION', 'reviewed_at invalid');
+      // Normalisasi retired_at domain lalu kembalikan null.
+      const dr1 = await patchJson('/api/domains/f24.test', { retired_at: '2026-01-01T07:00:00+07:00' });
+      expect(dr1.status === 200 && dr1.body?.domain?.retired_at === '2026-01-01 00:00:00',
+        `normalisasi retired_at: ${dr1.status} ${dr1.raw.slice(0, 160)}`);
+      const drBad = await patchJson('/api/domains/f24.test', { retired_at: 'bukan-tanggal' });
+      await f24ExpectEnvelope(drBad, 422, 'VALIDATION', 'retired_at invalid');
+      const drNull = await patchJson('/api/domains/f24.test', { retired_at: null });
+      expect(drNull.status === 200 && drNull.body?.domain?.retired_at === null, `restore retired_at null: ${drNull.status} ${drNull.raw.slice(0, 160)}`);
+      await patchJson('/api/providers/f24-p', { reviewed_at: null });
+      markHealthy(['f24.test']);
+      // Alias expires_at (provider window_days=30) berformat UTC dan di masa depan.
+      expect(f24.alias && utcFmt.test(f24.alias.expires_at ?? ''), `alias.expires_at bukan format UTC: ${f24.alias?.expires_at}`);
+      const expMs = Date.parse(`${f24.alias.expires_at.replace(' ', 'T')}Z`);
+      expect(Number.isFinite(expMs) && expMs > now + 25 * 86400000, `alias.expires_at tidak di masa depan: ${f24.alias.expires_at}`);
+      // Overview: generated_at ISO UTC + tanggal token_daily terakhir = tanggal UTC hari ini.
+      const ovRes = await fetch(`${BASE}/api/dashboard/overview`, { headers: { cookie: f12.sessionPair } });
+      const ov = parseJson(await ovRes.text());
+      expect(ovRes.status === 200 && typeof ov?.generated_at === 'string' && ov.generated_at.endsWith('Z'), 'overview generated_at bukan ISO UTC');
+      expect(Math.abs(Date.now() - Date.parse(ov.generated_at)) < 120000, `overview generated_at basi: ${ov.generated_at}`);
+      const utcToday = new Date().toISOString().slice(0, 10);
+      const lastDay = ov?.tokens_daily?.[ov.tokens_daily.length - 1]?.date;
+      expect(lastDay === utcToday, `tokens_daily terakhir=${lastDay} != UTC hari ini=${utcToday}`);
+      // Audit sumber: tidak ada fungsi waktu lokal SQL di src/migrations/scripts.
+      const forbidden = 'local' + 'time';
+      const hits = [];
+      let scanned = 0;
+      const walk = (dir) => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) walk(full);
+          else if (/\.(ts|sql|mjs)$/.test(entry.name)) {
+            scanned += 1;
+            if (readFileSync(full, 'utf8').includes(forbidden)) hits.push(full);
+          }
+        }
+      };
+      for (const rel of ['src', 'migrations', 'scripts']) walk(join(ROOT, rel));
+      expect(scanned > 10, `file audit terlalu sedikit: ${scanned}`);
+      expect(hits.length === 0, `waktu lokal ditemukan di: ${hits.join(', ')}`);
+      return `utc_field=added_at,last_ok,created_at,ts,events.created_at,expires_at,generated_at +07/-05->UTC ok alias_exp=format_utc audit_files=${scanned} fungsi_waktu_lokal=0`;
+    });
+
+    await check('F24 (j) grep secret nyata: .dev.vars tidak tracked, wrangler bersih, nilai secret tidak bocor', async () => {
+      const { real, placeholders } = f24RealSecrets();
+      let tracked = [];
+      const gitExe = join(process.env.LOCALAPPDATA ?? '', 'Programs', 'MinGit', 'cmd', 'git.exe');
+      const gitBin = existsSync(gitExe) ? gitExe : 'git';
+      const ls = spawnSync(gitBin, ['ls-files'], { cwd: ROOT, encoding: 'utf8' });
+      if (ls.status === 0) {
+        tracked = ls.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      } else {
+        const skip = new Set(['.git', 'node_modules', '.wrangler', 'graphify-out']);
+        const walk = (dir, base) => {
+          for (const entry of readdirSync(dir, { withFileTypes: true })) {
+            if (skip.has(entry.name)) continue;
+            const full = join(dir, entry.name);
+            const rel = base ? `${base}/${entry.name}` : entry.name;
+            if (entry.isDirectory()) walk(full, rel);
+            else tracked.push(rel);
+          }
+        };
+        walk(ROOT, '');
+      }
+      expect(tracked.length > 20, `daftar file tracked kosong/terlalu sedikit: ${tracked.length}`);
+      expect(!tracked.includes('.dev.vars'), '.dev.vars ikut tracked!');
+      const gitignore = readFileSync(join(ROOT, '.gitignore'), 'utf8');
+      expect(gitignore.split(/\r?\n/).some((line) => line.trim() === '.dev.vars'), '.dev.vars tidak ada di .gitignore');
+      const wranglerText = readFileSync(join(ROOT, 'wrangler.jsonc'), 'utf8');
+      for (const key of [...f24SensitiveKeys, 'VAULT_KEYS']) {
+        expect(!new RegExp(`"${key}"\\s*:`).test(wranglerText), `wrangler.jsonc memuat binding ${key}`);
+      }
+      const secretHits = [];
+      const patternHits = [];
+      const patterns = [
+        ['github_pat', /github_pat_[A-Za-z0-9_]{20,}/],
+        ['ghp', /ghp_[A-Za-z0-9]{20,}/],
+        ['openai_sk', /sk-[A-Za-z0-9]{20,}/],
+        ['aws_akia', /AKIA[0-9A-Z]{16}/],
+        ['slack', /xox[baprs]-[A-Za-z0-9-]{10,}/],
+        ['private_key', /-----BEGIN (?:RSA |EC )?PRIVATE KEY-----/],
+      ];
+      for (const rel of tracked) {
+        const full = join(ROOT, rel);
+        if (!existsSync(full)) continue;
+        const text = readFileSync(full, 'utf8');
+        for (const item of real) {
+          if (wranglerText.includes(item.value)) secretHits.push(`wrangler.jsonc:${item.key}`);
+          if (text.includes(item.value)) secretHits.push(`${rel}:${item.key}`);
+        }
+        for (const [name, re] of patterns) {
+          if (re.test(text)) patternHits.push(`${rel}:${name}`);
+        }
+      }
+      expect(secretHits.length === 0, `secret nyata bocor: ${secretHits.slice(0, 5).join(', ')}`);
+      expect(patternHits.length === 0, `pola secret nyata ditemukan: ${patternHits.slice(0, 5).join(', ')}`);
+      return `real_secrets=${real.length} placeholder_only=${placeholders} tracked_files=${tracked.length} secret_hits=0 pattern_hits=0 dev_vars_tracked=false wrangler_bersih=true`;
+    });
+
+    await check('F24 rate limit admin: burst IP -> 429 BUDGET + Retry-After; IP lain 200; tanpa key 401; rute lain tidak kena', async () => {
+      const ipA = '203.0.113.77';
+      const ipB = '203.0.113.78';
+      const ipC = '203.0.113.79';
+      const total = 200;
+      const burst = await Promise.all(
+        Array.from({ length: total }, async () => {
+          const res = await fetch(`${BASE}/api/providers`, {
+            headers: authHeaders({ 'cf-connecting-ip': ipA }),
+          });
+          const raw = await res.text();
+          return {
+            status: res.status,
+            raw,
+            limit: res.headers.get('x-ratelimit-limit'),
+            remaining: res.headers.get('x-ratelimit-remaining'),
+            retry: res.headers.get('retry-after'),
+          };
+        }),
+      );
+      const allowed = burst.filter((r) => r.status === 200);
+      const denied = burst.filter((r) => r.status === 429);
+      const other = burst.filter((r) => r.status !== 200 && r.status !== 429);
+      expect(other.length === 0, `status tak terduga: ${[...new Set(other.map((r) => r.status))].join(',')}`);
+      expect(denied.length >= 1, `tidak ada 429 dari ${total} burst (allowed=${allowed.length})`);
+      expect(allowed.length >= 120, `allowed=${allowed.length} < 120`);
+      for (const r of denied) {
+        const body = parseJson(r.raw);
+        expect(body?.error === true && body?.code === 'BUDGET', `429 body: ${r.raw.slice(0, 160)}`);
+        expect(body?.detail?.reason === 'admin_rate_limit', `429 detail.reason: ${r.raw.slice(0, 160)}`);
+        expect(Number(body?.detail?.retry_after) >= 1, `429 retry_after: ${r.raw.slice(0, 160)}`);
+        expect(r.retry === String(body.detail.retry_after), `header Retry-After=${r.retry} beda dengan body`);
+        expect(r.limit === '120' && r.remaining === '0', `header rate limit 429: limit=${r.limit} remaining=${r.remaining}`);
+      }
+      for (const r of allowed) {
+        expect(r.limit === '120', `header limit respons normal="${r.limit}"`);
+        expect(/^\d+$/.test(r.remaining ?? ''), `header remaining respons normal="${r.remaining}"`);
+      }
+      // IP lain pada bucket baru tetap 200.
+      const otherIp = await fetch(`${BASE}/api/providers`, { headers: authHeaders({ 'cf-connecting-ip': ipB }) });
+      await otherIp.text();
+      expect(otherIp.status === 200, `IP lain ${ipB}: ${otherIp.status}`);
+      expect(otherIp.headers.get('x-ratelimit-limit') === '120' && otherIp.headers.get('x-ratelimit-remaining') === '119',
+        `header IP lain: limit=${otherIp.headers.get('x-ratelimit-limit')} remaining=${otherIp.headers.get('x-ratelimit-remaining')}`);
+      // Tanpa kunci di IP baru: rate limit lolos lalu auth 401 (bukan 429).
+      const noKeyRes = await fetch(`${BASE}/api/providers`, { headers: { 'cf-connecting-ip': ipC } });
+      await f24ExpectEnvelope(noKeyRes, 401, 'UNAUTHORIZED', 'rate limit lalu auth tanpa key');
+      expect(noKeyRes.headers.get('x-ratelimit-limit') === '120', 'header rate limit tidak ada pada 401');
+      // Rute non-admin tidak terkena bucket admin yang sudah habis (IP A).
+      const healthRes = await fetch(`${BASE}/api/health`, { headers: { 'cf-connecting-ip': ipA } });
+      await healthRes.text();
+      expect(healthRes.status === 200, `/api/health kena rate limit: ${healthRes.status}`);
+      const modelsRes = await fetch(`${BASE}/v1/models`, {
+        headers: { authorization: `Bearer ${ROUTER_KEY}`, 'cf-connecting-ip': ipA },
+      });
+      await modelsRes.text();
+      expect(modelsRes.status === 200, `/v1/models kena rate limit admin: ${modelsRes.status}`);
+      const dashRes = await fetch(`${BASE}/api/dashboard/overview`, { headers: { cookie: f12.sessionPair, 'cf-connecting-ip': ipA } });
+      await dashRes.text();
+      expect(dashRes.status === 200, `/api/dashboard/* kena rate limit admin: ${dashRes.status}`);
+      return `burst=${total} 200=${allowed.length} 429=${denied.length} limit=120 refill=20/s ip_lain=200 tanpa_key=401 health/v1/dashboard=200`;
+    });
+
+    await check('F24 redaksi log: unit-log 5 kasus + log runtime tanpa secret nyata', async () => {
+      const unit = spawnSync(process.execPath, [join(ROOT, 'scripts', 'unit-log.mjs')], { encoding: 'utf8' });
+      const out = `${unit.stdout || ''}${unit.stderr || ''}`;
+      expect(unit.status === 0, `unit-log exit=${unit.status}:\n${out}`);
+      const passCount = (out.match(/^PASS \[unit\]/gm) || []).length;
+      expect(passCount === 5, `unit-log pass=${passCount} (harus 5):\n${out}`);
+      const summary = out.split('\n').find((line) => line.startsWith('unit-log:')) || '';
+      const text = log.join('');
+      expect(text.length > 0, 'log runtime kosong');
+      const { real } = f24RealSecrets();
+      const leaked = real.filter((item) => text.includes(item.value)).map((item) => item.key);
+      expect(leaked.length === 0, `secret nyata bocor di log runtime: ${leaked.join(',')}`);
+      return `${summary} log_len=${text.length} real_secret_leaks=0`;
+    });
+
+    await check('F24 (k) events cap 100.000: prune baris tertua + event ringkasan events.pruned', async () => {
+      const accA = await postJson('/api/accounts', {
+        alias: 'f24-cap1@f24.test',
+        provider_slug: 'f24-p',
+        email: 'f24-cap1@f24.test',
+        state: 'active',
+        health: 'ok',
+      });
+      expect(accA.status === 201, `buat akun cap1: ${accA.status} ${accA.raw.slice(0, 160)}`);
+      const accB = await postJson('/api/accounts', {
+        alias: 'f24-cap2@f24.test',
+        provider_slug: 'f24-p',
+        email: 'f24-cap2@f24.test',
+        state: 'active',
+        health: 'ok',
+      });
+      expect(accB.status === 201, `buat akun cap2: ${accB.status} ${accB.raw.slice(0, 160)}`);
+      const idA = accA.body.account.id;
+      const idB = accB.body.account.id;
+      let added = 0;
+      let oldCount = 0;
+      try {
+        const { db } = openLocalDatabase(ROOT);
+        try {
+          const current = Number(db.prepare('SELECT COUNT(*) AS n FROM events').get().n);
+          oldCount = current;
+          added = 100000 - current + 5;
+          expect(added > 0, `tabel events sudah melebihi cap: current=${current}`);
+          db.exec('BEGIN');
+          db.prepare(
+            `WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?)
+             INSERT INTO events (kind, ref, body)
+             SELECT 'f24.bulk', 'f24-bulk-' || x, NULL FROM seq`,
+          ).run(added);
+          db.exec('COMMIT');
+          const afterFill = Number(db.prepare('SELECT COUNT(*) AS n FROM events').get().n);
+          expect(afterFill === 100005, `jumlah setelah isi bulk=${afterFill} (harus 100005)`);
+        } finally {
+          db.close();
+        }
+        const tr1 = await postJson(`/api/accounts/${idA}/transition`, { to: 'cooling', reason: 'f24-ev-1' });
+        expect(tr1.status === 200, `transisi cap1: ${tr1.status} ${tr1.raw.slice(0, 160)}`);
+        const count1 = Number(allSql('SELECT COUNT(*) AS n FROM events')[0].n);
+        expect(count1 === 100000, `jumlah events setelah prune pertama=${count1} (harus 100000)`);
+        const s1Row = allSql("SELECT body, created_at FROM events WHERE kind = 'events.pruned' ORDER BY rowid DESC LIMIT 1")[0];
+        expect(Boolean(s1Row), 'event events.pruned tidak ditemukan');
+        const s1 = parseJson(s1Row.body);
+        const expectedDeleted1 = (100005 + 1) - 100000 + 1;
+        expect(s1 && s1.cap === 100000 && s1.deleted === expectedDeleted1 && s1.kept === 99999 && s1.trigger === 'state.changed',
+          `ringkasan prune pertama: ${s1Row.body}`);
+        expect(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s1Row.created_at ?? ''), `created_at events.pruned bukan UTC: ${s1Row.created_at}`);
+        // Event kedua: 100000 -> 100001 -> hapus 2 baris tertua + ringkasan baru.
+        const tr2 = await postJson(`/api/accounts/${idB}/transition`, { to: 'cooling', reason: 'f24-ev-2' });
+        expect(tr2.status === 200, `transisi cap2: ${tr2.status} ${tr2.raw.slice(0, 160)}`);
+        const count2 = Number(allSql('SELECT COUNT(*) AS n FROM events')[0].n);
+        expect(count2 === 100000, `jumlah events setelah prune kedua=${count2} (harus 100000)`);
+        const s2Row = allSql("SELECT body FROM events WHERE kind = 'events.pruned' ORDER BY rowid DESC LIMIT 1")[0];
+        const s2 = parseJson(s2Row.body);
+        expect(s2 && s2.cap === 100000 && s2.deleted === 2 && s2.kept === 99999 && s2.trigger === 'state.changed',
+          `ringkasan prune kedua: ${s2Row.body}`);
+        const bulkLeft = Number(allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'f24.bulk'")[0].n);
+        // Baris tertua (event lama sebelum bulk) dihapus lebih dulu; hitung sisa bulk secara eksak.
+        const oldLeft1 = Math.max(0, oldCount - expectedDeleted1);
+        const bulkDeleted1 = expectedDeleted1 - Math.min(oldCount, expectedDeleted1);
+        const oldLeft2 = Math.max(0, oldLeft1 - 2);
+        const bulkDeleted2 = 2 - Math.min(oldLeft1, 2);
+        const expectedBulkLeft = added - bulkDeleted1 - bulkDeleted2;
+        expect(oldLeft2 === Math.max(0, oldCount - expectedDeleted1 - 2), 'perhitungan sisa event lama tidak konsisten');
+        expect(bulkLeft === expectedBulkLeft, `sisa bulk=${bulkLeft} tidak sesuai (harus ${expectedBulkLeft})`);
+        return `sebelum_isi=${100000 - added + 5} bulk=${added} prune1_deleted=${s1.deleted} prune1_kept=${s1.kept} count1=${count1} prune2_deleted=${s2.deleted} count2=${count2} ringkasan=events.pruned`;
+      } finally {
+        runSql("DELETE FROM events WHERE kind = 'f24.bulk'");
+        runSql("DELETE FROM events WHERE kind = 'events.pruned'");
+      }
+    });
+  } finally {
+    runSql("UPDATE settings SET value = '0' WHERE key IN ('router_enabled', 'maintenance', 'purge_enabled')");
+  }
+
   stopMock(mockChild);
 
   // Server F10/F11/F12 sudah selesai dipakai; matikan sebelum akses DB (purgeFixtures)
@@ -6161,7 +7020,7 @@ try {
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 
-console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10 + Fase 11 + Fase 12 + Fase 13 + Fase 14 + Fase 15 + Fase 16 + Fase 17 + Fase 18 + Fase 19 + Fase 20 + Fase 21) =====');
+console.log('===== SMOKE aliasfarm (Fase 0 + Fase 2 + Fase 3 + Fase 4 + Fase 5 + Fase 6 + Fase 7 + Fase 8 + Fase 9 + Fase 10 + Fase 11 + Fase 12 + Fase 13 + Fase 14 + Fase 15 + Fase 16 + Fase 17 + Fase 18 + Fase 19 + Fase 20 + Fase 21 + Fase 24) =====');
 for (const [index, result] of results.entries()) {
   console.log(`${result.ok ? 'PASS' : 'FAIL'} [${index + 1}] ${result.name}`);
   console.log(`     -> ${String(result.detail).split('\n')[0]}`);

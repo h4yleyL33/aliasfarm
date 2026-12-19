@@ -2,24 +2,23 @@
 
 ## 1. Fase terakhir yang lulus
 
-- **Fase 23 — M22 runbook** lulus, di-commit dan di-push ke
+- **Fase 24 — hardening** lulus, di-commit dan di-push ke
   `https://github.com/h4yleyL33/aliasfarm` (`main`).
-- Hash commit terakhir: **`086d6f3`** (`docs(f23): catat hasil CI hijau (run 50446125959, job verify)`).
-  Rangkaian Fase 23: `dc95bfb` (RUNBOOK 5 skenario, ONBOARDING, README, CI `.dev.vars`,
-  `[148]` retry), `0dfe7e7` (fix CI Node 22 + `engines.node >=22.19.0`), `086d6f3` (dokumentasi CI).
-- CI GitHub hijau: run `50446125959`, job `verify`, conclusion `success`.
 - Verifikasi lokal terakhir: `npm run db:reset:local` + `npm run verify` →
-  `RESET_EXIT=0 VERIFY_EXIT=0`, `----- 246 pass / 0 fail -----`,
+  `RESET_EXIT=0 VERIFY_EXIT=0`, `----- 260 pass / 0 fail -----`,
   `tabel_aplikasi=30 ... target=30 -> COCOK`, `SEMUA ASSERTION LULUS`.
-- Bukti mentah: `docs/acceptance/F23.md` (dan `docs/acceptance/F00.md`–`F22.md`).
+- Bukti mentah: `docs/acceptance/F24.md` (dan `docs/acceptance/F00.md`–`F23.md`).
+- Rangkaian Fase 23 (sebelumnya): `dc95bfb`, `0dfe7e7`, `086d6f3`; CI hijau
+  run `50446125959`, job `verify`, conclusion `success`.
 
-## 2. Fase 24 — sudah disetujui, belum dikerjakan
+## 2. Fase 24 — hardening (selesai)
 
-- **Fase 24 — hardening** sudah disetujui tetapi **belum dikerjakan** (tidak ada perubahan kode F24).
+- **Fase 24 — hardening** sudah dikerjakan: audit §33 satu per satu (9 larangan),
+  rate limit admin (`120`/`20` per detik per IP), redaksi log (`log.ts` + unit-log),
+  `events` cap 100.000 + event ringkasan `events.pruned`, envelope/405/keamanan
+  respons, normalisasi timestamp UTC, perbaikan akar `[148]` di `bodyGuard`.
 - Seluruh teks spec Fase 24 (verbatim, termasuk PRD §33 yang dirujuknya) ada di
   `docs/spec/F24.md`.
-- Ringkas spec: audit §33 satu per satu, rate limit admin, log redaksi;
-  acceptance = checklist §33 semua tercentang dengan bukti.
 - Acceptance Fase 24 lengkap: 11 item (a)–(k) di `docs/spec/F24.md`:
   (a) akar masalah [148] terminated, bukan retry; (b) 50 request paralel ke 3 akun, 0 5xx,
   inflight 0, tepat 50 baris requests; (c) p95 overhead router < 150 ms dari 20 sampel;
@@ -61,8 +60,9 @@
   purge salah hapus, provider ubah API), masing-masing 5 bagian.
 - `ONBOARDING.md` — 11 langkah onboarding provider baru (contoh provider `nimbus`).
 - `RESTORE.md` — prosedur restore D1/R2.
-- `docs/acceptance/` — bukti mentah tiap fase (`F00.md`–`F23.md`).
-- `docs/spec/F24.md` — spec Fase 24 verbatim (belum dikerjakan).
+- `docs/acceptance/` — bukti mentah tiap fase (`F00.md`–`F24.md`), termasuk
+  `F24-pra.md` (pemeriksaan global pra-fase).
+- `docs/spec/F24.md` — spec Fase 24 verbatim (sudah dikerjakan).
 - `docs/HANDOVER.md` — berkas ini.
 - `.githooks/pre-push` — hook lokal: `npm run verify || exit 1` sebelum push
   (`core.hooksPath` = `.githooks`).

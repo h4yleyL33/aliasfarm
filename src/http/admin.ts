@@ -8,8 +8,9 @@ import {
   SESSION_COOKIE,
   verifySessionToken,
 } from '../lib/session.js';
-import { AppError } from '../lib/errors.js';
+import { AppError, errorEnvelope } from '../lib/errors.js';
 import { recordEvent } from '../lib/events.js';
+import { TokenBucketLimiter, clientIpFromHeaders } from '../lib/ratelimit.js';
 import {
   optionalBool,
   optionalEnum,
@@ -201,6 +202,33 @@ export type AppEnv = {
 export const admin = new Hono<AppEnv>();
 
 /**
+ * Fase 24: rate limit rute admin (token bucket per IP, in-memory per isolate).
+ * Dijalankan SEBELUM auth supaya burst request tanpa kredensial pun dibatasi.
+ * Habis -> 429 BUDGET (envelope sama) + header Retry-After.
+ */
+const ADMIN_RATE_LIMIT_CAPACITY = 120;
+const ADMIN_RATE_LIMIT_REFILL_PER_SECOND = 20;
+const adminRateLimiter = new TokenBucketLimiter(
+  ADMIN_RATE_LIMIT_CAPACITY,
+  ADMIN_RATE_LIMIT_REFILL_PER_SECOND,
+);
+
+admin.use('*', async (c, next) => {
+  const decision = adminRateLimiter.consume(clientIpFromHeaders(c.req.raw.headers));
+  c.header('X-RateLimit-Limit', String(decision.limit));
+  c.header('X-RateLimit-Remaining', String(decision.remaining));
+  if (!decision.allowed) {
+    c.header('Retry-After', String(decision.retryAfterSeconds));
+    const error = new AppError('BUDGET', {
+      reason: 'admin_rate_limit',
+      retry_after: decision.retryAfterSeconds,
+    });
+    return c.json(errorEnvelope(error), 429 as ContentfulStatusCode);
+  }
+  await next();
+});
+
+/**
  * Auth rute mesin: `x-api-key` atau Bearer, keduanya wajib cocok dengan
  * `API_KEY`. Cookie sesi ditolak (401) supaya automasi dan operator manusia
  * tidak tercampur.
@@ -254,11 +282,22 @@ function ensureUrl(field: string, value: string | null | undefined): void {
   if (!URL_RE.test(value)) throw new AppError('VALIDATION', { field });
 }
 
-function ensureDatetime(field: string, value: string | null | undefined): void {
-  if (value === null || value === undefined) return;
+const UTC_DESIGNATOR_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+/**
+ * Fase 24: timestamp yang dikirim operator dengan zona waktu dinormalisasi ke
+ * UTC (`YYYY-MM-DD HH:MM:SS`). String tanpa zona dianggap sudah UTC dan
+ * dipertahankan apa adanya (kompatibel fixture lama).
+ */
+function normalizeUtcDatetime(field: string, value: string | null | undefined): string | null | undefined {
+  if (value === null || value === undefined) return value;
   if (value.length === 0 || !DATETIME_RE.test(value)) {
     throw new AppError('VALIDATION', { field });
   }
+  if (!UTC_DESIGNATOR_RE.test(value)) return value;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) throw new AppError('VALIDATION', { field });
+  return new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
 }
 
 // ---------- Handler bersama: rute mesin & dashboard (Fase 12 closure) ----------
@@ -651,8 +690,7 @@ function readProviderPatch(body: Json, forCreate: boolean): ProviderPatch {
 
   if ('reviewed_at' in body) {
     const value = optionalString(body, 'reviewed_at', { max: 40 }) ?? null;
-    ensureDatetime('reviewed_at', value);
-    patch.reviewed_at = value;
+    patch.reviewed_at = normalizeUtcDatetime('reviewed_at', value) ?? null;
   }
   if ('notes' in body) patch.notes = optionalString(body, 'notes', { max: 2000 }) ?? null;
   return patch;
@@ -664,8 +702,14 @@ admin.get('/providers', async (c) => {
   return c.json({ providers, count: providers.length });
 });
 
+function readProviderSlugParam(c: Context<AppEnv>): string {
+  const slug = (c.req.param('slug') ?? '').toLowerCase();
+  if (!SLUG_RE.test(slug)) throw new AppError('VALIDATION', { field: 'slug' });
+  return slug;
+}
+
 admin.get('/providers/:slug', async (c) => {
-  const slug = c.req.param('slug');
+  const slug = readProviderSlugParam(c);
   const row = await getProvider(c.env.DB, slug);
   if (!row) throw new AppError('NOT_FOUND');
   const usage = await providerUsage(c.env.DB, slug);
@@ -686,7 +730,7 @@ admin.post('/providers', async (c) => {
 });
 
 admin.patch('/providers/:slug', async (c) => {
-  const slug = c.req.param('slug');
+  const slug = readProviderSlugParam(c);
   const existing = await getProvider(c.env.DB, slug);
   if (!existing) throw new AppError('NOT_FOUND');
   const patch = readProviderPatch(readJsonObject(c.get('bodyBytes')), false);
@@ -696,7 +740,7 @@ admin.patch('/providers/:slug', async (c) => {
 });
 
 admin.delete('/providers/:slug', async (c) => {
-  const slug = c.req.param('slug');
+  const slug = readProviderSlugParam(c);
   const existing = await getProvider(c.env.DB, slug);
   if (!existing) throw new AppError('NOT_FOUND');
   await deleteProvider(c.env.DB, slug);
@@ -733,8 +777,7 @@ admin.patch('/domains/:id', async (c) => {
   if (role !== undefined) patch.role = role;
   if ('retired_at' in body) {
     const value = optionalString(body, 'retired_at', { max: 40 }) ?? null;
-    ensureDatetime('retired_at', value);
-    patch.retired_at = value;
+    patch.retired_at = normalizeUtcDatetime('retired_at', value) ?? null;
   }
   const row = await updateDomain(c.env.DB, domain, patch);
   if (!row) throw new AppError('NOT_FOUND');

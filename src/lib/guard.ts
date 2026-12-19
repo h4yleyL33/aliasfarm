@@ -10,6 +10,11 @@ export const MAX_BODY_BYTES = 1024 * 1024;
  * - body tanpa content-length dibaca bertahap dan dibatalkan begitu lewat batas
  * - byte body yang sudah dibaca disimpan di context (`bodyBytes`) supaya handler
  *   tidak perlu membaca stream dua kali
+ *
+ * Fase 24 (akar masalah [148]): bila body chunked melewati batas, sisa stream
+ * tetap dibaca sampai `done` (dibatasi DRAIN_LIMIT) sebelum 413 dikirim. Tanpa
+ * menghabiskan stream, workerd memutus koneksi chunked sebelum respons 413
+ * terkirim sehingga klien melihat "terminated" dan harus retry.
  */
 export const bodyGuard: MiddlewareHandler<{ Bindings: Env; Variables: { bodyBytes: Uint8Array } }> =
   async (c, next) => {
@@ -32,18 +37,45 @@ export const bodyGuard: MiddlewareHandler<{ Bindings: Env; Variables: { bodyByte
     const reader = stream.getReader();
     const chunks: Uint8Array[] = [];
     let total = 0;
+    let exceeded = false;
+    const drainLimit = MAX_BODY_BYTES * 8;
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         if (!value) continue;
         total += value.byteLength;
-        if (total > MAX_BODY_BYTES) throw new AppError('PAYLOAD_TOO_LARGE');
+        if (exceeded || total > MAX_BODY_BYTES) {
+          exceeded = true;
+          // Buang sisa chunk sampai stream selesai supaya klien chunked tidak
+          // melihat koneksi diputus ("terminated") sebelum respon 413 tiba.
+          if (total > drainLimit) {
+            try {
+              await reader.cancel();
+            } catch {
+              // Stream sudah tertutup / dibatalkan runtime.
+            }
+            break;
+          }
+          continue;
+        }
         chunks.push(value);
       }
+    } catch (error) {
+      try {
+        await reader.cancel(error);
+      } catch {
+        // Stream sudah tertutup / dibatalkan runtime.
+      }
+      throw error;
     } finally {
-      reader.releaseLock();
+      try {
+        reader.releaseLock();
+      } catch {
+        // Lock sudah lepas.
+      }
     }
+    if (exceeded) throw new AppError('PAYLOAD_TOO_LARGE');
 
     const bytes = new Uint8Array(total);
     let offset = 0;

@@ -320,7 +320,7 @@ const server = createServer((req, res) => {
             stats.chat_inflight = Math.max(0, stats.chat_inflight - 1);
           }
         };
-        req.on('close', done);
+        res.on('close', done);
         setTimeout(() => {
           done();
           finish();
