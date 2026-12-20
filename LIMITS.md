@@ -181,7 +181,7 @@ migrasi baru.
 ### 2026-12-17 — Domain tunggal sampai domain kedua dibeli (mode degradasi)
 (asal: Fase 4; `TODO.md` §6)
 
-Produksi memakai `MAIL_DOMAINS = ["hayleee.site"]` (satu domain; Fase 26).
+Produksi memakai `MAIL_DOMAINS = ["haylelee.site"]` (satu domain; Fase 26).
 Domain produksi kedua belum terdaftar. Alias baru lahir `degraded = 1`,
 `recovery_depth = 1`, `recovery_alias` di domain yang sama dengan local-part
 berbeda, dan event `alias.degraded` tercatat. Endpoint

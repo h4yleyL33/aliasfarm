@@ -27,7 +27,7 @@
   `aliasfarm-archive` dibuat dan terikat ke `env.BACKUP`/`env.ARCHIVE`.
 - Secret produksi: `VAULT_KEY`, `API_KEY`, `ROUTER_KEY`, `WEBHOOK_SECRET`
   (acak hex 64 char), `FORWARD_TO=afanakhilputra@gmail.com`,
-  `MAIL_DOMAINS=["hayleee.site"]`; `TELEGRAM_*` dibiarkan kosong. Blok
+  `MAIL_DOMAINS=["haylelee.site"]`; `TELEGRAM_*` dibiarkan kosong. Blok
   `vars.MAIL_DOMAINS` di `wrangler.jsonc` dihapus agar tidak menimpa secret.
 - Uji curl produksi: `/api/health` 200; `/api/accounts` tanpa key 401, dengan
   `x-api-key`/Bearer 200; `/v1/models` tanpa key 401, dengan ROUTER_KEY 200
@@ -36,7 +36,12 @@
 - `wrangler tail` menangkap 42 event HTTP berurutan: semua `outcome=ok`,
   `exceptions=[]`, tanpa log error/warn.
 - State produksi: `router_enabled=0`, `purge_enabled=0`, `maintenance=0`,
-  `providers=5` (seed `002_seed.sql`), `accounts=0`, `model_map=0`.
+  `providers=5` (seed `002_seed.sql`), `model_map=0`.
+- Persiapan percobaan 2026-12-20: domain `haylelee.site` terdaftar
+  (`mx_ok=true`, `health=ok`, `served=true`), catch-all Email Routing diteruskan
+  ke Worker `aliasfarm`, alias pertama `kiro-3s44gwju@haylelee.site` + akun id
+  `1` (`kiro`, `state=created`) sudah dibuat. Gateway chat belum aktif sampai
+  adapter/model_map diisi.
 
 ## 3. Fase 25 — serah terima (selesai)
 

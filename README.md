@@ -123,7 +123,7 @@ Disimpan di `wrangler secret` (produksi) dan `.dev.vars` (lokal, gitignored).
 | `TELEGRAM_CHAT` | ya | Chat id tujuan alert Telegram |
 | `TELEGRAM_SEND_URL` | opsional | Override URL kirim Telegram (mock/smoke) |
 | `FORWARD_TO` | ya | Tujuan forward email non-OTP (produksi: `afanakhilputra@gmail.com`) |
-| `MAIL_DOMAINS` | ya | JSON array domain email yang dilayani (produksi: `["hayleee.site"]`) |
+| `MAIL_DOMAINS` | ya | JSON array domain email yang dilayani (produksi: `["haylelee.site"]`) |
 
 `ROUTER_KEY_PREV`/`ROUTER_KEY_PREV_EXPIRES` diisi otomatis saat rotasi
 ROUTER_KEY. Semua nama di atas disimpan sebagai Cloudflare secret di produksi
