@@ -581,6 +581,35 @@ async function attemptAccount(args: {
       return { kind: 'failover', category: 'client' };
     }
 
+    if (status === 402) {
+      // Saldo habis (mis. trial Abliterated.cc): istirahatkan akun ini dan
+      // failover ke akun se-provider berikutnya; cron refill menambah akun baru.
+      await upstream.text().catch(() => '');
+      await env.DB.prepare(
+        "UPDATE accounts SET cooldown_until = datetime('now', '+1 day') WHERE id = ?",
+      )
+        .bind(candidate.id)
+        .run();
+      await recordEvent(env.DB, 'account.exhausted', candidate.alias, {
+        provider_slug: candidate.provider_slug,
+        account_id: candidate.id,
+        status,
+      });
+      await logRequest(env, {
+        alias,
+        provider_slug: candidate.provider_slug,
+        account_id: candidate.id,
+        attempt,
+        status,
+        latency_ms: Date.now() - started,
+        prompt_tokens: null,
+        completion_tokens: null,
+        err: 'insufficient_balance',
+      });
+      await release();
+      return { kind: 'failover', category: 'throttled' };
+    }
+
     if (status === 429) {
       await upstream.text().catch(() => '');
       await env.DB.prepare(

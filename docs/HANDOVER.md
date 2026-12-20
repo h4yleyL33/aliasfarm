@@ -2,19 +2,41 @@
 
 ## 1. Fase terakhir yang lulus
 
-- **Fase 31 — fix Mancer tools via `extra_body`, nama akun normal, batas trial**
-  selesai: Worker `aliasfarm` versi
-  `8140f8b3-e48d-4836-b55b-9092ce5b4f21` di
-  **https://aliasfarm.afanakhalitputra.workers.dev**; Mancer
-  `mancer/mytholite` kini sukses walau klien mengirim `tools` +
-  `tool_choice:auto`; akun id 12/13 dinamai normal.
+- **Fase 32 — auto-refill akun Abliterated.cc** selesai: Worker `aliasfarm`
+  versi `affe8126-1607-4f8c-8a5e-718b5103ee8b` di
+  **https://aliasfarm.afanakhalitputra.workers.dev**; cron tiap menit
+  menambah akun Abliterated baru saat akun sehat < target (default 2), status
+  `402` di-failover + cooldown 1 hari.
 - Verifikasi lokal terakhir: `npm run verify` → `SEMUA ASSERTION LULUS`.
-- Bukti mentah: `docs/acceptance/F31.md` (dan `docs/acceptance/README.md`
-  mengindeks F00–F31).
-- Fase sebelumnya: Fase 30 provider gratis Abliterated.cc + Mancer
-  (`docs/acceptance/F30.md`).
+- Bukti mentah: `docs/acceptance/F32.md` (dan `docs/acceptance/README.md`
+  mengindeks F00–F32).
+- Fase sebelumnya: Fase 31 fix Mancer + nama akun normal
+  (`docs/acceptance/F31.md`).
 
-## 2. Fase 31 — fix Mancer + nama akun normal (selesai)
+## 2. Fase 32 — auto-refill akun Abliterated.cc (selesai)
+
+- Modul `src/modules/refill.ts`: daftar akun baru via API Abliterated
+  (`signup` + `trial_claim`), tunggu email `otps`, `trial_confirm`, poll `me`
+  sampai `trial_state=granted`, lalu insert akun (`active`, `health=ok`,
+  `warmup_day=8`, `max_concurrency=2`). Nama acak normal di domain sehat
+  (`haylelee.site`), bukan pola `aliasfarm-*`.
+- Endpoint manual `POST /api/refill/abliterated`; cron menit memanggil otomatis.
+- Setting: `refill_abliterated_enabled=1`, `refill_abliterated_target=2`,
+  `refill_abliterated_min_balance=0.05`. Pending disimpan di
+  `refill_abliterated_pending`; resend email dibatasi 5 menit sekali.
+- Router: status `402` → `cooldown_until +1 hari`, event `account.exhausted`,
+  failover `throttled`; event `refill.abliterated.*` mencatat tiap tahap.
+- Hasil nyata: akun id 14 `reza.wulandari@haylelee.site` dibuat dengan saldo
+  `$0.50`; chat router `abliterated/uncensored` sukses via akun 14; refill
+  melaporkan `enough` saat 2 akun sehat.
+- Metrik failover: filter kandidat (state/health/kuota/cooldown/inflight/token),
+  urutan `score DESC, used_today ASC, last_used ASC`, `MAX_ATTEMPTS=5`, batas
+  `inflight < max_concurrency`, kategori error (`inflight_full`, `rate_limited`,
+  `insufficient_balance`, 401/429/5xx/timeout), circuit breaker 5 gagal/60 dtk
+  → open 30 dtk → half_open, serta rollup `metrics_rollup` p50/p95.
+- Bukti mentah: `docs/acceptance/F32.md`.
+
+## 3. Fase 31 — fix Mancer + nama akun normal (selesai)
 
 - Router wire chat OpenAI kini merge `adapter.extra_body` dan menghapus field
   yang nilainya `null` (`buildChatBody` di `src/modules/router.ts`).

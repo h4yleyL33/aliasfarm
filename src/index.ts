@@ -20,6 +20,7 @@ import { runAlertCron } from './modules/alerts.js';
 import { runMetricsDailyCron, runMetricsHourlyCron } from './modules/metrics.js';
 import { checkStaleRescue } from './modules/rescue.js';
 import { runWebhookCron } from './modules/webhooks.js';
+import { runAbliteratedRefill } from './modules/refill.js';
 
 const app = new Hono<AppEnv>();
 
@@ -173,6 +174,11 @@ async function scheduled(controller: ScheduledController, env: Env): Promise<voi
     // M10: item rescue terbuka > 14 hari -> alert warn rescue.stale sekali.
     const stale = await checkStaleRescue(env);
     if (stale > 0) logInfo('cron_rescue_stale', env, JSON.stringify({ alerts: stale }));
+    // Fase 32: auto-refill akun Abliterated.cc bila saldo/akun sehat kurang.
+    const refill = await runAbliteratedRefill(env);
+    if (refill.action !== 'disabled' && refill.action !== 'enough') {
+      logInfo('cron_refill_abliterated', env, JSON.stringify(refill));
+    }
   }
   const runDomainHealth =
     controller.cron === '0 */6 * * *' || (isHourlySlot && utcHour !== null && utcHour % 6 === 0);

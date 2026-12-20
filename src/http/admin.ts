@@ -154,6 +154,7 @@ import {
   type PhoneInput,
 } from '../modules/assets.js';
 import { addCredit, burnReport, creditHistory, lowCreditReport } from '../modules/credits.js';
+import { runAbliteratedRefill } from '../modules/refill.js';
 import { listRescue, patchRescue } from '../modules/rescue.js';
 import {
   WEBHOOK_EVENTS,
@@ -1719,6 +1720,12 @@ admin.get('/report.csv', async (c) => {
 // Ekspor header CSV untuk acuan (dipakai smoke).
 admin.get('/report.csv/header', (c) => {
   return c.json({ cohort: COHORT_CSV_HEADER, cost: COST_CSV_HEADER });
+});
+
+// Fase 32: auto-refill akun Abliterated.cc (manual trigger).
+admin.post('/refill/abliterated', async (c) => {
+  const result = await runAbliteratedRefill(c.env, { force: true });
+  return c.json(result);
 });
 
 admin.all('*', () => {
