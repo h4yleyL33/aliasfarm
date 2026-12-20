@@ -64,6 +64,8 @@ interface AdapterRow {
   auth_style: string;
   auth_name: string | null;
   extra_headers: string | null;
+  extra_body: string | null;
+  stream_style: string | null;
   timeout_ms: number;
   enabled: number;
 }
@@ -99,6 +101,108 @@ function parseExtraHeaders(raw: string | null): Record<string, string> {
   }
 }
 
+function parseExtraBody(raw: string | null): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+}
+
+function flattenContent(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const part of content) {
+      if (typeof part === 'string') parts.push(part);
+      else if (part && typeof part === 'object') {
+        const text = (part as Record<string, unknown>).text;
+        if (typeof text === 'string') parts.push(text);
+      }
+    }
+    return parts.join('');
+  }
+  return '';
+}
+
+function buildResponsesBody(adapter: AdapterRow, upstreamModel: string, payload: Json): string {
+  const extra = parseExtraBody(adapter.extra_body);
+  const messages = Array.isArray(payload.messages) ? (payload.messages as Record<string, unknown>[]) : [];
+  const system: string[] = [];
+  const input: { role: string; content: string }[] = [];
+  for (const message of messages) {
+    if (!message || typeof message !== 'object') continue;
+    const rawRole = typeof message.role === 'string' ? message.role : 'user';
+    const content = flattenContent(message.content);
+    if (rawRole === 'system' || rawRole === 'developer') system.push(content);
+    else input.push({ role: rawRole === 'assistant' ? 'assistant' : 'user', content });
+  }
+  const body: Record<string, unknown> = { ...extra };
+  body.model = upstreamModel;
+  body.stream = true;
+  if (system.length > 0) body.instructions = system.join('\n\n');
+  body.input = input.length > 0 ? input : '';
+  if (typeof payload.max_tokens === 'number') body.max_output_tokens = payload.max_tokens;
+  if (typeof payload.temperature === 'number') body.temperature = payload.temperature;
+  if (typeof payload.top_p === 'number') body.top_p = payload.top_p;
+  return JSON.stringify(body);
+}
+
+function parseResponsesSse(raw: string): {
+  id: string | null;
+  created: number | null;
+  model: string | null;
+  content: string;
+} {
+  let id: string | null = null;
+  let created: number | null = null;
+  let model: string | null = null;
+  let content = '';
+  for (const block of raw.split(/\r?\n\r?\n/)) {
+    const dataLines = block
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trim());
+    if (dataLines.length === 0) continue;
+    const dataStr = dataLines.join('\n');
+    if (dataStr === '[DONE]') continue;
+    let evt: Record<string, unknown>;
+    try {
+      evt = JSON.parse(dataStr) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (evt.type === 'response.created') {
+      const resp = evt.response as Record<string, unknown> | undefined;
+      if (resp) {
+        if (typeof resp.id === 'string') id = resp.id;
+        if (typeof resp.created_at === 'number') created = resp.created_at;
+        if (typeof resp.model === 'string') model = resp.model;
+      }
+    } else if (evt.type === 'response.output_text.delta' && typeof evt.delta === 'string') {
+      content += evt.delta;
+    } else if (evt.type === 'response.completed' && content.length === 0) {
+      const resp = evt.response as Record<string, unknown> | undefined;
+      if (resp && Array.isArray(resp.output)) {
+        for (const item of resp.output) {
+          const it = item as Record<string, unknown>;
+          if (it.type !== 'message' || !Array.isArray(it.content)) continue;
+          for (const part of it.content) {
+            const p = part as Record<string, unknown>;
+            if (typeof p.text === 'string' && (p.type === 'output_text' || p.type === 'text')) {
+              content += p.text;
+            }
+          }
+        }
+      }
+    }
+  }
+  return { id, created, model, content };
+}
+
 async function sha256Hex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return Array.from(new Uint8Array(digest))
@@ -108,7 +212,8 @@ async function sha256Hex(text: string): Promise<string> {
 
 async function loadAdapter(env: Bindings, slug: string): Promise<AdapterRow | null> {
   const row = await env.DB.prepare(
-    `SELECT provider_slug, base_url, auth_style, auth_name, extra_headers, timeout_ms, enabled
+    `SELECT provider_slug, base_url, auth_style, auth_name, extra_headers, extra_body,
+            stream_style, timeout_ms, enabled
        FROM adapters WHERE provider_slug = ?`,
   )
     .bind(slug)
@@ -127,15 +232,20 @@ function buildRequest(
   adapter: AdapterRow,
   token: string | null,
 ): { headers: Record<string, string>; url: string } {
+  const responsesWire = adapter.stream_style === 'responses';
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   Object.assign(headers, parseExtraHeaders(adapter.extra_headers));
+  if (responsesWire && !Object.keys(headers).some((key) => key.toLowerCase() === 'accept')) {
+    headers.accept = 'text/event-stream';
+  }
   const query = new URLSearchParams();
   if (token) {
     if (adapter.auth_style === 'bearer') headers.authorization = `Bearer ${token}`;
     else if (adapter.auth_style === 'header' && adapter.auth_name) headers[adapter.auth_name] = token;
     else if (adapter.auth_style === 'query' && adapter.auth_name) query.set(adapter.auth_name, token);
   }
-  const url = new URL(`${(adapter.base_url ?? '').replace(/\/+$/, '')}/v1/chat/completions`);
+  const path = responsesWire ? '/v1/responses' : '/v1/chat/completions';
+  const url = new URL(`${(adapter.base_url ?? '').replace(/\/+$/, '')}${path}`);
   for (const [k, v] of query) url.searchParams.set(k, v);
   return { headers, url: url.toString() };
 }
@@ -155,8 +265,14 @@ async function refreshToken(
   baseUrl: string,
   refreshTok: string | null,
   timeoutMs: number,
-): Promise<{ ok: boolean; accessToken: string | null; status: number | null }> {
-  if (!provider.refresh_url) return { ok: false, accessToken: null, status: null };
+): Promise<{
+  ok: boolean;
+  accessToken: string | null;
+  refreshToken: string | null;
+  expiresIn: number | null;
+  status: number | null;
+}> {
+  if (!provider.refresh_url) return { ok: false, accessToken: null, refreshToken: null, expiresIn: null, status: null };
   const url = /^https?:\/\//i.test(provider.refresh_url)
     ? provider.refresh_url
     : `${baseUrl.replace(/\/+$/, '')}/${provider.refresh_url.replace(/^\/+/, '')}`;
@@ -166,20 +282,31 @@ async function refreshToken(
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ refresh_token: refreshTok }),
+      // Sebagian provider (mis. Kiro) memakai camelCase; kirim keduanya agar
+      // tetap kompatibel dengan refresh token flow snake_case yang lama.
+      body: JSON.stringify({ refresh_token: refreshTok, refreshToken: refreshTok }),
       signal: controller.signal,
     });
-    if (res.status < 200 || res.status >= 300) return { ok: false, accessToken: null, status: res.status };
+    if (res.status < 200 || res.status >= 300) {
+      return { ok: false, accessToken: null, refreshToken: null, expiresIn: null, status: res.status };
+    }
     let token: string | null = null;
+    let nextRefresh: string | null = null;
+    let expiresIn: number | null = null;
     try {
       const data = (await res.json()) as Record<string, unknown>;
       if (typeof data.access_token === 'string') token = data.access_token;
+      else if (typeof data.accessToken === 'string') token = data.accessToken;
+      if (typeof data.refresh_token === 'string') nextRefresh = data.refresh_token;
+      else if (typeof data.refreshToken === 'string') nextRefresh = data.refreshToken;
+      if (typeof data.expires_in === 'number' && Number.isFinite(data.expires_in)) expiresIn = Math.trunc(data.expires_in);
+      else if (typeof data.expiresIn === 'number' && Number.isFinite(data.expiresIn)) expiresIn = Math.trunc(data.expiresIn);
     } catch {
       // respons tanpa JSON tetap dianggap sukses
     }
-    return { ok: true, accessToken: token, status: res.status };
+    return { ok: true, accessToken: token, refreshToken: nextRefresh, expiresIn, status: res.status };
   } catch {
-    return { ok: false, accessToken: null, status: null };
+    return { ok: false, accessToken: null, refreshToken: null, expiresIn: null, status: null };
   } finally {
     clearTimeout(timer);
   }
@@ -309,7 +436,10 @@ async function attemptAccount(args: {
   };
   const started = Date.now();
   const baseUrl = adapter.base_url ?? '';
-  const bodyText = JSON.stringify({ ...payload, model: upstreamModel });
+  const responsesWire = adapter.stream_style === 'responses';
+  const bodyText = responsesWire
+    ? buildResponsesBody(adapter, upstreamModel, payload)
+    : JSON.stringify({ ...payload, model: upstreamModel });
 
   let released = false;
   const release = async (): Promise<void> => {
@@ -343,7 +473,7 @@ async function attemptAccount(args: {
       return { kind: 'failover', category: 'server' };
     }
 
-    if (upstream.status === 401) {
+    if (upstream.status === 401 || (responsesWire && upstream.status === 403)) {
       // Refresh sekali per akun lalu retry akun yang sama sekali.
       const refreshed = await refreshToken(
         provider,
@@ -352,6 +482,7 @@ async function attemptAccount(args: {
         adapter.timeout_ms,
       );
       if (!refreshed.ok) {
+        const failStatus = upstream.status;
         await upstream.text().catch(() => '');
         await addFailCount(env, candidate.id);
         await logRequest(env, {
@@ -359,7 +490,7 @@ async function attemptAccount(args: {
           provider_slug: candidate.provider_slug,
           account_id: candidate.id,
           attempt,
-          status: 401,
+          status: failStatus,
           latency_ms: Date.now() - started,
           prompt_tokens: null,
           completion_tokens: null,
@@ -369,10 +500,24 @@ async function attemptAccount(args: {
         // Kegagalan refresh 5xx/timeout ikut dihitung kegagalan server.
         return { kind: 'failover', category: refreshed.status !== null && refreshed.status >= 500 ? 'server' : 'client' };
       }
-      if (refreshed.accessToken) {
-        token = refreshed.accessToken;
-        await env.DB.prepare('UPDATE accounts SET access_token = ? WHERE id = ?')
-          .bind(token, candidate.id)
+      if (refreshed.accessToken) token = refreshed.accessToken;
+      if (refreshed.accessToken || refreshed.refreshToken || refreshed.expiresIn !== null) {
+        const sets: string[] = [];
+        const values: (string | number | null)[] = [];
+        if (refreshed.accessToken) {
+          sets.push('access_token = ?');
+          values.push(refreshed.accessToken);
+        }
+        if (refreshed.refreshToken) {
+          sets.push('refresh_token = ?');
+          values.push(refreshed.refreshToken);
+        }
+        if (refreshed.expiresIn !== null) {
+          sets.push("token_expires_at = datetime('now', ?)");
+          values.push(`+${refreshed.expiresIn} seconds`);
+        }
+        await env.DB.prepare(`UPDATE accounts SET ${sets.join(', ')} WHERE id = ?`)
+          .bind(...values, candidate.id)
           .run();
       }
       await upstream.text().catch(() => '');
@@ -484,6 +629,202 @@ async function attemptAccount(args: {
     }
 
     // 2xx
+    if (responsesWire && stream) {
+      const reader = upstream.body?.getReader() ?? null;
+      let first: ReadableStreamReadResult<Uint8Array> | null = null;
+      if (reader) {
+        try {
+          first = await reader.read();
+        } catch (error) {
+          await addFailCount(env, candidate.id);
+          await recordCircuitFailure(env.DB, candidate.provider_slug);
+          await logRequest(env, {
+            alias,
+            provider_slug: candidate.provider_slug,
+            account_id: candidate.id,
+            attempt,
+            status,
+            latency_ms: Date.now() - started,
+            prompt_tokens: null,
+            completion_tokens: null,
+            err: errorClass(error),
+          });
+          await release();
+          return { kind: 'failover', category: 'server' };
+        }
+      }
+      await saveSuccess(env, candidate.id, sessionHash, candidate.provider_slug);
+      await recordCircuitSuccess(env.DB, candidate.provider_slug);
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      const decRef = env;
+      const candRef = candidate;
+      const readerRef = reader;
+      let finished = false;
+      const finish = async (err: string | null): Promise<void> => {
+        if (finished) return;
+        finished = true;
+        await logRequest(decRef, {
+          alias,
+          provider_slug: candRef.provider_slug,
+          account_id: candRef.id,
+          attempt,
+          status,
+          latency_ms: Date.now() - started,
+          prompt_tokens: null,
+          completion_tokens: null,
+          err,
+        });
+        await release();
+      };
+      let firstPending = first;
+      let buffer = '';
+      let finalized = false;
+      const fallbackId = `chatcmpl-${Date.now().toString(36)}`;
+      let responseId: string | null = null;
+      let responseModel = upstreamModel;
+      let responseCreated = Math.floor(Date.now() / 1000);
+      const chatChunk = (delta: Record<string, unknown>, finishReason: string | null): Uint8Array =>
+        encoder.encode(
+          `data: ${JSON.stringify({
+            id: responseId ?? fallbackId,
+            object: 'chat.completion.chunk',
+            created: responseCreated,
+            model: responseModel,
+            choices: [{ index: 0, delta, finish_reason: finishReason }],
+          })}\n\n`,
+        );
+      const out = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          while (true) {
+            const sep = buffer.indexOf('\n\n');
+            if (sep !== -1) {
+              const block = buffer.slice(0, sep);
+              buffer = buffer.slice(sep + 2);
+              const dataLines = block
+                .split('\n')
+                .filter((line) => line.startsWith('data:'))
+                .map((line) => line.slice(5).trim());
+              if (dataLines.length === 0) continue;
+              const dataStr = dataLines.join('\n');
+              if (dataStr === '[DONE]') continue;
+              let evt: Record<string, unknown>;
+              try {
+                evt = JSON.parse(dataStr) as Record<string, unknown>;
+              } catch {
+                continue;
+              }
+              if (evt.type === 'response.created') {
+                const resp = evt.response as Record<string, unknown> | undefined;
+                if (resp) {
+                  if (typeof resp.id === 'string') responseId = resp.id;
+                  if (typeof resp.created_at === 'number') responseCreated = resp.created_at;
+                  if (typeof resp.model === 'string') responseModel = resp.model;
+                }
+                continue;
+              }
+              if (evt.type === 'response.output_text.delta' && typeof evt.delta === 'string' && evt.delta.length > 0) {
+                controller.enqueue(chatChunk({ content: evt.delta }, null));
+                return;
+              }
+              if (evt.type === 'response.completed') {
+                controller.enqueue(chatChunk({}, 'stop'));
+                controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+                finalized = true;
+                await finish(null);
+                controller.close();
+                return;
+              }
+              continue;
+            }
+            let chunk: ReadableStreamReadResult<Uint8Array> | null = null;
+            if (firstPending) {
+              chunk = firstPending;
+              firstPending = null;
+            } else if (readerRef) {
+              try {
+                chunk = await readerRef.read();
+              } catch (error) {
+                const payloadErr = JSON.stringify({
+                  error: { message: 'upstream stream error', attempts: attempt },
+                });
+                controller.enqueue(encoder.encode(`data: ${payloadErr}\n\n`));
+                await finish(errorClass(error));
+                controller.close();
+                return;
+              }
+            }
+            if (!chunk) {
+              if (!finalized) {
+                controller.enqueue(chatChunk({}, 'stop'));
+                controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+                finalized = true;
+              }
+              await finish(null);
+              controller.close();
+              return;
+            }
+            if (chunk.done) {
+              if (!finalized) {
+                controller.enqueue(chatChunk({}, 'stop'));
+                controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+                finalized = true;
+              }
+              await finish(null);
+              controller.close();
+              return;
+            }
+            if (chunk.value) buffer += decoder.decode(chunk.value, { stream: true }).replace(/\r/g, '');
+          }
+        },
+        async cancel() {
+          if (readerRef) await readerRef.cancel().catch(() => undefined);
+          await finish(null);
+        },
+      });
+      return {
+        kind: 'result',
+        status,
+        body: out,
+        contentType: 'text/event-stream',
+        headers: headersOut,
+      };
+    }
+
+    if (responsesWire) {
+      const raw = await upstream.text();
+      const parsed = parseResponsesSse(raw);
+      const body = JSON.stringify({
+        id: parsed.id ?? `chatcmpl-${Date.now().toString(36)}`,
+        object: 'chat.completion',
+        created: parsed.created ?? Math.floor(Date.now() / 1000),
+        model: parsed.model ?? upstreamModel,
+        choices: [{ index: 0, message: { role: 'assistant', content: parsed.content }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      });
+      await saveSuccess(env, candidate.id, sessionHash, candidate.provider_slug);
+      await recordCircuitSuccess(env.DB, candidate.provider_slug);
+      await logRequest(env, {
+        alias,
+        provider_slug: candidate.provider_slug,
+        account_id: candidate.id,
+        attempt,
+        status,
+        latency_ms: Date.now() - started,
+        prompt_tokens: null,
+        completion_tokens: null,
+        err: null,
+      });
+      await release();
+      return {
+        kind: 'result',
+        status,
+        body,
+        contentType: 'application/json',
+        headers: headersOut,
+      };
+    }
+
     if (stream) {
       const reader = upstream.body?.getReader() ?? null;
       let first: ReadableStreamReadResult<Uint8Array> | null = null;

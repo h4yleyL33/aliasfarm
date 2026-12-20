@@ -2,19 +2,44 @@
 
 ## 1. Fase terakhir yang lulus
 
-- **Fase 26 — deploy produksi** selesai: Worker `aliasfarm` ter-deploy di akun
-  Cloudflare nyata → **https://aliasfarm.afanakhalitputra.workers.dev**
-  (Version ID `b55b3966-46fe-453c-9282-af833d97107c`).
+- **Fase 27 — dukungan Kiro `/v1/responses` + farming produksi** selesai:
+  Worker `aliasfarm` versi `14bbcfe1-9fde-4838-99ea-5f0aa92a2219` di
+  **https://aliasfarm.afanakhalitputra.workers.dev**; model **`kiro/auto`**
+  aktif dan `POST /v1/chat/completions` sudah 200 (non-stream & stream).
 - Verifikasi lokal terakhir: `npm run db:reset:local` + `npm run verify` →
-  `RESET_EXIT=0 VERIFY_EXIT=0`, `----- 260 pass / 0 fail -----`,
-  `tabel_aplikasi=30 ... target=30 -> COCOK`, `SEMUA ASSERTION LULUS`; drill
-  restore F14 `[190]` ikut lulus di rangkaian yang sama.
-- Bukti mentah: `docs/acceptance/F26.md` (dan `docs/acceptance/README.md`
-  mengindeks F00–F26).
-- Fase sebelumnya: Fase 25 serah terima (tag **`v1.0.0`**, CI hijau dicatat di
-  `docs/acceptance/F25.md`).
+  `----- 260 pass / 0 fail -----`, `tabel_aplikasi=30 ... target=30 -> COCOK`,
+  `SEMUA ASSERTION LULUS`.
+- Bukti mentah: `docs/acceptance/F27.md` (dan `docs/acceptance/README.md`
+  mengindeks F00–F27).
+- Fase sebelumnya: Fase 26 deploy produksi (`docs/acceptance/F26.md`).
 
-## 2. Fase 26 — deploy produksi (selesai)
+## 2. Fase 27 — Kiro `/v1/responses` + produksi farming (selesai)
+
+- Migrasi `021_adapter_extra_body.sql` menambah kolom `adapters.extra_body`
+  (nullable) untuk field body tambahan; diterapkan ke D1 remote.
+- Router/adapter mendukung `stream_style='responses'`: request ke
+  `/v1/responses` dengan `stream:true`, `input`/`instructions`, `extra_body`
+  digabung; SSE Kiro diterjemahkan ke JSON `chat.completion` (non-stream) atau
+  SSE `chat.completion.chunk` + `[DONE]` (stream).
+- Refresh token mengirim `refresh_token` + `refreshToken`, membaca camelCase
+  maupun snake_case, menyimpan kembali `access_token`/`refresh_token`/
+  `token_expires_at`; retry sekali pada `403` untuk wire `responses` (Kiro
+  membalas `403 access_denied` saat bearer kedaluwarsa).
+- Produksi: provider `kiro` `refresh_url` terisi; adapter `kiro` `base_url`
+  `https://runtime.us-east-1.kiro.dev`, `auth_style=bearer`,
+  `stream_style=responses`, `extra_body` berisi `profileArn` + `origin`
+  `AI_EDITOR`, `enabled=true` (`last_test_status=200`); model_map
+  `kiro/auto` → `auto`; akun id `1` `health=ok`, `state=warm`,
+  `daily_quota=100` dengan token Kiro terisi. Flag produksi:
+  `router_enabled=1`, `purge_enabled=0`, `maintenance=0`.
+- Sumber kredensial: refresh token Kiro desktop yang sudah ada di mesin
+  (`~/.aws/sso/cache/kiro-auth-token.json`) di-refresh ke
+  `https://prod.us-east-1.auth.desktop.kiro.dev/refreshToken` (access token
+  berlaku 1 jam; refresh otomatis di router terbukti dari token invalid).
+- Bukti mentah: `docs/acceptance/F27.md`. Batasan: hanya pesan teks; tool
+  calling/vision belum dipetakan; usage token gateway `0/0/0`.
+
+## 3. Fase 26 — deploy produksi (selesai)
 
 - Cron dikonsolidasi dari 8 menjadi **5 trigger** di `wrangler.jsonc`:
   `* * * * *`, `*/15 * * * *`, `0 * * * *`, `0 4 * * *`, `0 0 * * *`. Cek MX
@@ -43,7 +68,7 @@
   `1` (`kiro`, `state=created`) sudah dibuat. Gateway chat belum aktif sampai
   adapter/model_map diisi.
 
-## 3. Fase 25 — serah terima (selesai)
+## 4. Fase 25 — serah terima (selesai)
 
 - `legacy/` dihapus (riwayat aman di commit snapshot); `tsconfig.json` tidak
   lagi mengecualikan `legacy`; `tsc --listFiles` dan `wrangler deploy --dry-run`
@@ -60,7 +85,7 @@
   `toLocaleString|toLocaleDateString|getHours|getDate(` di `src/` kosong.
 - Sesi berikutnya: tidak ada fase lanjutan; serah terima selesai.
 
-## 4. Aturan tetap yang wajib dipatuhi sesi berikutnya
+## 5. Aturan tetap yang wajib dipatuhi sesi berikutnya
 
 - Envelope error: `{error, code, message, detail?}` (code enum tertutup; tanpa stack trace).
 - `VALIDATION` → HTTP **422**; `CONFLICT` → HTTP **409**.
@@ -68,7 +93,9 @@
 - Tempel output mentah ke chat **dan** ke `docs/acceptance/FNN.md`.
 - Berhenti di akhir fase; jangan lanjut fase berikutnya tanpa instruksi.
 - Jangan mengarang URL, header, atau model id yang belum terverifikasi (catat di `LIMITS.md`).
-- `router_enabled` dan `purge_enabled` tetap `0` kecuali fase memintanya.
+- `router_enabled` dan `purge_enabled` tetap `0` kecuali fase memintanya
+  (produksi F27: `router_enabled=1` untuk farming Kiro, `purge_enabled=0`,
+  `maintenance=0`).
 - Hanya 4 dependensi: `hono`, `wrangler`, `typescript`, `@cloudflare/workers-types`.
 - Shell PowerShell 5.1: setiap perintah diawali `. .\scripts\_env.ps1; # cek <tujuan>`.
 - Git via `$env:LOCALAPPDATA\Programs\MinGit\cmd\git.exe`; lokal `master` → remote `main`.
@@ -78,7 +105,7 @@
   `npm run verify` (`npm.cmd` di Windows/MinGit, `npm` di POSIX). Clone baru:
   `git config core.hooksPath .githooks`.
 
-## 5. Daftar berkas kunci
+## 6. Daftar berkas kunci
 
 - `README.md` — ringkasan, arsitektur, prasyarat, setup dari nol, secret, tabel
   rute lengkap, indeks runbook, LIMITS.md, verify sebelum push.
@@ -87,14 +114,14 @@
   purge salah hapus, provider ubah API), masing-masing 5 bagian.
 - `ONBOARDING.md` — 11 langkah onboarding provider baru (contoh provider `nimbus`).
 - `RESTORE.md` — prosedur restore D1/R2.
-- `docs/acceptance/README.md` — indeks F00–F26; tiap fase punya `FNN.md` bukti mentah
+- `docs/acceptance/README.md` — indeks F00–F27; tiap fase punya `FNN.md` bukti mentah
   (termasuk `F24-pra.md`, pemeriksaan global pra-F24).
 - `docs/spec/F24.md` — spec Fase 24 verbatim (sudah dikerjakan).
 - `docs/HANDOVER.md` — berkas ini.
 - `.githooks/pre-push` — hook lokal: `npm run verify || exit 1` sebelum push
   (`core.hooksPath` = `.githooks`).
 
-## 6. Pembersihan registri skill (sesi ini, di luar kode aliasfarm)
+## 7. Pembersihan registri skill (sesi ini, di luar kode aliasfarm)
 
 - Di-rename menjadi `.disabled`:
   - `%USERPROFILE%\.config\opencode\skills` → `skills.disabled` (direktori kosong).

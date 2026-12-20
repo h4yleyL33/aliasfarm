@@ -24,6 +24,7 @@ export interface AdapterDbRow {
   auth_style: string;
   auth_name: string | null;
   extra_headers: string | null;
+  extra_body: string | null;
   stream_style: string | null;
   timeout_ms: number;
   enabled: number;
@@ -38,6 +39,7 @@ export interface PublicAdapter {
   auth_style: string;
   auth_name: string | null;
   extra_headers: Record<string, string> | null;
+  extra_body: Record<string, unknown> | null;
   stream_style: string | null;
   timeout_ms: number;
   enabled: boolean;
@@ -52,6 +54,7 @@ export interface CreateAdapterInput {
   auth_style: AuthStyle;
   auth_name: string | null;
   extra_headers: string | null;
+  extra_body: string | null;
   stream_style: string | null;
   timeout_ms: number;
   enabled: boolean;
@@ -63,6 +66,7 @@ export interface AdapterPatch {
   auth_style?: AuthStyle;
   auth_name?: string | null;
   extra_headers?: string | null;
+  extra_body?: string | null;
   stream_style?: string | null;
   timeout_ms?: number;
   enabled?: boolean;
@@ -70,13 +74,14 @@ export interface AdapterPatch {
 }
 
 const COLUMNS = `provider_slug, base_url, auth_style, auth_name, extra_headers,
-  stream_style, timeout_ms, enabled, notes, last_test_at, last_test_status`;
+  extra_body, stream_style, timeout_ms, enabled, notes, last_test_at, last_test_status`;
 
 const PATCHABLE = [
   'base_url',
   'auth_style',
   'auth_name',
   'extra_headers',
+  'extra_body',
   'stream_style',
   'timeout_ms',
   'enabled',
@@ -145,6 +150,39 @@ export function encodeExtraHeaders(value: Record<string, string> | null): string
   return JSON.stringify(value);
 }
 
+/** Validasi string JSON extra_body: objek JSON, maks 40 key, maks 4000 byte. */
+export function parseExtraBody(raw: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new AppError('VALIDATION', { field: 'extra_body' });
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new AppError('VALIDATION', { field: 'extra_body' });
+  }
+  const entries = Object.entries(parsed as Record<string, unknown>);
+  if (entries.length > 40 || raw.length > 4000) {
+    throw new AppError('VALIDATION', { field: 'extra_body' });
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function decodeExtraBody(raw: string | null): Record<string, unknown> | null {
+  if (raw === null) return null;
+  try {
+    return parseExtraBody(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function encodeExtraBody(value: Record<string, unknown>): string {
+  const raw = JSON.stringify(value);
+  parseExtraBody(raw);
+  return raw;
+}
+
 export function toPublicAdapter(row: AdapterDbRow): PublicAdapter {
   return {
     provider_slug: row.provider_slug,
@@ -152,6 +190,7 @@ export function toPublicAdapter(row: AdapterDbRow): PublicAdapter {
     auth_style: row.auth_style,
     auth_name: row.auth_name,
     extra_headers: decodeExtraHeaders(row.extra_headers),
+    extra_body: decodeExtraBody(row.extra_body),
     stream_style: row.stream_style,
     timeout_ms: row.timeout_ms,
     enabled: row.enabled === 1,
@@ -194,9 +233,9 @@ export async function createAdapter(
     await db
       .prepare(
         `INSERT INTO adapters
-           (provider_slug, base_url, auth_style, auth_name, extra_headers,
+           (provider_slug, base_url, auth_style, auth_name, extra_headers, extra_body,
             stream_style, timeout_ms, enabled, notes, last_test_at, last_test_status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
       )
       .bind(
         input.provider_slug,
@@ -204,8 +243,9 @@ export async function createAdapter(
         input.auth_style,
         input.auth_name,
         input.extra_headers,
+        input.extra_body,
         input.stream_style,
-         input.timeout_ms,
+        input.timeout_ms,
         input.enabled ? 1 : 0,
         input.notes,
       )
@@ -236,7 +276,7 @@ export async function updateAdapter(
 
   // Perubahan kredensial/endpoint membatalkan hasil tes lama: last_test_status
   // dikosongkan sehingga adapter wajib dites ulang sebelum enabled=1.
-  const credentialFields = ['base_url', 'auth_style', 'auth_name', 'extra_headers'] as const;
+  const credentialFields = ['base_url', 'auth_style', 'auth_name', 'extra_headers', 'extra_body'] as const;
   let credentialsChanged = false;
   for (const field of credentialFields) {
     if (!(field in patch)) continue;
@@ -301,10 +341,51 @@ export async function testAdapter(
   if (!row.base_url) throw new AppError('VALIDATION', { field: 'base_url' });
 
   const base = row.base_url.replace(/\/+$/, '');
-  const url = `${base}/v1/chat/completions`;
+  const responsesWire = row.stream_style === 'responses';
+  const query = new URLSearchParams();
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   const extra = decodeExtraHeaders(row.extra_headers);
   if (extra) Object.assign(headers, extra);
+  let url = `${base}/v1/chat/completions`;
+  let requestBody: Record<string, unknown> = {
+    model: row.provider_slug,
+    messages: [{ role: 'user', content: 'ping' }],
+    max_tokens: 1,
+  };
+
+  if (responsesWire) {
+    url = `${base}/v1/responses`;
+    headers.accept = 'text/event-stream';
+    const extraBody = decodeExtraBody(row.extra_body) ?? {};
+    const map = await db
+      .prepare('SELECT upstream_model FROM model_map WHERE provider_slug = ? AND enabled = 1 ORDER BY alias ASC LIMIT 1')
+      .bind(row.provider_slug)
+      .first<{ upstream_model: string | null }>();
+    const model =
+      (typeof map?.upstream_model === 'string' && map.upstream_model.length > 0 ? map.upstream_model : null) ??
+      (typeof extraBody.model === 'string' && extraBody.model.length > 0 ? extraBody.model : 'auto');
+    const account = await db
+      .prepare(
+        `SELECT COALESCE(access_token, refresh_token) AS token
+           FROM accounts
+          WHERE provider_slug = ? AND COALESCE(access_token, refresh_token) IS NOT NULL
+          ORDER BY id ASC LIMIT 1`,
+      )
+      .bind(row.provider_slug)
+      .first<{ token: string | null }>();
+    const token = account?.token ?? null;
+    if (token) {
+      if (row.auth_style === 'bearer') headers.authorization = `Bearer ${token}`;
+      else if (row.auth_style === 'header' && row.auth_name) headers[row.auth_name] = token;
+      else if (row.auth_style === 'query' && row.auth_name) query.set(row.auth_name, token);
+    }
+    requestBody = { ...extraBody, model, input: 'ping', stream: true };
+  }
+  if (query.size > 0) {
+    const parsed = new URL(url);
+    for (const [k, v] of query) parsed.searchParams.set(k, v);
+    url = parsed.toString();
+  }
 
   const started = Date.now();
   let status: number | null = null;
@@ -316,11 +397,7 @@ export async function testAdapter(
     const res = await fetch(url, {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        model: row.provider_slug,
-        messages: [{ role: 'user', content: 'ping' }],
-        max_tokens: 1,
-      }),
+      body: JSON.stringify(requestBody),
       signal: controller.signal,
     });
     status = res.status;

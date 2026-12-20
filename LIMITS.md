@@ -107,17 +107,37 @@ batas harian tulis (100.000 baris/hari) atau baca tercapai. Aliasfarm menulis
 | Jam minimum | Semua timestamp UTC; normalisasi input zona waktu ke UTC | — |
 
 Nilai awal seed: `router_enabled=0`, `purge_enabled=0`, `maintenance=0`.
+Produksi F27: `router_enabled=1`, `purge_enabled=0`, `maintenance=0`.
+
+Adapter dengan `stream_style='responses'` memakai wire Kiro `/v1/responses`
+selalu SSE (`stream:true`), menyimpan field body tambahan di `extra_body`
+(mis. `profileArn`), dan menerjemahkan SSE menjadi JSON/SSE OpenAI di router.
+Retry refresh mengikuti `401` atau `403` pada wire `responses`.
 
 ## 3. Data belum terverifikasi (pindahan TODO.md, dengan tanggal)
 
 Aturan PRD §33: dilarang mengarang URL, header, atau model id.
+
+### 2026-12-20 — Kiro terverifikasi (Fase 27)
+- Runtime chat: `https://runtime.us-east-1.kiro.dev/v1/responses` (SSE;
+  `/v1/chat/completions` dan `/v1/models` tidak dikenali). Wajib `stream:true`
+  dan `profileArn` di body; `input`/`instructions` dipakai untuk pesan teks.
+- Auth: `Authorization: Bearer <OAuth accessToken>` dari refresh
+  `https://prod.us-east-1.auth.desktop.kiro.dev/refreshToken` (body
+  `{refreshToken}`; balasan `{accessToken, refreshToken, expiresIn, profileArn}`,
+  `expiresIn=3600`). Bearer kedaluwarsa dibalas `403 access_denied`, bukan 401;
+  router retry sekali setelah refresh. API key `ksk_...` + header
+  `tokentype: API_KEY` ada tetapi butuh langganan Pro (belum dipakai; farming
+  memakai refresh token Kiro desktop yang ada).
+- Model: alias produksi `kiro/auto` → upstream `auto` (teks saja; tool calling
+  dan vision belum dipetakan; `usage` token Kiro tidak tersedia → `0/0/0`).
 
 ### 2026-12-15 — Provider belum punya HTTP API terverifikasi
 (asal: Fase 0/Fase 1; `TODO.md` §1 dan §4)
 
 | Provider | Kolom `signup_url`/`refresh_url`/`health_url` | Yang belum diketahui |
 |---|---|---|
-| `kiro` | `NULL` | URL API chat/completions, skema auth (bearer/header khusus), daftar model upstream, apakah IDE-only |
+| `kiro` | `refresh_url` terisi (2026-12-20), `signup_url`/`health_url` `NULL` | `signup_url`/`health_url`; API key `ksk_...` butuh Pro; tool calling/vision |
 | `codebuddy` | `NULL` | sama |
 | `muse` | `NULL` | sama; belum jelas apakah ada HTTP API atau IDE-only |
 | `harbor` | `NULL` | sama |

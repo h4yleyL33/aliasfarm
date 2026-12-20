@@ -89,10 +89,12 @@ import {
   AUTH_STYLES,
   createAdapter,
   deleteAdapter,
+  encodeExtraBody,
   encodeExtraHeaders,
   getAdapter,
   isAllowedBaseUrl,
   listAdapters,
+  parseExtraBody,
   parseExtraHeaders,
   testAdapter,
   toPublicAdapter,
@@ -392,6 +394,7 @@ async function adaptersCreateHandler(c: Context<AppEnv>): Promise<Response> {
       auth_style: style,
       auth_name: authName,
       extra_headers: fields.extra_headers ?? null,
+      extra_body: fields.extra_body ?? null,
       stream_style: fields.stream_style ?? null,
       timeout_ms: fields.timeout_ms as number,
       enabled: fields.enabled ?? false,
@@ -1006,6 +1009,20 @@ function readExtraHeaders(body: Json, forCreate: boolean): string | null | undef
   throw new AppError('VALIDATION', { field: 'extra_headers' });
 }
 
+function readExtraBody(body: Json, forCreate: boolean): string | null | undefined {
+  if (!(forCreate || 'extra_body' in body)) return forCreate ? null : undefined;
+  const value = body.extra_body;
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string') {
+    parseExtraBody(value);
+    return JSON.stringify(parseExtraBody(value));
+  }
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    return encodeExtraBody(value as Record<string, unknown>);
+  }
+  throw new AppError('VALIDATION', { field: 'extra_body' });
+}
+
 function readAdapterFields(body: Json, forCreate: boolean): AdapterPatch {
   const out: AdapterPatch = {};
   if (forCreate || 'base_url' in body) {
@@ -1023,6 +1040,8 @@ function readAdapterFields(body: Json, forCreate: boolean): AdapterPatch {
   }
   const headers = readExtraHeaders(body, forCreate);
   if (headers !== undefined) out.extra_headers = headers;
+  const extraBody = readExtraBody(body, forCreate);
+  if (extraBody !== undefined) out.extra_body = extraBody;
   if ('stream_style' in body) {
     out.stream_style = optionalString(body, 'stream_style', { max: 40 }) ?? null;
   } else if (forCreate) {

@@ -10,9 +10,10 @@ cache, client key, dan kuota.
 
 - Nama resource (Worker, D1, R2, binding) semuanya **aliasfarm**.
 - Sumber kebenaran: PRD `aliasfarm v2.0`. Bukti per fase:
-  [`docs/acceptance/README.md`](docs/acceptance/README.md) (F00–F26).
+  [`docs/acceptance/README.md`](docs/acceptance/README.md) (F00–F27).
 - Status: **Fase 0–25 selesai** (rilis **v1.0.0**, serah terima) + **Fase 26**
-  deploy produksi pertama di akun Cloudflare nyata.
+  deploy produksi pertama di akun Cloudflare nyata + **Fase 27** farming Kiro
+  produksi (`kiro/auto` lewat `/v1/responses`).
 - `mailfarm/` adalah Worker lama yang disimpan sebagai referensi + sumber impor
   data; tidak dipakai runtime aliasfarm.
 
@@ -23,7 +24,7 @@ Klien / Telegram webhook / Email  ──►  Worker aliasfarm (src/index.ts)
                                         ├─ fetch  : Hono app (/api, /v1, /login, /monitor)
                                         ├─ email  : handleInboundEmail (OTP + forward)
                                         └─ scheduled: 5 cron trigger (wrangler.jsonc)
-Bindings: D1 DB (30 tabel aplikasi, migrasi 001–020)
+Bindings: D1 DB (30 tabel aplikasi, migrasi 001–021)
           R2 BACKUP (aliasfarm-backup), R2 ARCHIVE (aliasfarm-archive)
           Vars: MAIL_DOMAINS; Secrets: lihat §Daftar secret
 ```
@@ -84,7 +85,7 @@ git config core.hooksPath .githooks
 #     TELEGRAM_CHAT, FORWARD_TO; MAIL_DOMAINS boleh dari .dev.vars.example)
 cp .dev.vars.example .dev.vars
 
-# 4. Siapkan D1 lokal dari nol (hapus .wrangler/state, migrasi 001–020, seed)
+# 4. Siapkan D1 lokal dari nol (hapus .wrangler/state, migrasi 001–021, seed)
 npm run db:reset:local
 
 # 5. Jalankan lokal
@@ -286,7 +287,7 @@ rute yang ada → `405 METHOD_NOT_ALLOWED` + header `Allow`.
 - [`LIMITS.md`](LIMITS.md) — batas nyata sistem (kuota Cloudflare, biaya R2,
   rate limit, retensi, data belum terverifikasi).
 - [`docs/acceptance/README.md`](docs/acceptance/README.md) — indeks bukti
-  acceptance F00–F26.
+  acceptance F00–F27.
 - [`docs/HANDOVER.md`](docs/HANDOVER.md) — status serah terima & aturan tetap.
 
 ## LIMITS.md
@@ -302,7 +303,7 @@ Akun Free dibatasi 100.000 request/hari dan D1 100.000 baris ditulis/hari.
 
 ```powershell
 . .\scripts\_env.ps1; # cek verify lokal
-npm run db:reset:local     # dari nol: hapus .wrangler/state, migrasi 001-020, seed
+npm run db:reset:local     # dari nol: hapus .wrangler/state, migrasi 001-021, seed
 npm run verify             # typecheck + smoke (260 check) + db:verify
 ```
 

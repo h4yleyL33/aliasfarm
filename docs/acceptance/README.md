@@ -1,4 +1,4 @@
-# Indeks acceptance F00–F26
+# Indeks acceptance F00–F27
 
 Satu baris per fase; tiap berkas memuat output mentah `npm run verify` (atau
 `npm run check` untuk fase awal) dan checklist acceptance fase tersebut.
@@ -30,6 +30,7 @@ Satu baris per fase; tiap berkas memuat output mentah `npm run verify` (atau
 - [F24](F24.md) — hardening (§33, rate limit admin, redaksi log, events cap)
 - [F25](F25.md) — serah terima (legacy dihapus, LIMITS.md, README final, tag v1.0.0)
 - [F26](F26.md) — deploy produksi (cron ≤5, D1 remote, R2 bucket, secret, tail)
+- [F27](F27.md) — Kiro `/v1/responses` + farming produksi (`kiro/auto`)
 
 Catatan: `F24-pra.md` adalah bukti pemeriksaan global sebelum Fase 24 dimulai
 (bukan fase terpisah).
