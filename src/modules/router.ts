@@ -140,14 +140,19 @@ function buildResponsesBody(adapter: AdapterRow, upstreamModel: string, payload:
     if (rawRole === 'system' || rawRole === 'developer') system.push(content);
     else input.push({ role: rawRole === 'assistant' ? 'assistant' : 'user', content });
   }
+  // Kiro /v1/responses menolak `instructions` ("systemPrompt field is not
+  // enabled for this user") serta `temperature`/`top_p`/`max_output_tokens`.
+  // System prompt digabung ke pesan user pertama; parameter sampling diabaikan.
+  if (system.length > 0) {
+    const sysText = system.join('\n\n');
+    const firstUser = input.findIndex((m) => m.role === 'user');
+    if (firstUser >= 0) input[firstUser].content = `${sysText}\n\n${input[firstUser].content}`;
+    else input.unshift({ role: 'user', content: sysText });
+  }
   const body: Record<string, unknown> = { ...extra };
   body.model = upstreamModel;
   body.stream = true;
-  if (system.length > 0) body.instructions = system.join('\n\n');
   body.input = input.length > 0 ? input : '';
-  if (typeof payload.max_tokens === 'number') body.max_output_tokens = payload.max_tokens;
-  if (typeof payload.temperature === 'number') body.temperature = payload.temperature;
-  if (typeof payload.top_p === 'number') body.top_p = payload.top_p;
   return JSON.stringify(body);
 }
 
