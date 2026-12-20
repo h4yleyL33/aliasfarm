@@ -9,7 +9,7 @@
  *   timeout / network / 5xx -> fail_count++, failover
  *   4xx lain -> kembalikan langsung ke client, tanpa failover
  *   2xx -> used_today++, used_total++, last_used=now, header x-router-*
- * Setiap percobaan menulis satu baris `requests` (attempt 1..3).
+ * Setiap percobaan menulis satu baris `requests` (attempt 1..5).
  * `inflight` naik/turun di try/finally, termasuk timeout & stream.
  */
 import type { Context } from 'hono';
@@ -35,7 +35,7 @@ import { consumeClientKeyToken, keyAllowsModel } from './client-keys.js';
 import type { AppEnv } from '../http/admin.js';
 import { enqueueWebhookEvent } from './webhooks.js';
 
-const MAX_ATTEMPTS = 3;
+const MAX_ATTEMPTS = 5;
 const STICKY_MINUTES = 10;
 const RETRY_AFTER_MIN = 30;
 

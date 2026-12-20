@@ -32,6 +32,7 @@ Satu baris per fase; tiap berkas memuat output mentah `npm run verify` (atau
 - [F26](F26.md) — deploy produksi (cron ≤5, D1 remote, R2 bucket, secret, tail)
 - [F27](F27.md) — Kiro `/v1/responses` + farming produksi (`kiro/auto`)
 - [F28](F28.md) — pool multi-provider durable (TokenRouter + Griphub) & 8 sub-agen paralel
+- [F29](F29.md) — 5 akun × 2 konkurensi = 10 slot + model abliterated/uncensored
 
 Catatan: `F24-pra.md` adalah bukti pemeriksaan global sebelum Fase 24 dimulai
 (bukan fase terpisah).
