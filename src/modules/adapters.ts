@@ -346,9 +346,41 @@ export async function testAdapter(
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   const extra = decodeExtraHeaders(row.extra_headers);
   if (extra) Object.assign(headers, extra);
+  const extraBody = decodeExtraBody(row.extra_body) ?? {};
+  // Model untuk tes diambil dari model_map enabled pertama; fallback ke
+  // extra_body.model (responses) lalu ke provider_slug. Sebelumnya untuk
+  // wire OpenAI (non-responses) tes mengirim provider_slug sebagai model
+  // sehingga selalu 400 model_not_found di upstream nyata.
+  const map = await db
+    .prepare('SELECT upstream_model FROM model_map WHERE provider_slug = ? AND enabled = 1 ORDER BY alias ASC LIMIT 1')
+    .bind(row.provider_slug)
+    .first<{ upstream_model: string | null }>();
+  const model =
+    (typeof map?.upstream_model === 'string' && map.upstream_model.length > 0 ? map.upstream_model : null) ??
+    (typeof extraBody.model === 'string' && extraBody.model.length > 0 ? extraBody.model : null) ??
+    (responsesWire ? 'auto' : row.provider_slug);
+  // Token akun juga dipakai untuk wire OpenAI (bearer/header/query), bukan
+  // hanya responses — tanpa ini adapter ber-auth selalu dites tanpa kredensial.
+  const account = await db
+    .prepare(
+      `SELECT COALESCE(access_token, refresh_token) AS token
+         FROM accounts
+        WHERE provider_slug = ? AND COALESCE(access_token, refresh_token) IS NOT NULL
+        ORDER BY id ASC LIMIT 1`,
+    )
+    .bind(row.provider_slug)
+    .first<{ token: string | null }>();
+  const token = account?.token ?? null;
+  if (token) {
+    if (row.auth_style === 'bearer') headers.authorization = `Bearer ${token}`;
+    else if (row.auth_style === 'header' && row.auth_name) headers[row.auth_name] = token;
+    else if (row.auth_style === 'query' && row.auth_name) query.set(row.auth_name, token);
+  }
+
   let url = `${base}/v1/chat/completions`;
   let requestBody: Record<string, unknown> = {
-    model: row.provider_slug,
+    ...extraBody,
+    model,
     messages: [{ role: 'user', content: 'ping' }],
     max_tokens: 1,
   };
@@ -356,29 +388,6 @@ export async function testAdapter(
   if (responsesWire) {
     url = `${base}/v1/responses`;
     headers.accept = 'text/event-stream';
-    const extraBody = decodeExtraBody(row.extra_body) ?? {};
-    const map = await db
-      .prepare('SELECT upstream_model FROM model_map WHERE provider_slug = ? AND enabled = 1 ORDER BY alias ASC LIMIT 1')
-      .bind(row.provider_slug)
-      .first<{ upstream_model: string | null }>();
-    const model =
-      (typeof map?.upstream_model === 'string' && map.upstream_model.length > 0 ? map.upstream_model : null) ??
-      (typeof extraBody.model === 'string' && extraBody.model.length > 0 ? extraBody.model : 'auto');
-    const account = await db
-      .prepare(
-        `SELECT COALESCE(access_token, refresh_token) AS token
-           FROM accounts
-          WHERE provider_slug = ? AND COALESCE(access_token, refresh_token) IS NOT NULL
-          ORDER BY id ASC LIMIT 1`,
-      )
-      .bind(row.provider_slug)
-      .first<{ token: string | null }>();
-    const token = account?.token ?? null;
-    if (token) {
-      if (row.auth_style === 'bearer') headers.authorization = `Bearer ${token}`;
-      else if (row.auth_style === 'header' && row.auth_name) headers[row.auth_name] = token;
-      else if (row.auth_style === 'query' && row.auth_name) query.set(row.auth_name, token);
-    }
     requestBody = { ...extraBody, model, input: 'ping', stream: true };
   }
   if (query.size > 0) {

@@ -2,18 +2,40 @@
 
 ## 1. Fase terakhir yang lulus
 
-- **Fase 27 — dukungan Kiro `/v1/responses` + farming produksi** selesai:
-  Worker `aliasfarm` versi `14bbcfe1-9fde-4838-99ea-5f0aa92a2219` di
-  **https://aliasfarm.afanakhalitputra.workers.dev**; model **`kiro/auto`**
-  aktif dan `POST /v1/chat/completions` sudah 200 (non-stream & stream).
-- Verifikasi lokal terakhir: `npm run db:reset:local` + `npm run verify` →
-  `----- 260 pass / 0 fail -----`, `tabel_aplikasi=30 ... target=30 -> COCOK`,
-  `SEMUA ASSERTION LULUS`.
-- Bukti mentah: `docs/acceptance/F27.md` (dan `docs/acceptance/README.md`
-  mengindeks F00–F27).
-- Fase sebelumnya: Fase 26 deploy produksi (`docs/acceptance/F26.md`).
+- **Fase 28 — pool multi-provider durable (TokenRouter + Griphub) & 8 sub-agen
+  paralel** selesai: Worker `aliasfarm` versi
+  `e2ca2e30-a74c-4142-8274-1b4c9d624963` di
+  **https://aliasfarm.afanakhalitputra.workers.dev**; model
+  `tokenrouter/deepseek-v4.1-flash-1214-free` dan
+  `griphub/deepseek-v4.1-flash` aktif, 8 request paralel lintas 3 provider
+  semuanya 200.
+- Verifikasi lokal terakhir: `npm run verify` → `SEMUA ASSERTION LULUS`
+  (`260 pass / 0 fail`).
+- Bukti mentah: `docs/acceptance/F28.md` (dan `docs/acceptance/README.md`
+  mengindeks F00–F28).
+- Fase sebelumnya: Fase 27 Kiro `/v1/responses` (`docs/acceptance/F27.md`).
 
-## 2. Fase 27 — Kiro `/v1/responses` + produksi farming (selesai)
+## 2. Fase 28 — multi-provider + 8 sub-agen paralel (selesai)
+
+- `testAdapter` untuk wire OpenAI kini memakai `upstream_model` dari
+  `model_map` enabled pertama (fallback `extra_body.model` lalu
+  `provider_slug`) dan mengirim token akun sesuai `auth_style`.
+- Provider produksi: `tokenrouter` (`https://api.tokenrouter.com`, bearer) dan
+  `griphub` (`https://griphubrouter.web.id`, bearer), keduanya status `active`
+  dan adapter `enabled=true` dengan `last_test_status=200`.
+- Model aktif: `tokenrouter/deepseek-v4.1-flash-1214-free` →
+  `deepseek/deepseek-v4.1-flash-1214-free`; `griphub/deepseek-v4.1-flash` →
+  `deepseek-v4.1-flash`; `griphub/deepseek-v4-flash` dinonaktifkan (upstream
+  503 saat tes).
+- Akun: id `2` tokenrouter, id `3` griphub (`state=warm`, `health=ok`,
+  `daily_quota=1000000`, `max_concurrency=32`); id `1` Kiro `daily_quota=1000`,
+  `max_concurrency=8`.
+- OpenCode `aliasfarm` kini 10 model; dua model baru OpenAI-wire memakai
+  `tools:true` (tool calling terbukti lewat `/v1/chat/completions`).
+- Nutaraline belum ditambahkan: API key ada tetapi saldo prepaid akun 402.
+- Bukti mentah: `docs/acceptance/F28.md`.
+
+## 3. Fase 27 — Kiro `/v1/responses` + produksi farming (selesai)
 
 - Migrasi `021_adapter_extra_body.sql` menambah kolom `adapters.extra_body`
   (nullable) untuk field body tambahan; diterapkan ke D1 remote.
@@ -39,7 +61,7 @@
 - Bukti mentah: `docs/acceptance/F27.md`. Batasan: hanya pesan teks; tool
   calling/vision belum dipetakan; usage token gateway `0/0/0`.
 
-## 3. Fase 26 — deploy produksi (selesai)
+## 4. Fase 26 — deploy produksi (selesai)
 
 - Cron dikonsolidasi dari 8 menjadi **5 trigger** di `wrangler.jsonc`:
   `* * * * *`, `*/15 * * * *`, `0 * * * *`, `0 4 * * *`, `0 0 * * *`. Cek MX
@@ -68,7 +90,7 @@
   `1` (`kiro`, `state=created`) sudah dibuat. Gateway chat belum aktif sampai
   adapter/model_map diisi.
 
-## 4. Fase 25 — serah terima (selesai)
+## 5. Fase 25 — serah terima (selesai)
 
 - `legacy/` dihapus (riwayat aman di commit snapshot); `tsconfig.json` tidak
   lagi mengecualikan `legacy`; `tsc --listFiles` dan `wrangler deploy --dry-run`
@@ -85,7 +107,7 @@
   `toLocaleString|toLocaleDateString|getHours|getDate(` di `src/` kosong.
 - Sesi berikutnya: tidak ada fase lanjutan; serah terima selesai.
 
-## 5. Aturan tetap yang wajib dipatuhi sesi berikutnya
+## 6. Aturan tetap yang wajib dipatuhi sesi berikutnya
 
 - Envelope error: `{error, code, message, detail?}` (code enum tertutup; tanpa stack trace).
 - `VALIDATION` → HTTP **422**; `CONFLICT` → HTTP **409**.
@@ -105,7 +127,7 @@
   `npm run verify` (`npm.cmd` di Windows/MinGit, `npm` di POSIX). Clone baru:
   `git config core.hooksPath .githooks`.
 
-## 6. Daftar berkas kunci
+## 7. Daftar berkas kunci
 
 - `README.md` — ringkasan, arsitektur, prasyarat, setup dari nol, secret, tabel
   rute lengkap, indeks runbook, LIMITS.md, verify sebelum push.
@@ -121,7 +143,7 @@
 - `.githooks/pre-push` — hook lokal: `npm run verify || exit 1` sebelum push
   (`core.hooksPath` = `.githooks`).
 
-## 7. Pembersihan registri skill (sesi ini, di luar kode aliasfarm)
+## 8. Pembersihan registri skill (sesi ini, di luar kode aliasfarm)
 
 - Di-rename menjadi `.disabled`:
   - `%USERPROFILE%\.config\opencode\skills` → `skills.disabled` (direktori kosong).
@@ -154,3 +176,4 @@
     MCP `tavily_search`/`tavily_extract`.
   - `~/.gemini/config/plugins/antigravity-flow/rules/AGENTS.md` — tidak merujuk skill; hanya
     subagent `browser`.
+
