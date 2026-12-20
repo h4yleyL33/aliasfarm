@@ -2,19 +2,41 @@
 
 ## 1. Fase terakhir yang lulus
 
-- **Fase 29 — 5 akun × 2 konkurensi = 10 slot + model abliterated/uncensored**
+- **Fase 30 — provider gratis uncensored/abliterated: Abliterated.cc + Mancer**
   selesai: Worker `aliasfarm` versi
   `5807eb1f-1411-403e-90c3-347c91c5de71` di
-  **https://aliasfarm.afanakhalitputra.workers.dev**; 10 request paralel per
-  provider (TokenRouter, Griphub, Kiro) semuanya 200; model abliterated
-  Griphub aktif.
+  **https://aliasfarm.afanakhalitputra.workers.dev**; dua provider baru
+  aktif (`abliterated/uncensored`, `mancer/mytholite`), `/v1/models` kini 14
+  alias, OpenCode `aliasfarm` 14 model.
 - Verifikasi lokal terakhir: `npm run verify` → `SEMUA ASSERTION LULUS`.
-- Bukti mentah: `docs/acceptance/F29.md` (dan `docs/acceptance/README.md`
-  mengindeks F00–F29).
-- Fase sebelumnya: Fase 28 multi-provider TokenRouter + Griphub
-  (`docs/acceptance/F28.md`).
+- Bukti mentah: `docs/acceptance/F30.md` (dan `docs/acceptance/README.md`
+  mengindeks F00–F30).
+- Fase sebelumnya: Fase 29 5 akun × 2 konkurensi + abliterated Griphub
+  (`docs/acceptance/F29.md`).
 
-## 2. Fase 29 — 10 slot konkurensi + abliterated/uncensored (selesai)
+## 2. Fase 30 — provider gratis uncensored/abliterated (selesai)
+
+- **Abliterated.cc** (`abliterated/uncensored`): daftar via API email domain
+  `haylelee.site`, klaim trial `$0.50` 7 hari lewat email yang ditangkap
+  Worker (`otps`), adapter bearer `https://api.abliterated.cc`, tools:true
+  terverifikasi. Trial saja (`trial_kind=throwaway`), habis 7 hari/saldo.
+- **Mancer AI** (`mancer/mytholite`): daftar via Auth0 dengan alias
+  `haylelee.site`, API key dibuat lewat endpoint akun, model gratis permanen
+  `mytholite` (harga 0). Upstream `https://neuro.mancer.tech/oai`, kualitas
+  terbatas dan tools:false (upstream menolak `tool_choice:auto`).
+- Akun baru: id 12 `aliasfarm-abliterated@haylelee.site`, id 13
+  `aliasfarm-mancer@haylelee.site`; kunci di
+  `~/.config/opencode/kunci-abliterated.txt` dan `kunci-mancer.txt`.
+- Aliases `aliasfarm-abliterated@haylelee.site` dan
+  `aliasfarm-mancer@haylelee.site` ditambahkan di tabel `aliases` untuk
+  menangkap email verifikasi di `otps`.
+- Kandidat gratis lain (Venice, NeverRefuse, NanoGPT) belum ditambahkan:
+  butuh login/akun tanpa jalur API instan. OpenUncensored/Arli/Featherless/
+  NEAR berbayar.
+- Tidak ada perubahan kode aplikasi/deploy pada fase ini.
+- Bukti mentah: `docs/acceptance/F30.md`.
+
+## 3. Fase 29 — 10 slot konkurensi + abliterated/uncensored (selesai)
 
 - `MAX_ATTEMPTS` router 3 → 5 dan migrasi `022_requests_attempt_5.sql`
   (CHECK `requests.attempt BETWEEN 1 AND 5`) sehingga 5 akun ×
@@ -33,7 +55,7 @@
 - OpenCode `aliasfarm` kini 12 model (termasuk 2 model abliterated baru).
 - Bukti mentah: `docs/acceptance/F29.md`.
 
-## 3. Fase 28 — multi-provider + 8 sub-agen paralel (selesai)
+## 4. Fase 28 — multi-provider + 8 sub-agen paralel (selesai)
 
 - `testAdapter` untuk wire OpenAI kini memakai `upstream_model` dari
   `model_map` enabled pertama (fallback `extra_body.model` lalu
@@ -53,7 +75,7 @@
 - Nutaraline belum ditambahkan: API key ada tetapi saldo prepaid akun 402.
 - Bukti mentah: `docs/acceptance/F28.md`.
 
-## 4. Fase 27 — Kiro `/v1/responses` + produksi farming (selesai)
+## 5. Fase 27 — Kiro `/v1/responses` + produksi farming (selesai)
 
 - Migrasi `021_adapter_extra_body.sql` menambah kolom `adapters.extra_body`
   (nullable) untuk field body tambahan; diterapkan ke D1 remote.
@@ -79,7 +101,7 @@
 - Bukti mentah: `docs/acceptance/F27.md`. Batasan: hanya pesan teks; tool
   calling/vision belum dipetakan; usage token gateway `0/0/0`.
 
-## 5. Fase 26 — deploy produksi (selesai)
+## 6. Fase 26 — deploy produksi (selesai)
 
 - Cron dikonsolidasi dari 8 menjadi **5 trigger** di `wrangler.jsonc`:
   `* * * * *`, `*/15 * * * *`, `0 * * * *`, `0 4 * * *`, `0 0 * * *`. Cek MX
@@ -108,7 +130,7 @@
   `1` (`kiro`, `state=created`) sudah dibuat. Gateway chat belum aktif sampai
   adapter/model_map diisi.
 
-## 6. Fase 25 — serah terima (selesai)
+## 7. Fase 25 — serah terima (selesai)
 
 - `legacy/` dihapus (riwayat aman di commit snapshot); `tsconfig.json` tidak
   lagi mengecualikan `legacy`; `tsc --listFiles` dan `wrangler deploy --dry-run`
@@ -125,7 +147,7 @@
   `toLocaleString|toLocaleDateString|getHours|getDate(` di `src/` kosong.
 - Sesi berikutnya: tidak ada fase lanjutan; serah terima selesai.
 
-## 7. Aturan tetap yang wajib dipatuhi sesi berikutnya
+## 8. Aturan tetap yang wajib dipatuhi sesi berikutnya
 
 - Envelope error: `{error, code, message, detail?}` (code enum tertutup; tanpa stack trace).
 - `VALIDATION` → HTTP **422**; `CONFLICT` → HTTP **409**.
@@ -145,7 +167,7 @@
   `npm run verify` (`npm.cmd` di Windows/MinGit, `npm` di POSIX). Clone baru:
   `git config core.hooksPath .githooks`.
 
-## 8. Daftar berkas kunci
+## 9. Daftar berkas kunci
 
 - `README.md` — ringkasan, arsitektur, prasyarat, setup dari nol, secret, tabel
   rute lengkap, indeks runbook, LIMITS.md, verify sebelum push.
@@ -161,7 +183,7 @@
 - `.githooks/pre-push` — hook lokal: `npm run verify || exit 1` sebelum push
   (`core.hooksPath` = `.githooks`).
 
-## 9. Pembersihan registri skill (sesi ini, di luar kode aliasfarm)
+## 10. Pembersihan registri skill (sesi ini, di luar kode aliasfarm)
 
 - Di-rename menjadi `.disabled`:
   - `%USERPROFILE%\.config\opencode\skills` → `skills.disabled` (direktori kosong).
