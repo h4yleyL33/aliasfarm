@@ -128,6 +128,18 @@ function flattenContent(content: unknown): string {
   return '';
 }
 
+function buildChatBody(adapter: AdapterRow, upstreamModel: string, payload: Json): string {
+  const extra = parseExtraBody(adapter.extra_body);
+  const body: Record<string, unknown> = { ...payload, ...extra };
+  // extra_body dengan nilai null berarti hapus field dari payload klien
+  // (mis. {"tools":null,"tool_choice":null} untuk upstream yang menolak tools).
+  for (const [key, value] of Object.entries(extra)) {
+    if (value === null) delete body[key];
+  }
+  body.model = upstreamModel;
+  return JSON.stringify(body);
+}
+
 function buildResponsesBody(adapter: AdapterRow, upstreamModel: string, payload: Json): string {
   const extra = parseExtraBody(adapter.extra_body);
   const messages = Array.isArray(payload.messages) ? (payload.messages as Record<string, unknown>[]) : [];
@@ -444,7 +456,7 @@ async function attemptAccount(args: {
   const responsesWire = adapter.stream_style === 'responses';
   const bodyText = responsesWire
     ? buildResponsesBody(adapter, upstreamModel, payload)
-    : JSON.stringify({ ...payload, model: upstreamModel });
+    : buildChatBody(adapter, upstreamModel, payload);
 
   let released = false;
   const release = async (): Promise<void> => {
