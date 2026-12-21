@@ -2,7 +2,16 @@
 
 ## 1. Fase terakhir yang lulus
 
-- **Fase 34 — tambah akun TokenRouter otomatis dari dashboard** selesai:
+- **Fase 35 - soft-disable Mancer & Griphub** selesai di D1 produksi:
+  `model_map.enabled=0`, `adapters.enabled=0`, `providers.status='skip'`
+  (baris akun/provider dipertahankan untuk rollback). Router membalas `404
+  MODEL_NOT_FOUND` untuk alias `griphub/*` dan `mancer/mytholite`; alias
+  TokenRouter tetap `HTTP 200`. OpenCode dibersihkan: blok `provider.griphub`,
+  model `griphub-*` dan `mancer-mytholite`, serta agent `worker-griphub.md` /
+  `worker-mancer.md` dihapus; agent yang sebelumnya memakai Griphub kembali ke
+  `aliasfarm/tokenrouter-deepseek-v4.1-flash-1214-free`. Bukti:
+  `docs/acceptance/F35.md`.
+- **Fase 34 - tambah akun TokenRouter otomatis dari dashboard** selesai:
   dashboard punya section **Tambah akun TokenRouter (otomatis)** (jumlah 1–10,
   tombol **Daftar Otomatis**, tabel job, **Coba Lagi**). Job masuk tabel
   `signup_jobs`; agen lokal `scripts/signup-agent.mjs` (`npm run signup:agent`)
