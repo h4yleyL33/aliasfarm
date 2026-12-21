@@ -39,6 +39,7 @@ Satu baris per fase; tiap berkas memuat output mentah `npm run verify` (atau
 - [F33](F33.md) — distribusi kandidat router + cooldown TokenRouter 3 menit
 - [F34](F34.md) - tambah akun TokenRouter otomatis dari dashboard (antrean `signup_jobs` + agen lokal Playwright)
 - [F35](F35.md) - soft-disable Mancer & Griphub di D1 produksi + bersihkan OpenCode
+- [F36](F36.md) - perbaikan 503 `NO_ACCOUNT all_throttled`: failover 10 akun + pemulihan `inflight` basi
 
 Catatan: `F24-pra.md` adalah bukti pemeriksaan global sebelum Fase 24 dimulai
 (bukan fase terpisah).

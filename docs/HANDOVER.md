@@ -2,6 +2,16 @@
 
 ## 1. Fase terakhir yang lulus
 
+- **Fase 36 - perbaikan 503 `NO_ACCOUNT all_throttled` TokenRouter** selesai:
+  `MAX_ATTEMPTS` dinaikkan 5 -> 10 (migrasi `024_requests_attempt_10.sql`,
+  `requests.attempt` CHECK 1..10 diterapkan ke D1 remote) dan router kini
+  mereset `inflight` basi (> 10 menit tanpa pemakaian sukses) sebelum query
+  kandidat. Pembersihan awal D1 remote: 22 akun macet dibersihkan, eligible
+  naik dari 21 -> 42. Worker produksi versi
+  `169907d0-96d9-412d-a0ba-2c7d0afccf93`. Uji produksi: 1 request tunggal 200
+  (`attempts=1`), 12 request paralel 12/12 HTTP 200 dengan attempts 1-3;
+  log D1 tidak menunjukkan 503 baru dan `inflight` kembali normal. Verifikasi
+  `smoke` 263 pass / 0 fail; `db:verify` lulus. Bukti: `docs/acceptance/F36.md`.
 - **Fase 35 - soft-disable Mancer & Griphub** selesai di D1 produksi:
   `model_map.enabled=0`, `adapters.enabled=0`, `providers.status='skip'`
   (baris akun/provider dipertahankan untuk rollback). Router membalas `404
@@ -35,10 +45,10 @@
 - **Fase 32 — auto-refill akun Abliterated.cc** selesai; cron tiap menit
   menambah akun Abliterated baru saat akun sehat < target (default 2), status
   `402` di-failover + cooldown 1 hari.
-- Verifikasi lokal terakhir: `npm run verify` → `260 pass / 0 fail`,
+- Verifikasi lokal terakhir: `npm run verify` → `263 pass / 0 fail`,
   `SEMUA ASSERTION LULUS`; `db:verify` 31 tabel.
-- Bukti mentah: `docs/acceptance/F34.md`, `F33.md`, `F32.md` (dan
-  `docs/acceptance/README.md` mengindeks F00–F34).
+- Bukti mentah: `docs/acceptance/F36.md`, `F35.md`, `F34.md`, `F33.md`,
+  `F32.md` (dan `docs/acceptance/README.md` mengindeks F00–F34).
 - Fase sebelumnya: Fase 31 fix Mancer + nama akun normal
   (`docs/acceptance/F31.md`).
 

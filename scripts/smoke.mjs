@@ -224,6 +224,16 @@ function purgeFixtures(label) {
         ['DELETE FROM providers WHERE slug LIKE ?', 'f24-%'],
         ['DELETE FROM domains WHERE domain LIKE ?', 'f24-%'],
         ['DELETE FROM domains WHERE domain LIKE ?', 'f24.%'],
+        // Fase 36: failover 10 akun + pemulihan inflight basi.
+        ['DELETE FROM requests WHERE provider_slug LIKE ?', 'f36-%'],
+        ['DELETE FROM model_map WHERE provider_slug LIKE ?', 'f36-%'],
+        ['DELETE FROM model_map WHERE alias LIKE ?', 'f36-%'],
+        ['DELETE FROM adapters WHERE provider_slug LIKE ?', 'f36-%'],
+        ['DELETE FROM circuits WHERE provider_slug LIKE ?', 'f36-%'],
+        ['DELETE FROM sticky WHERE provider_slug LIKE ?', 'f36-%'],
+        ['DELETE FROM events WHERE ref LIKE ?', 'f36-%'],
+        ['DELETE FROM accounts WHERE provider_slug LIKE ?', 'f36-%'],
+        ['DELETE FROM providers WHERE slug LIKE ?', 'f36-%'],
       ];
       let total = 0;
       for (const [sql, pattern] of steps) total += db.prepare(sql).run(pattern).changes;
@@ -7023,6 +7033,110 @@ try {
         runSql("DELETE FROM events WHERE kind = 'f24.bulk'");
         runSql("DELETE FROM events WHERE kind = 'events.pruned'");
       }
+    });
+
+    // Fase 36: failover TokenRouter hingga 10 percobaan + pemulihan inflight basi.
+    const F36_PROVIDER = 'f36-r';
+    const F36_ALIAS = 'f36-r/m1';
+    const f36 = { ids: [] };
+
+    await check('F36 fixture: provider f36-r + 7 akun aktif max_concurrency=1', async () => {
+      const prov = await postJson('/api/providers', { slug: F36_PROVIDER, name: 'F36 Router' });
+      expect(prov.status === 201, `provider f36-r: ${prov.status} ${prov.raw.slice(0, 200)}`);
+      const adapter = await postJson('/api/adapters', {
+        provider_slug: F36_PROVIDER,
+        base_url: F6_MOCK_BASE,
+        auth_style: 'bearer',
+        extra_headers: { 'x-mock-ua': F6_MOCK_UA },
+        timeout_ms: 5000,
+      });
+      expect(adapter.status === 201, `adapter f36-r: ${adapter.status} ${adapter.raw.slice(0, 200)}`);
+      const tested = await postJson(`/api/adapters/${F36_PROVIDER}/test`, {});
+      expect(tested.status === 200 && tested.body?.status === 200, `test adapter f36-r: ${tested.raw.slice(0, 200)}`);
+      const enabled = await patchJson(`/api/adapters/${F36_PROVIDER}`, { enabled: true });
+      expect(enabled.status === 200, `enable adapter f36-r: ${enabled.status} ${enabled.raw.slice(0, 200)}`);
+      const map = await postJson('/api/model_map', {
+        alias: F36_ALIAS,
+        provider_slug: F36_PROVIDER,
+        upstream_model: 'up-model-1',
+        tier: 'cheap',
+        cache_ttl: 0,
+      });
+      expect(map.status === 201, `model_map f36-r/m1: ${map.status} ${map.raw.slice(0, 200)}`);
+      for (let i = 0; i < 7; i += 1) {
+        const created = await postJson('/api/accounts', {
+          alias: `f36-a${i + 1}@f36.test`,
+          provider_slug: F36_PROVIDER,
+          email: `f36-a${i + 1}@f36.test`,
+          state: 'active',
+          health: 'ok',
+          daily_quota: 100,
+          max_concurrency: 1,
+        });
+        expect(created.status === 201, `akun f36-a${i + 1}: ${created.status} ${created.raw.slice(0, 200)}`);
+        f36.ids.push(created.body.account.id);
+      }
+      return `provider=${F36_PROVIDER} akun=${f36.ids.join(',')}`;
+    });
+
+    await check('F36 (a) 5 akun 429 lalu akun ke-6 200 -> HTTP 200 attempts=6 (bukan 503 all_throttled)', async () => {
+      for (let i = 0; i < 7; i += 1) {
+        const token = i < 5 ? 'code:429' : 'code:200';
+        runSql(
+          `UPDATE accounts
+              SET state = 'active', health = 'ok', daily_quota = 100, max_concurrency = 1,
+                  used_today = 0, used_total = 0, inflight = 0, cooldown_until = NULL,
+                  access_token = ?, refresh_token = NULL, last_used = ?
+            WHERE id = ?`,
+          [token, `2026-02-01 00:00:0${i}`, f36.ids[i]],
+        );
+      }
+      runSql('DELETE FROM requests WHERE provider_slug = ?', [F36_PROVIDER]);
+      const res = await fetch(`${BASE}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${ROUTER_KEY}` },
+        body: JSON.stringify({ model: F36_ALIAS, messages: [{ role: 'user', content: 'halo f36' }] }),
+      });
+      const raw = await res.text();
+      const body = parseJson(raw);
+      expect(res.status === 200, `failover 10: ${res.status} ${raw.slice(0, 200)}`);
+      expect(res.headers.get('x-router-attempts') === '6', `attempts=${res.headers.get('x-router-attempts')} (harus 6)`);
+      const rows = allSql('SELECT attempt, status, err FROM requests WHERE provider_slug = ? ORDER BY rowid ASC', [F36_PROVIDER]);
+      expect(rows.length === 6, `baris requests=${rows.length} (harus 6)`);
+      expect(rows.slice(0, 5).every((r) => r.status === 429 && r.err === 'rate_limited'), `5 baris 429: ${JSON.stringify(rows)}`);
+      expect(rows[5].status === 200 && rows[5].attempt === 6, `baris ke-6: ${JSON.stringify(rows[5])}`);
+      const cooled = allSql("SELECT COUNT(*) AS n FROM accounts WHERE provider_slug = ? AND cooldown_until > datetime('now')", [F36_PROVIDER])[0].n;
+      expect(cooled === 5, `akun cooling=${cooled} (harus 5)`);
+      return `http=200 attempts=${res.headers.get('x-router-attempts')} requests=${rows.length} cooling=${cooled} content=${JSON.stringify(body?.choices?.[0]?.message?.content ?? '').slice(0, 30)}`;
+    });
+
+    await check('F36 (b) inflight basi > 10 menit dipulihkan -> akun dipilih lagi, HTTP 200 attempts=1', async () => {
+      for (let i = 0; i < 7; i += 1) {
+        const token = i < 6 ? 'code:429' : 'code:200';
+        const lastUsed = i === 6 ? '2020-01-01 00:00:00' : `2026-02-01 00:00:0${i}`;
+        runSql(
+          `UPDATE accounts
+              SET state = 'active', health = 'ok', daily_quota = 100, max_concurrency = 1,
+                  used_today = 0, used_total = 0, inflight = ?, cooldown_until = NULL,
+                  access_token = ?, refresh_token = NULL, last_used = ?
+            WHERE id = ?`,
+          [i === 6 ? 1 : 0, token, lastUsed, f36.ids[i]],
+        );
+      }
+      runSql('DELETE FROM requests WHERE provider_slug = ?', [F36_PROVIDER]);
+      const res = await fetch(`${BASE}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${ROUTER_KEY}` },
+        body: JSON.stringify({ model: F36_ALIAS, messages: [{ role: 'user', content: 'halo f36 basi' }] }),
+      });
+      const raw = await res.text();
+      expect(res.status === 200, `pulih inflight: ${res.status} ${raw.slice(0, 200)}`);
+      expect(res.headers.get('x-router-attempts') === '1', `attempts=${res.headers.get('x-router-attempts')} (harus 1)`);
+      const acc = allSql('SELECT inflight FROM accounts WHERE id = ?', [f36.ids[6]])[0];
+      expect(Number(acc.inflight) === 0, `inflight akun basi setelah request=${acc.inflight} (harus 0)`);
+      const rows = allSql('SELECT attempt, status FROM requests WHERE provider_slug = ? ORDER BY rowid ASC', [F36_PROVIDER]);
+      expect(rows.length === 1 && rows[0].status === 200, `baris requests: ${JSON.stringify(rows)}`);
+      return `http=200 attempts=1 inflight_akhir=0 requests=${rows.length}`;
     });
   } finally {
     runSql("UPDATE settings SET value = '0' WHERE key IN ('router_enabled', 'maintenance', 'purge_enabled')");

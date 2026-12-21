@@ -405,12 +405,16 @@ mustFail(
   "INSERT INTO aliases (alias, domain, recovery_alias) VALUES ('zz-loop@probe.f01','probe.f01','zz-loop@probe.f01')",
 );
 mustSucceed(
-  'requests.attempt = 4 (pool 5 akun)',
+  'requests.attempt = 4 (pool 10 akun)',
   "INSERT INTO requests (attempt) VALUES (4)",
 );
+mustSucceed(
+  'requests.attempt = 10 (pool 10 akun)',
+  "INSERT INTO requests (attempt) VALUES (10)",
+);
 mustFail(
-  'requests.attempt = 6',
-  "INSERT INTO requests (attempt) VALUES (6)",
+  'requests.attempt = 11',
+  "INSERT INTO requests (attempt) VALUES (11)",
 );
 mustFail(
   'requests.attempt = 0',

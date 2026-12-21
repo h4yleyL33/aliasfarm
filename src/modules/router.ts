@@ -1,9 +1,10 @@
 /**
  * M13 (Fase 8) — router inti: POST /v1/chat/completions.
  *
- * Alur: validasi body -> alias model_map (404 MODEL_NOT_FOUND) -> query
- * kandidat PRD §20 (maks 5, pakai maks 3 akun berbeda) -> sticky x-session-id
- * (hash, 10 menit, hanya bila akun masih eligible) -> loop percobaan:
+ * Alur: validasi body -> alias model_map (404 MODEL_NOT_FOUND) -> pulihkan
+ * inflight basi -> query kandidat PRD §20 (pool 60, maks 10 percobaan upstream)
+ * -> sticky x-session-id (hash, 10 menit, hanya bila akun masih eligible)
+ * -> loop percobaan:
  *   401 -> refresh sekali per akun, retry akun sama; masih/gagal -> failover
  *   429 -> cooldown_until +3 menit, failover
  *   timeout / network / 5xx -> fail_count++, failover
@@ -35,7 +36,7 @@ import { consumeClientKeyToken, keyAllowsModel } from './client-keys.js';
 import type { AppEnv } from '../http/admin.js';
 import { enqueueWebhookEvent } from './webhooks.js';
 
-const MAX_ATTEMPTS = 5;
+const MAX_ATTEMPTS = 10;
 const STICKY_MINUTES = 10;
 const RETRY_AFTER_MIN = 30;
 
@@ -1109,6 +1110,19 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
     c.header('Retry-After', String(await circuitRetryAfterSeconds(env.DB, providerSlug)));
     throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug, reason: 'circuit_open' });
   }
+
+  // Pulihkan slot inflight yang macet (mis. stream dibatalkan tanpa cancel).
+  // Request berjalan maksimal timeout_ms (<= 2 menit), jadi inflight tanpa
+  // pemakaian sukses > 10 menit aman dianggap basi.
+  await env.DB.prepare(
+    `UPDATE accounts
+        SET inflight = 0
+      WHERE provider_slug = ?
+        AND inflight > 0
+        AND COALESCE(last_used, created_at) < datetime('now', '-10 minutes')`,
+  )
+    .bind(providerSlug)
+    .run();
 
   // Query kandidat PRD §20 persis, urutan p.score DESC, used_today ASC, last_used ASC.
   const candidatesResult = await env.DB.prepare(
