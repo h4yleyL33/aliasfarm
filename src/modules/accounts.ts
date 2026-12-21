@@ -191,6 +191,8 @@ export interface CreateAccountInput {
   warmup_day?: number;
   daily_quota?: number | null;
   max_concurrency?: number;
+  /** Password yang sudah ditentukan pemanggil internal (mis. antrean signup); tetap disegel. */
+  password_plain?: string;
   /** Bila true, password acak dibuat dan disegel; teks aslinya dikembalikan sekali. */
   with_password?: boolean;
   /** Bila true, secret TOTP dibuat dan disegel; teks aslinya dikembalikan sekali. */
@@ -221,7 +223,14 @@ export async function createAccount(
   let backupSealed = { ct: '', iv: '' };
   let keyVersion = 1;
 
-  if (input.with_password) {
+  if (input.password_plain !== undefined) {
+    if (typeof input.password_plain !== 'string' || input.password_plain.length < 8) {
+      throw new AppError('VALIDATION', { field: 'password' });
+    }
+    const sealed = await sealSecret(env, input.password_plain);
+    passwordSealed = sealed.sealed;
+    keyVersion = sealed.keyVersion;
+  } else if (input.with_password) {
     secrets.password = generatePassword();
     const sealed = await sealSecret(env, secrets.password);
     passwordSealed = sealed.sealed;
@@ -253,8 +262,8 @@ export async function createAccount(
       input.provider_slug,
       personaId,
       input.email,
-      input.with_password ? passwordSealed.ct : null,
-      input.with_password ? passwordSealed.iv : null,
+      input.with_password || input.password_plain !== undefined ? passwordSealed.ct : null,
+      input.with_password || input.password_plain !== undefined ? passwordSealed.iv : null,
       input.with_totp ? totpSealed.ct : null,
       input.with_totp ? totpSealed.iv : null,
       input.with_backup_codes ? backupSealed.ct : null,

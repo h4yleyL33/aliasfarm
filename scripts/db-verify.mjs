@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const D1_DIR = join(ROOT, '.wrangler', 'state', 'v3', 'd1', 'miniflare-D1DatabaseObject');
-const EXPECTED_TABLES = 30;
+const EXPECTED_TABLES = 31;
 
 const failures = [];
 const line = (text = '') => console.log(text);

@@ -2,18 +2,32 @@
 
 ## 1. Fase terakhir yang lulus
 
+- **Fase 34 — tambah akun TokenRouter otomatis dari dashboard** selesai:
+  dashboard punya section **Tambah akun TokenRouter (otomatis)** (jumlah 1–10,
+  tombol **Daftar Otomatis**, tabel job, **Coba Lagi**). Job masuk tabel
+  `signup_jobs`; agen lokal `scripts/signup-agent.mjs` (`npm run signup:agent`)
+  mengklaim job lewat `POST /api/signup-jobs/claim`, signup via Playwright +
+  Turnstile, ambil OTP via `GET /api/otp/:alias`, buat API key, verifikasi, lalu
+  lapor `POST /api/signup-jobs/:id/complete`. Worker membuat akun `tokenrouter`
+  (`warm`, `ok`, `warmup_day=8`, `daily_quota=1000000`, `max_concurrency=1`).
+  Migrasi `023_signup_jobs.sql` diterapkan ke D1 remote; Worker versi
+  `c32c035d-afc3-4788-a6f2-f9dea05a6ad9` (redeploy akhir setelah teks bantuan dashboard).
+- Uji nyata: job #1 alias `tokenrouter-blx6gljs@haylelee.site` selesai, akun
+  id `195` masuk pool, request router via akun 195 `HTTP 200`
+  (`x-router-account=195`). IP rumah kena limit pendaftaran TokenRouter; agen
+  mendukung `TR_PROXY` dan retry via dashboard berhasil dengan proxy.
 - **Fase 33 — distribusi kandidat router + cooldown TokenRouter 3 menit**
   selesai: kandidat query `LIMIT 60`, `inflight_full` tidak menghabiskan
   `MAX_ATTEMPTS=5`, `attempt` hanya naik untuk percobaan upstream nyata, dan
   cooldown `429` TokenRouter menjadi 3 menit. Deploy produksi versi
   `22589420-5477-4a17-8307-1c5568339f0c`.
-- Fase sebelumnya: **Fase 32 — auto-refill akun Abliterated.cc** selesai;
-  Worker `aliasfarm` di **https://aliasfarm.afanakhalitputra.workers.dev**,
-  cron tiap menit menambah akun Abliterated baru saat akun sehat < target
-  (default 2), status `402` di-failover + cooldown 1 hari.
-- Verifikasi lokal terakhir: `npm run verify` → `SEMUA ASSERTION LULUS`.
-- Bukti mentah: `docs/acceptance/F33.md`, `docs/acceptance/F32.md` (dan
-  `docs/acceptance/README.md` mengindeks F00–F33).
+- **Fase 32 — auto-refill akun Abliterated.cc** selesai; cron tiap menit
+  menambah akun Abliterated baru saat akun sehat < target (default 2), status
+  `402` di-failover + cooldown 1 hari.
+- Verifikasi lokal terakhir: `npm run verify` → `260 pass / 0 fail`,
+  `SEMUA ASSERTION LULUS`; `db:verify` 31 tabel.
+- Bukti mentah: `docs/acceptance/F34.md`, `F33.md`, `F32.md` (dan
+  `docs/acceptance/README.md` mengindeks F00–F34).
 - Fase sebelumnya: Fase 31 fix Mancer + nama akun normal
   (`docs/acceptance/F31.md`).
 

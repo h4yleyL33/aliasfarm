@@ -155,6 +155,17 @@ import {
 } from '../modules/assets.js';
 import { addCredit, burnReport, creditHistory, lowCreditReport } from '../modules/credits.js';
 import { runAbliteratedRefill } from '../modules/refill.js';
+import {
+  SIGNUP_BATCH_MAX,
+  SIGNUP_JOBS_LIST_DEFAULT,
+  SIGNUP_JOBS_LIST_MAX,
+  claimSignupJob,
+  completeSignupJob,
+  createSignupJobs,
+  listSignupJobs,
+  retrySignupJob,
+  updateSignupJobProgress,
+} from '../modules/signup-jobs.js';
 import { listRescue, patchRescue } from '../modules/rescue.js';
 import {
   WEBHOOK_EVENTS,
@@ -196,7 +207,7 @@ export type AppEnv = {
 };
 
 /**
- * Admin API — RUTE MESIN. Semua rute di sini wajib `API_KEY` lewat header
+ * Admin API â€” RUTE MESIN. Semua rute di sini wajib `API_KEY` lewat header
  * `x-api-key: <API_KEY>` atau `Authorization: Bearer <API_KEY>` (keduanya
  * dibandingkan waktu-konstan). Cookie sesi dashboard TIDAK diterima di rute
  * mesin; cookie hanya sah di rute dashboard (app `dashboard` di bawah).
@@ -249,7 +260,7 @@ admin.use('*', async (c, next) => {
 });
 
 /**
- * Dashboard API — RUTE DASHBOARD. Hanya cookie sesi `af_session` yang valid
+ * Dashboard API â€” RUTE DASHBOARD. Hanya cookie sesi `af_session` yang valid
  * (hasil `POST /api/login`); header `x-api-key`/Bearer tidak diterima. Mutasi
  * (non-GET/HEAD/OPTIONS) wajib `x-csrf` yang cocok dengan cookie `af_csrf`
  * (403 FORBIDDEN bila tidak). Middleware ini juga dipakai rute `/api/logout`
@@ -826,7 +837,7 @@ admin.post('/alias/backfill-recovery', async (c) => {
   return c.json(result);
 });
 
-/** Fase 13 (M11): purge & arsip — tanpa apply = dry-run, `?apply=1` = eksekusi. */
+/** Fase 13 (M11): purge & arsip â€” tanpa apply = dry-run, `?apply=1` = eksekusi. */
 admin.post('/purge', async (c) => {
   if (c.req.query('apply') === '1') {
     const result = await purgeApply(c.env);
@@ -1094,7 +1105,7 @@ admin.post('/model_map', (c) => modelMapCreateHandler(c));
 
 admin.get('/model_map', (c) => modelMapListHandler(c));
 
-/** M15: editor model_map — ubah enabled / upstream_model / tier / cache_ttl. */
+/** M15: editor model_map â€” ubah enabled / upstream_model / tier / cache_ttl. */
 admin.patch('/model_map/:provider/:model', (c) => modelMapPatchHandler(c));
 
 // ---------- M14/M15: circuit breaker & cache (Fase 9) ----------
@@ -1403,6 +1414,33 @@ dashboard.patch('/adapters/:slug', (c) => adaptersPatchHandler(c));
 dashboard.post('/adapters/:slug/test', (c) => adaptersTestHandler(c));
 dashboard.get('/rescue', (c) => rescueListHandler(c));
 dashboard.patch('/rescue/:id', (c) => rescuePatchHandler(c));
+
+// ---------- Fase 34: antrean signup TokenRouter (agen lokal) ----------
+
+dashboard.get('/signup-jobs', async (c) => {
+  const limit = parseQueryInt(
+    c.req.query('limit'),
+    'limit',
+    SIGNUP_JOBS_LIST_DEFAULT,
+    1,
+    SIGNUP_JOBS_LIST_MAX,
+  );
+  const jobs = await listSignupJobs(c.env.DB, limit);
+  return c.json({ jobs, count: jobs.length });
+});
+
+dashboard.post('/signup-jobs', async (c) => {
+  const body = readJsonObject(c.get('bodyBytes'));
+  const count = optionalInt(body, 'count', { min: 1, max: SIGNUP_BATCH_MAX }) ?? 1;
+  const jobs = await createSignupJobs(c.env, count);
+  return c.json({ jobs, count: jobs.length }, 201 as ContentfulStatusCode);
+});
+
+dashboard.post('/signup-jobs/:id/retry', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const job = await retrySignupJob(c.env, id);
+  return c.json({ job });
+});
 
 // ---------- M6: kartu & telepon (Fase 18) ----------
 
@@ -1726,6 +1764,52 @@ admin.get('/report.csv/header', (c) => {
 admin.post('/refill/abliterated', async (c) => {
   const result = await runAbliteratedRefill(c.env, { force: true });
   return c.json(result);
+});
+
+// Fase 34: antrean signup TokenRouter untuk agen lokal.
+admin.get('/signup-jobs', async (c) => {
+  const limit = parseQueryInt(
+    c.req.query('limit'),
+    'limit',
+    SIGNUP_JOBS_LIST_DEFAULT,
+    1,
+    SIGNUP_JOBS_LIST_MAX,
+  );
+  const jobs = await listSignupJobs(c.env.DB, limit);
+  return c.json({ jobs, count: jobs.length });
+});
+
+admin.post('/signup-jobs/claim', async (c) => {
+  const job = await claimSignupJob(c.env);
+  return c.json({ job });
+});
+
+admin.post('/signup-jobs/:id/progress', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const body = readJsonObject(c.get('bodyBytes'));
+  const stage = requireString(body, 'stage', { min: 1, max: 40 });
+  const job = await updateSignupJobProgress(c.env, id, stage);
+  return c.json({ job });
+});
+
+admin.post('/signup-jobs/:id/complete', async (c) => {
+  const id = requireIntParam(c.req.param('id'));
+  const body = readJsonObject(c.get('bodyBytes'));
+  if (typeof body.ok !== 'boolean') throw new AppError('VALIDATION', { field: 'ok' });
+  const key = optionalString(body, 'key', { min: 1, max: 300 });
+  const error = optionalString(body, 'error', { max: 500 });
+  const userId = optionalString(body, 'user_id', { max: 100 });
+  const tokenId = optionalString(body, 'token_id', { max: 100 });
+  const verifyStatus = optionalInt(body, 'verify_status', { min: 0, max: 999 });
+  const job = await completeSignupJob(c.env, id, {
+    ok: body.ok,
+    key: key ?? undefined,
+    error: error ?? undefined,
+    user_id: userId ?? null,
+    token_id: tokenId ?? null,
+    verify_status: verifyStatus ?? null,
+  });
+  return c.json({ job });
 });
 
 admin.all('*', () => {

@@ -11,6 +11,7 @@
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "smoke": "node scripts/smoke.mjs",
+    "signup:agent": "node scripts/signup-agent.mjs",
     "check": "npm run typecheck && node scripts/smoke.mjs",
     "verify": "npm run typecheck && npm run smoke && npm run db:verify",
     "db:create": "wrangler d1 create aliasfarm",

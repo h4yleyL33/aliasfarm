@@ -4488,7 +4488,7 @@ try {
     expect(m.encrypted === true && m.crypto === 'aes-256-gcm' && m.nonce_bytes === 12, `manifest enkripsi: ${JSON.stringify({ encrypted: m.encrypted, crypto: m.crypto, nonce_bytes: m.nonce_bytes })}`);
     expect(Array.isArray(m.files) && m.files.length === 1 && m.files[0].key === row.key && m.files[0].sha256 === row.sha256 && m.files[0].size === row.size, `manifest files: ${JSON.stringify(m.files)}`);
     expect(m.total_files === 1 && m.total_bytes === row.size && man.body.sha256 === man.body.metadata_sha256, `manifest total: ${JSON.stringify({ total_files: m.total_files, total_bytes: m.total_bytes, size: row.size })}`);
-    expect(typeof m.tables === 'number' && m.tables === 30 && m.row_counts && Object.keys(m.row_counts).length === 30, `manifest tables: ${m.tables}/${Object.keys(m.row_counts ?? {}).length}`);
+    expect(typeof m.tables === 'number' && m.tables === 31 && m.row_counts && Object.keys(m.row_counts).length === 31, `manifest tables: ${m.tables}/${Object.keys(m.row_counts ?? {}).length}`);
     f14.incKey = row.key;
     return `key=${row.key} kind=${row.kind} size=${row.size} sha256=${row.sha256.slice(0, 16)}… encrypted=true plain_plus_48=true object_sha_match=true manifest_sha_match=true manifest_kind=${m.kind} manifest_tables=${m.tables} total_bytes=${m.total_bytes}`;
   });
@@ -4514,7 +4514,7 @@ try {
     return `key=${row.key} kind=${row.kind} size=${row.size} sha256=${row.sha256.slice(0, 16)}… encrypted=true plain_plus_48=true manifest_kind=${m.kind} manifest_tables=${m.tables} sha_match=true`;
   });
 
-  await check('F14 GET /api/export: payload AES-GCM 30 tabel, x-checksum SHA-256 ciphertext, row_counts = hitungan DB', async () => {
+  await check('F14 GET /api/export: payload AES-GCM 31 tabel, x-checksum SHA-256 ciphertext, row_counts = hitungan DB', async () => {
     const exp = await fetchExportAt(BASE);
     expect(exp.res.status === 200, `export status: ${exp.res.status}`);
     expect(exp.contentType.includes('application/octet-stream') && exp.encrypted === 'aes-256-gcm', `header export: ${exp.contentType} encrypted=${exp.encrypted}`);
@@ -4526,7 +4526,7 @@ try {
     const payload = parseJson(decoded);
     expect(payload?.format === 'aliasfarm-export/v2' && payload?.tables && typeof payload.tables === 'object', `payload: ${decoded.slice(0, 200)}`);
     const tables = Object.keys(payload.tables);
-    expect(tables.length === 30 && payload.row_counts && Object.keys(payload.row_counts).length === 30, `jumlah tabel export: ${tables.length}`);
+    expect(tables.length === 31 && payload.row_counts && Object.keys(payload.row_counts).length === 31, `jumlah tabel export: ${tables.length}`);
     expect(!tables.includes('d1_migrations'), 'd1_migrations ikut terekspor');
     const accRow = allSql('SELECT password_ct, totp_secret_ct FROM accounts WHERE id = ?', [f14.accountId])[0];
     const expAcc = payload.tables.accounts?.find((r) => Number(r.id) === f14.accountId);
@@ -4543,14 +4543,14 @@ try {
     return `status=200 bytes=${exp.buf.length} tables=${tables.length} total_rows=${totalRows} checksum=${exp.checksum.slice(0, 16)}… checksum_match=true encrypted=true ciphertext_utuh=true plaintext_bocor=false`;
   });
 
-  await check('F14 export -> import ke DB kosong: 30 tabel, row_counts identik, satu reveal sama; import kedua tidak mengubah jumlah', async () => {
+  await check('F14 export -> import ke DB kosong: 31 tabel, row_counts identik, satu reveal sama; import kedua tidak mengubah jumlah', async () => {
     prepareEmptyState(F14_STATE_IMPORT);
     const aux = startAuxDev(F14_AUX_IMPORT_PORT, F14_STATE_IMPORT);
     try {
       await waitForHealthAt(aux.base);
       const first = await importAt(aux.base, f14.exportBytes, f14.exportChecksum);
       expect(first.status === 200 && first.body?.imported === true, `import pertama: ${first.status} ${first.raw.slice(0, 300)}`);
-      expect(first.body.tables === 30 && first.body.checksum === f14.exportChecksum, `import header: ${JSON.stringify({ tables: first.body.tables, checksum: first.body.checksum })}`);
+      expect(first.body.tables === 31 && first.body.checksum === f14.exportChecksum, `import header: ${JSON.stringify({ tables: first.body.tables, checksum: first.body.checksum })}`);
       const diffs1 = countDiffs(f14.exportCounts, first.body.row_counts ?? {});
       expect(diffs1.length === 0, `row_counts beda: ${diffs1.slice(0, 5).join(', ')}`);
       const sqlCounts1 = sqliteRowCounts(F14_STATE_IMPORT).counts;
@@ -4631,7 +4631,7 @@ try {
     return `old_inc=${oldIncKey} (8 hari) prune=true | old_full=${oldFullKey} (31 hari) prune=true | fresh_inc=${freshInc.key} tetap_ada=true pruned_inc=${done.pruned_inc} pruned_full=${done.pruned_full}`;
   });
 
-  await check('F14 drill restore dari file backup full ke DB kosong: 30 tabel row_counts cocok manifest, satu reveal sama, drill_at terisi', async () => {
+  await check('F14 drill restore dari file backup full ke DB kosong: 31 tabel row_counts cocok manifest, satu reveal sama, drill_at terisi', async () => {
     const fullRow = allSql("SELECT key, size, sha256 FROM backups WHERE kind = 'full' ORDER BY created_at DESC, key DESC LIMIT 1")[0];
     expect(fullRow && f14.fullKey && fullRow.key === f14.fullKey, `backup full acuan: ${JSON.stringify(fullRow)}`);
     const obj = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(fullRow.key)}`);
@@ -4639,7 +4639,7 @@ try {
     expect(typeof obj.body.text === 'string' && obj.body.text.includes('INSERT INTO "accounts"'), 'teks SQL backup tidak valid');
     const man = await getJson(`/api/internal/backup-check?key=${encodeURIComponent(`${fullRow.key}.manifest.json`)}`);
     const manifest = man.body?.json;
-    expect(manifest?.row_counts && Object.keys(manifest.row_counts).length === 30, 'manifest row_counts tidak lengkap');
+    expect(manifest?.row_counts && Object.keys(manifest.row_counts).length === 31, 'manifest row_counts tidak lengkap');
     // Fase 15 follow-up: verifikasi sha256 eksplisit SEBELUM restore, terpisah dari assertion import.
     const drillShaOk =
       obj.body.sha256 === fullRow.sha256 &&
@@ -4651,7 +4651,7 @@ try {
     writeFileSync(F14_SQL_TMP, obj.body.text, 'utf8');
     executeSqlFile(F14_STATE_RESTORE, F14_SQL_TMP);
     const restored = sqliteRowCounts(F14_STATE_RESTORE);
-    expect(restored.tables.length === 30, `tabel hasil restore: ${restored.tables.length}`);
+    expect(restored.tables.length === 31, `tabel hasil restore: ${restored.tables.length}`);
     const diffs = countDiffs(manifest.row_counts, restored.counts);
     expect(diffs.length === 0, `row_counts hasil restore beda manifest: ${diffs.slice(0, 5).join(', ')}`);
 

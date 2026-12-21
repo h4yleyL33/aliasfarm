@@ -138,6 +138,20 @@ export function monitorPageHtml(): string {
 </section>
 
 <section>
+  <h2>Tambah akun TokenRouter (otomatis)</h2>
+  <form id="signup-form" class="row-actions" style="margin-bottom:10px">
+    <label class="muted" for="signup-count">Jumlah akun</label>
+    <input id="signup-count" type="number" min="1" max="10" value="1" style="width:80px">
+    <button type="submit" id="signup-submit">Daftar Otomatis</button>
+    <span class="muted" id="signup-note">Agen lokal harus aktif (npm run signup:agent); set TR_PROXY bila IP kena limit pendaftaran. Proses 1 akun per waktu.</span>
+  </form>
+  <table>
+    <thead><tr><th>ID</th><th>Alias</th><th>Status</th><th>Tahap</th><th>Akun</th><th>Error</th><th>Aksi</th></tr></thead>
+    <tbody id="signup-jobs"></tbody>
+  </table>
+</section>
+
+<section>
   <h2>Matriks failover (hari ini)</h2>
   <table>
     <thead><tr><th>Asal</th><th>Tujuan</th><th>Jumlah</th></tr></thead>
@@ -218,7 +232,7 @@ export function monitorPageHtml(): string {
   function fmtMs(v) { return v === null || v === undefined ? '—' : v + ' ms'; }
   function fmtPct(v) { return (Math.round(v * 10000) / 100) + '%'; }
 
-  var state = { overview: null, accounts: [], rescue: [], models: [], adapters: [], cooldownTimer: null, reveal: {} };
+  var state = { overview: null, accounts: [], rescue: [], models: [], adapters: [], signupJobs: [], cooldownTimer: null, reveal: {} };
 
   function renderFlags(flags) {
     ['router_enabled', 'purge_enabled', 'maintenance'].forEach(function (key) {
@@ -375,6 +389,48 @@ export function monitorPageHtml(): string {
     });
   }
 
+  function renderSignupJobs() {
+    var body = document.getElementById('signup-jobs');
+    if (!body) return;
+    body.textContent = '';
+    if (!state.signupJobs.length) {
+      var empty = el('tr');
+      empty.appendChild(el('td', { colspan: '7', class: 'muted' }, 'Belum ada antrean pendaftaran'));
+      body.appendChild(empty);
+      return;
+    }
+    state.signupJobs.forEach(function (j) {
+      var tr = el('tr');
+      tr.appendChild(el('td', null, String(j.id)));
+      tr.appendChild(el('td', { class: 'mono' }, j.alias));
+      tr.appendChild(el('td', { class: j.status === 'failed' ? 'err' : (j.status === 'done' ? 'ok' : '') }, j.status + (j.attempts ? ' (' + j.attempts + 'x)' : '')));
+      tr.appendChild(el('td', null, j.stage));
+      tr.appendChild(el('td', { class: 'mono' }, j.account_id ? ('#' + j.account_id) : '—'));
+      tr.appendChild(el('td', { class: 'err' }, j.error || ''));
+      var tdA = el('td');
+      var wrap = el('div', { class: 'row-actions' });
+      if (j.status === 'failed') {
+        var retry = el('button', { type: 'button', class: 'ghost' }, 'Coba Lagi');
+        retry.addEventListener('click', function () {
+          retry.disabled = true;
+          api('/api/dashboard/signup-jobs/' + j.id + '/retry', { method: 'POST', body: {} })
+            .then(refresh).catch(function (e) { alert('Gagal ulang signup: ' + e.message); retry.disabled = false; });
+        });
+        wrap.appendChild(retry);
+      }
+      tdA.appendChild(wrap);
+      tr.appendChild(tdA);
+      body.appendChild(tr);
+    });
+  }
+
+  function refreshSignupJobs() {
+    return api('/api/dashboard/signup-jobs?limit=20').then(function (data) {
+      state.signupJobs = data.jobs || [];
+      renderSignupJobs();
+    });
+  }
+
   function renderModels() {
     var body = document.getElementById('model-map');
     body.textContent = '';
@@ -437,18 +493,35 @@ export function monitorPageHtml(): string {
       api('/api/dashboard/accounts'),
       api('/api/dashboard/model_map'),
       api('/api/dashboard/adapters'),
-      api('/api/dashboard/rescue')
+      api('/api/dashboard/rescue'),
+      api('/api/dashboard/signup-jobs?limit=20')
     ]).then(function (res) {
       renderOverview(res[0]);
       state.accounts = res[1].accounts || [];
       state.models = res[2].models || [];
       state.adapters = res[3].adapters || [];
       state.rescue = res[4].items || [];
-      renderAccounts(); renderRescue(); renderModels(); renderAdapters(); tickCountdowns();
+      state.signupJobs = res[5].jobs || [];
+      renderAccounts(); renderRescue(); renderSignupJobs(); renderModels(); renderAdapters(); tickCountdowns();
     }).catch(function (e) {
       if (String(e.message).indexOf('401') === 0) window.location.href = '/login';
     });
   }
+
+  document.getElementById('signup-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var countInput = document.getElementById('signup-count');
+    var count = Math.floor(Number(countInput.value || 1));
+    if (!isFinite(count) || count < 1 || count > 10) { alert('Jumlah akun harus 1-10'); return; }
+    var btn = document.getElementById('signup-submit');
+    btn.disabled = true;
+    api('/api/dashboard/signup-jobs', { method: 'POST', body: { count: count } }).then(function (data) {
+      countInput.value = 1;
+      btn.disabled = false;
+      document.getElementById('signup-note').textContent = (data.count || 0) + ' job masuk antrean; menunggu agen lokal.';
+      return refresh();
+    }).catch(function (e) { btn.disabled = false; alert('Gagal tambah antrean signup: ' + e.message); });
+  });
 
   document.getElementById('mm-form').addEventListener('submit', function (ev) {
     ev.preventDefault();
@@ -493,6 +566,7 @@ export function monitorPageHtml(): string {
 
   refresh();
   state.cooldownTimer = setInterval(tickCountdowns, 1000);
+  setInterval(function () { refreshSignupJobs().catch(function () {}); }, 5000);
 })();
 </script>
 </body>
