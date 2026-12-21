@@ -5,7 +5,7 @@
  * kandidat PRD §20 (maks 5, pakai maks 3 akun berbeda) -> sticky x-session-id
  * (hash, 10 menit, hanya bila akun masih eligible) -> loop percobaan:
  *   401 -> refresh sekali per akun, retry akun sama; masih/gagal -> failover
- *   429 -> cooldown_until +15 menit, failover
+ *   429 -> cooldown_until +3 menit, failover
  *   timeout / network / 5xx -> fail_count++, failover
  *   4xx lain -> kembalikan langsung ke client, tanpa failover
  *   2xx -> used_today++, used_total++, last_used=now, header x-router-*
@@ -613,7 +613,7 @@ async function attemptAccount(args: {
     if (status === 429) {
       await upstream.text().catch(() => '');
       await env.DB.prepare(
-        "UPDATE accounts SET cooldown_until = datetime('now', '+15 minutes') WHERE id = ?",
+        "UPDATE accounts SET cooldown_until = datetime('now', '+3 minutes') WHERE id = ?",
       )
         .bind(candidate.id)
         .run();
@@ -1125,7 +1125,7 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
         AND a.inflight < a.max_concurrency
         AND COALESCE(a.access_token, a.refresh_token) IS NOT NULL
       ORDER BY p.score DESC, a.used_today ASC, COALESCE(a.last_used, '') ASC
-      LIMIT 5`,
+      LIMIT 60`,
   )
     .bind(providerSlug)
     .all<CandidateRow>();
@@ -1153,14 +1153,15 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
     }
   }
 
-  const plan = candidates.slice(0, MAX_ATTEMPTS);
+  // Pool kandidat luas (bukan hanya 5) supaya request paralel bisa mengklaim
+  // akun berbeda saat banyak akun sibuk (inflight_full) tanpa saling menjegal.
   let attempt = 0;
   // Kategori kegagalan request ini: 5xx/timeout -> ALL_FAILED (502),
   // hanya 429 -> NO_ACCOUNT reason=all_throttled (503).
   let sawServer = false;
   let sawThrottle = false;
-  for (const candidate of plan) {
-    attempt += 1;
+  for (const candidate of candidates) {
+    if (attempt >= MAX_ATTEMPTS) break;
     const claimed = await env.DB.prepare(
       'UPDATE accounts SET inflight = inflight + 1 WHERE id = ? AND inflight < max_concurrency',
     )
@@ -1171,7 +1172,7 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
         alias,
         provider_slug: candidate.provider_slug,
         account_id: candidate.id,
-        attempt,
+        attempt: attempt + 1,
         status: null,
         latency_ms: 0,
         prompt_tokens: null,
@@ -1180,6 +1181,7 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
       });
       continue;
     }
+    attempt += 1;
     const outcome = await attemptAccount({
       env,
       candidate,

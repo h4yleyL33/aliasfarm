@@ -2,14 +2,18 @@
 
 ## 1. Fase terakhir yang lulus
 
-- **Fase 32 — auto-refill akun Abliterated.cc** selesai: Worker `aliasfarm`
-  versi `affe8126-1607-4f8c-8a5e-718b5103ee8b` di
-  **https://aliasfarm.afanakhalitputra.workers.dev**; cron tiap menit
-  menambah akun Abliterated baru saat akun sehat < target (default 2), status
-  `402` di-failover + cooldown 1 hari.
+- **Fase 33 — distribusi kandidat router + cooldown TokenRouter 3 menit**
+  selesai: kandidat query `LIMIT 60`, `inflight_full` tidak menghabiskan
+  `MAX_ATTEMPTS=5`, `attempt` hanya naik untuk percobaan upstream nyata, dan
+  cooldown `429` TokenRouter menjadi 3 menit. Deploy produksi versi
+  `22589420-5477-4a17-8307-1c5568339f0c`.
+- Fase sebelumnya: **Fase 32 — auto-refill akun Abliterated.cc** selesai;
+  Worker `aliasfarm` di **https://aliasfarm.afanakhalitputra.workers.dev**,
+  cron tiap menit menambah akun Abliterated baru saat akun sehat < target
+  (default 2), status `402` di-failover + cooldown 1 hari.
 - Verifikasi lokal terakhir: `npm run verify` → `SEMUA ASSERTION LULUS`.
-- Bukti mentah: `docs/acceptance/F32.md` (dan `docs/acceptance/README.md`
-  mengindeks F00–F32).
+- Bukti mentah: `docs/acceptance/F33.md`, `docs/acceptance/F32.md` (dan
+  `docs/acceptance/README.md` mengindeks F00–F33).
 - Fase sebelumnya: Fase 31 fix Mancer + nama akun normal
   (`docs/acceptance/F31.md`).
 

@@ -36,6 +36,7 @@ Satu baris per fase; tiap berkas memuat output mentah `npm run verify` (atau
 - [F30](F30.md) — provider gratis uncensored/abliterated: Abliterated.cc + Mancer
 - [F31](F31.md) — fix Mancer tools via `extra_body`, nama akun normal, batas trial Abliterated
 - [F32](F32.md) — auto-refill akun Abliterated.cc + status 402 failover + observasi metrik failover
+- [F33](F33.md) — distribusi kandidat router + cooldown TokenRouter 3 menit
 
 Catatan: `F24-pra.md` adalah bukti pemeriksaan global sebelum Fase 24 dimulai
 (bukan fase terpisah).
