@@ -11,7 +11,9 @@
   lapor `POST /api/signup-jobs/:id/complete`. Worker membuat akun `tokenrouter`
   (`warm`, `ok`, `warmup_day=8`, `daily_quota=1000000`, `max_concurrency=1`).
   Migrasi `023_signup_jobs.sql` diterapkan ke D1 remote; Worker versi
-  `c32c035d-afc3-4788-a6f2-f9dea05a6ad9` (redeploy akhir setelah teks bantuan dashboard).
+  `bb6b29e6-4c0e-4ea9-8da4-94e22fdd3c5f` (termasuk follow-up alias bernama
+  manusia). Alias signup otomatis memakai `createAlias(..., { human: true })`
+  (`naufal.anggara@...`), bukan `tokenrouter-xxxx`; akun id 195 masih alias lama.
 - Uji nyata: job #1 alias `tokenrouter-blx6gljs@haylelee.site` selesai, akun
   id `195` masuk pool, request router via akun 195 `HTTP 200`
   (`x-router-account=195`). IP rumah kena limit pendaftaran TokenRouter; agen

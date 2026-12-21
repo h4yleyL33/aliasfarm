@@ -153,7 +153,7 @@ export async function createSignupJobs(env: Env, count: number): Promise<PublicS
   }
   const created: PublicSignupJob[] = [];
   for (let i = 0; i < count; i += 1) {
-    const alias = await createAlias(env.DB, { provider: SIGNUP_PROVIDER });
+    const alias = await createAlias(env.DB, { provider: SIGNUP_PROVIDER, human: true });
     const password = generatePassword();
     const sealed = await sealSecret(env, password);
     const result = await env.DB.prepare(

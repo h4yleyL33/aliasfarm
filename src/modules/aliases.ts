@@ -65,6 +65,26 @@ export async function aliasTombstoned(db: D1Database, alias: string): Promise<bo
 const REQUESTED_ALIAS_RE =
   /^[a-z0-9][a-z0-9._+-]*@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
 
+// Nama manusia untuk alias yang tampil ke provider (mis. signup otomatis),
+// supaya tidak memakai pola `{provider}-{acak}` yang mudah dicurigai.
+const HUMAN_FIRST_NAMES = [
+  'dimas', 'reza', 'bima', 'ahmad', 'fajar', 'rizky', 'yoga', 'andi', 'dwi', 'arif',
+  'putri', 'nabila', 'sari', 'dewi', 'intan', 'maya', 'ratna', 'fitri', 'annisa', 'wahyu',
+  'agus', 'bayu', 'galih', 'hendra', 'ilham', 'joko', 'krisna', 'lutfi', 'naufal', 'okta',
+  'prasetyo', 'rafi', 'satria', 'taufik', 'wahid', 'yusuf', 'zahra', 'aisyah', 'bella', 'citra',
+];
+const HUMAN_LAST_NAMES = [
+  'saputra', 'pratama', 'wijaya', 'anggara', 'santoso', 'maharani', 'lestari', 'permata',
+  'wulandari', 'prakoso', 'hidayat', 'ramadhan', 'kusuma', 'firmansyah', 'setiawan',
+  'haryanto', 'nugroho', 'purnama', 'rahayu', 'safitri', 'utami', 'yulianto', 'wibowo',
+];
+
+function randomIndex(max: number): number {
+  const bytes = new Uint32Array(1);
+  crypto.getRandomValues(bytes);
+  return bytes[0] % max;
+}
+
 async function freshLocalPart(
   db: D1Database,
   provider: string,
@@ -74,6 +94,26 @@ async function freshLocalPart(
   const slug = provider.toLowerCase();
   for (let attempt = 0; attempt < 20; attempt += 1) {
     const local = `${slug}-${randomChars(8)}`;
+    if (avoidLocal && local === avoidLocal) continue;
+    const address = `${local}@${domain}`;
+    if (await addressTaken(db, address)) continue;
+    if (await aliasTombstoned(db, address)) continue;
+    return local;
+  }
+  throw new AppError('INTERNAL');
+}
+
+async function freshHumanLocalPart(
+  db: D1Database,
+  domain: string,
+  avoidLocal?: string,
+): Promise<string> {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const first = HUMAN_FIRST_NAMES[randomIndex(HUMAN_FIRST_NAMES.length)];
+    const last = HUMAN_LAST_NAMES[randomIndex(HUMAN_LAST_NAMES.length)];
+    let local = `${first}.${last}`;
+    // Setelah 20 percobaan, beri akhiran angka 10-99 hanya bila perlu.
+    if (attempt >= 20) local = `${local}${10 + randomIndex(90)}`;
     if (avoidLocal && local === avoidLocal) continue;
     const address = `${local}@${domain}`;
     if (await addressTaken(db, address)) continue;
@@ -181,8 +221,15 @@ export async function createAlias(
   if (!defaultChosen) throw new AppError('NO_DOMAIN');
 
   // (6) Fase 13: alias boleh diminta eksplisit; alias yang dipurge terkunci 30 hari.
+  // `human: true` memakai nama orang `nama.depan.nama.belakang` untuk alias
+  // yang tampil ke provider (signup otomatis), bukan pola `{provider}-{acak}`.
   const requestedRaw = optionalString(body, 'alias', { min: 3, max: 200 });
   const requested = typeof requestedRaw === 'string' ? requestedRaw.toLowerCase() : null;
+  const human = body.human === true;
+  const makeLocal = (domain: string, avoidLocal?: string): Promise<string> =>
+    human
+      ? freshHumanLocalPart(db, domain, avoidLocal)
+      : freshLocalPart(db, provider.slug, domain, avoidLocal);
   let chosen: HealthyDomain;
   let local: string;
   let alias: string;
@@ -203,7 +250,7 @@ export async function createAlias(
     alias = requested;
   } else {
     chosen = defaultChosen;
-    local = await freshLocalPart(db, provider.slug, chosen.domain);
+    local = await makeLocal(chosen.domain);
     alias = `${local}@${chosen.domain}`;
   }
 
@@ -212,12 +259,12 @@ export async function createAlias(
   let recoveryDepth: number;
   let degraded: boolean;
   if (recoveryDomain) {
-    const recLocal = await freshLocalPart(db, provider.slug, recoveryDomain.domain);
+    const recLocal = await makeLocal(recoveryDomain.domain);
     recoveryAlias = `${recLocal}@${recoveryDomain.domain}`;
     recoveryDepth = 2;
     degraded = false;
   } else {
-    const recLocal = await freshLocalPart(db, provider.slug, chosen.domain, local);
+    const recLocal = await makeLocal(chosen.domain, local);
     recoveryAlias = `${recLocal}@${chosen.domain}`;
     recoveryDepth = 1;
     degraded = true;
