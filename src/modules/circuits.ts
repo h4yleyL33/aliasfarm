@@ -28,6 +28,13 @@ export interface CircuitRow {
 
 export type CircuitPermit = 'closed' | 'half_open' | null;
 
+export interface CircuitFailure {
+  err: string | null;
+  status: number | null;
+  upstream_code: string | null;
+  upstream_message: string | null;
+}
+
 const OPEN_AFTER_FAILS = 5;
 const FAIL_WINDOW_SECONDS = 60;
 const OPEN_DURATION_SECONDS = 30;
@@ -44,7 +51,22 @@ async function readRow(db: D1Database, slug: string): Promise<CircuitRow | null>
   return row ?? null;
 }
 
-async function openCircuit(db: D1Database, slug: string, reason: string): Promise<void> {
+function failureEventBody(slug: string, failure: CircuitFailure | null | undefined): Record<string, unknown> {
+  return {
+    provider_slug: slug,
+    err: failure?.err ?? null,
+    status: failure?.status ?? null,
+    upstream_code: failure?.upstream_code ?? null,
+    upstream_message: failure?.upstream_message ?? null,
+  };
+}
+
+async function openCircuit(
+  db: D1Database,
+  slug: string,
+  reason: string,
+  failure?: CircuitFailure | null,
+): Promise<void> {
   await db
     .prepare(
       `UPDATE circuits
@@ -59,6 +81,14 @@ async function openCircuit(db: D1Database, slug: string, reason: string): Promis
     opened_at: fresh?.opened_at ?? null,
     fails: fresh?.fails ?? null,
     reason,
+    last_failure: failure
+      ? {
+          err: failure.err,
+          status: failure.status,
+          upstream_code: failure.upstream_code,
+          upstream_message: failure.upstream_message,
+        }
+      : null,
   });
   const dedupe = `circuit.open:${slug}:${fresh?.opened_at ?? ''}`;
   try {
@@ -100,14 +130,18 @@ export async function claimCircuitPermit(db: D1Database, slug: string): Promise<
   return null;
 }
 
-export async function recordCircuitFailure(db: D1Database, slug: string): Promise<void> {
+export async function recordCircuitFailure(
+  db: D1Database,
+  slug: string,
+  failure?: CircuitFailure | null,
+): Promise<void> {
   await ensureRow(db, slug);
   await db.prepare('UPDATE circuits SET fails = fails + 1 WHERE provider_slug = ?').bind(slug).run();
-  await recordEvent(db, 'circuit.fail', slug, { provider_slug: slug });
+  await recordEvent(db, 'circuit.fail', slug, failureEventBody(slug, failure));
   const row = await readRow(db, slug);
   if (!row) return;
   if (row.state === 'half_open') {
-    await openCircuit(db, slug, 'half_open_failed');
+    await openCircuit(db, slug, 'half_open_failed', failure);
     return;
   }
   if (row.state === 'closed') {
@@ -120,9 +154,60 @@ export async function recordCircuitFailure(db: D1Database, slug: string): Promis
       .bind(slug, `-${FAIL_WINDOW_SECONDS} seconds`)
       .first<{ n: number }>();
     if ((window?.n ?? 0) >= OPEN_AFTER_FAILS) {
-      await openCircuit(db, slug, 'failure_threshold');
+      await openCircuit(db, slug, 'failure_threshold', failure);
     }
   }
+}
+
+/**
+ * Kegagalan terakhir yang membuka circuit. Event `circuit.fail` baru memuat
+ * detail upstream; untuk event lama, fallback ke baris `requests` terakhir
+ * yang benar-benar kegagalan server (5xx/timeout/network).
+ */
+export async function readLastCircuitFailure(
+  db: D1Database,
+  slug: string,
+): Promise<CircuitFailure | null> {
+  const event = await db
+    .prepare(
+      `SELECT body FROM events
+        WHERE kind = 'circuit.fail' AND ref = ?
+        ORDER BY rowid DESC LIMIT 1`,
+    )
+    .bind(slug)
+    .first<{ body: string | null }>();
+  if (event?.body) {
+    try {
+      const parsed = JSON.parse(event.body) as Record<string, unknown>;
+      const failure: CircuitFailure = {
+        err: typeof parsed.err === 'string' ? parsed.err : null,
+        status: typeof parsed.status === 'number' ? parsed.status : null,
+        upstream_code: typeof parsed.upstream_code === 'string' ? parsed.upstream_code : null,
+        upstream_message: typeof parsed.upstream_message === 'string' ? parsed.upstream_message : null,
+      };
+      if (failure.err || failure.status !== null || failure.upstream_code || failure.upstream_message) {
+        return failure;
+      }
+    } catch {
+      // body event lama/tak valid: lanjut ke fallback requests.
+    }
+  }
+  const row = await db
+    .prepare(
+      `SELECT status, err FROM requests
+        WHERE provider_slug = ?
+          AND ((status IS NOT NULL AND status >= 500) OR err IN ('timeout', 'network'))
+        ORDER BY rowid DESC LIMIT 1`,
+    )
+    .bind(slug)
+    .first<{ status: number | null; err: string | null }>();
+  if (!row) return null;
+  return {
+    err: row.err ?? null,
+    status: row.status ?? null,
+    upstream_code: null,
+    upstream_message: null,
+  };
 }
 
 export async function recordCircuitSuccess(db: D1Database, slug: string): Promise<void> {

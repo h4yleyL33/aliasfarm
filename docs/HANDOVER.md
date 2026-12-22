@@ -2,6 +2,20 @@
 
 ## 1. Fase terakhir yang lulus
 
+- **Fase 37 - error router jelas untuk `circuit_open` / upstream 503** selesai:
+  `503 NO_ACCOUNT circuit_open` kini memuat `circuit_state`, `fails`,
+  `retry_after`, `last_error`, `last_upstream_status`, `last_upstream_code`,
+  dan `last_upstream_message`; `502 ALL_FAILED` memuat detail serupa +
+  `attempts`. `message` menyebut error terakhir (mis.
+  `provider circuit is open after upstream failures (last error: http_503 bad_response_status_code)`).
+  Detail upstream disimpan di event `circuit.fail`/`circuit.open` (fallback ke
+  `requests` untuk event lama), tanpa migrasi baru. Worker produksi versi
+  `be755550-d1b8-4fbc-99e8-44c7f2aabf36`; uji produksi saat circuit TokenRouter
+  open membalas `503` dengan `last_upstream_status=503`,
+  `last_upstream_code=bad_response_status_code`, dan
+  `last_upstream_message="Service temporarily unavailable. Please try again later."`.
+  Verifikasi `smoke` 266 pass / 0 fail; `db:verify` lulus. Bukti:
+  `docs/acceptance/F37.md`.
 - **Fase 36 - perbaikan 503 `NO_ACCOUNT all_throttled` TokenRouter** selesai:
   `MAX_ATTEMPTS` dinaikkan 5 -> 10 (migrasi `024_requests_attempt_10.sql`,
   `requests.attempt` CHECK 1..10 diterapkan ke D1 remote) dan router kini

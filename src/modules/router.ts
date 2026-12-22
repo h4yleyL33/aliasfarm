@@ -28,9 +28,11 @@ import {
 import {
   claimCircuitPermit,
   circuitRetryAfterSeconds,
+  readLastCircuitFailure,
   recordCircuitFailure,
   recordCircuitSuccess,
   releaseHalfOpenProbe,
+  type CircuitFailure,
 } from './circuits.js';
 import { consumeClientKeyToken, keyAllowsModel } from './client-keys.js';
 import type { AppEnv } from '../http/admin.js';
@@ -85,7 +87,11 @@ interface RouterHeaders {
 
 type AttemptOutcome =
   | { kind: 'result'; status: number; body: BodyInit | null; contentType: string; headers: RouterHeaders }
-  | { kind: 'failover'; category: 'throttled' | 'server' | 'client' };
+  | {
+      kind: 'failover';
+      category: 'throttled' | 'server' | 'client';
+      failure?: CircuitFailure;
+    };
 
 function parseExtraHeaders(raw: string | null): Record<string, string> {
   if (!raw) return {};
@@ -338,6 +344,96 @@ function errorClass(error: unknown): string {
   return error instanceof Error && error.name === 'AbortError' ? 'timeout' : 'network';
 }
 
+function sanitizeUpstreamCode(value: unknown): string | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(Math.trunc(value)).slice(0, 64);
+  if (typeof value !== 'string') return null;
+  const cleaned = value.trim().replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 64);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function sanitizeUpstreamMessage(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/** Ambil kode/pesan error upstream dari body 5xx tanpa menyimpan body mentah. */
+function upstreamFailure(status: number, raw: string): CircuitFailure {
+  let upstreamCode: string | null = null;
+  let upstreamMessage: string | null = null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const nested =
+      parsed.error && typeof parsed.error === 'object' && !Array.isArray(parsed.error)
+        ? (parsed.error as Record<string, unknown>)
+        : parsed;
+    upstreamCode =
+      sanitizeUpstreamCode(nested.code) ??
+      sanitizeUpstreamCode(nested.type) ??
+      sanitizeUpstreamCode(nested.reason);
+    upstreamMessage = sanitizeUpstreamMessage(nested.message) ?? sanitizeUpstreamMessage(parsed.message);
+  } catch {
+    // body bukan JSON: tetap laporkan status HTTP-nya.
+  }
+  return {
+    err: `http_${status}`,
+    status,
+    upstream_code: upstreamCode,
+    upstream_message: upstreamMessage,
+  };
+}
+
+function failureSuffix(failure: CircuitFailure | null | undefined): string {
+  if (!failure) return '';
+  const parts: string[] = [];
+  if (failure.err) parts.push(failure.err);
+  if (failure.upstream_code && failure.upstream_code !== failure.err) parts.push(failure.upstream_code);
+  return parts.length > 0 ? ` (last error: ${parts.join(' ')})` : '';
+}
+
+async function circuitOpenError(
+  db: D1Database,
+  slug: string,
+): Promise<{ retryAfter: number; message: string; detail: Record<string, unknown> }> {
+  const retryAfter = await circuitRetryAfterSeconds(db, slug);
+  const row = await db
+    .prepare('SELECT state, fails, opened_at, probe_at FROM circuits WHERE provider_slug = ?')
+    .bind(slug)
+    .first<{ state: string; fails: number; opened_at: string | null; probe_at: string | null }>();
+  const failure = await readLastCircuitFailure(db, slug);
+  const state = row?.state ?? 'open';
+  const message =
+    state === 'half_open'
+      ? `provider circuit is half-open; a probe request is in progress${failureSuffix(failure)}`
+      : `provider circuit is open after upstream failures${failureSuffix(failure)}`;
+  return {
+    retryAfter,
+    message,
+    detail: {
+      provider_slug: slug,
+      reason: 'circuit_open',
+      circuit_state: state,
+      fails: row ? Number(row.fails) : null,
+      opened_at: row?.opened_at ?? null,
+      retry_after: retryAfter,
+      last_error: failure?.err ?? null,
+      last_upstream_status: failure?.status ?? null,
+      last_upstream_code: failure?.upstream_code ?? null,
+      last_upstream_message: failure?.upstream_message ?? null,
+    },
+  };
+}
+
+async function throwCircuitOpen(c: Context<AppEnv>, db: D1Database, slug: string): Promise<never> {
+  const info = await circuitOpenError(db, slug);
+  c.header('Retry-After', String(info.retryAfter));
+  throw new AppError('NO_ACCOUNT', info.detail, undefined, info.message);
+}
+
 interface RequestLogRow {
   alias: string;
   provider_slug: string;
@@ -474,8 +570,14 @@ async function attemptAccount(args: {
       upstream = await fetchUpstream(req.url, req.headers, bodyText, adapter.timeout_ms);
     } catch (error) {
       const err = errorClass(error);
+      const failure: CircuitFailure = {
+        err,
+        status: null,
+        upstream_code: null,
+        upstream_message: null,
+      };
       await addFailCount(env, candidate.id);
-      await recordCircuitFailure(env.DB, candidate.provider_slug);
+      await recordCircuitFailure(env.DB, candidate.provider_slug, failure);
       await logRequest(env, {
         alias,
         provider_slug: candidate.provider_slug,
@@ -488,7 +590,7 @@ async function attemptAccount(args: {
         err,
       });
       await release();
-      return { kind: 'failover', category: 'server' };
+      return { kind: 'failover', category: 'server', failure };
     }
 
     if (upstream.status === 401 || (responsesWire && upstream.status === 403)) {
@@ -516,7 +618,19 @@ async function attemptAccount(args: {
         });
         await release();
         // Kegagalan refresh 5xx/timeout ikut dihitung kegagalan server.
-        return { kind: 'failover', category: refreshed.status !== null && refreshed.status >= 500 ? 'server' : 'client' };
+        if (refreshed.status !== null && refreshed.status >= 500) {
+          return {
+            kind: 'failover',
+            category: 'server',
+            failure: {
+              err: 'refresh_failed',
+              status: refreshed.status,
+              upstream_code: null,
+              upstream_message: null,
+            },
+          };
+        }
+        return { kind: 'failover', category: 'client' };
       }
       if (refreshed.accessToken) token = refreshed.accessToken;
       if (refreshed.accessToken || refreshed.refreshToken || refreshed.expiresIn !== null) {
@@ -544,8 +658,14 @@ async function attemptAccount(args: {
         upstream = await fetchUpstream(req.url, req.headers, bodyText, adapter.timeout_ms);
       } catch (error) {
         const err = errorClass(error);
+        const failure: CircuitFailure = {
+          err,
+          status: null,
+          upstream_code: null,
+          upstream_message: null,
+        };
         await addFailCount(env, candidate.id);
-        await recordCircuitFailure(env.DB, candidate.provider_slug);
+        await recordCircuitFailure(env.DB, candidate.provider_slug, failure);
         await logRequest(env, {
           alias,
           provider_slug: candidate.provider_slug,
@@ -558,7 +678,7 @@ async function attemptAccount(args: {
           err,
         });
         await release();
-        return { kind: 'failover', category: 'server' };
+        return { kind: 'failover', category: 'server', failure };
       }
     }
 
@@ -634,9 +754,10 @@ async function attemptAccount(args: {
     }
 
     if (status >= 500) {
-      await upstream.text().catch(() => '');
+      const raw = await upstream.text().catch(() => '');
+      const failure = upstreamFailure(status, raw);
       await addFailCount(env, candidate.id);
-      await recordCircuitFailure(env.DB, candidate.provider_slug);
+      await recordCircuitFailure(env.DB, candidate.provider_slug, failure);
       await logRequest(env, {
         alias,
         provider_slug: candidate.provider_slug,
@@ -646,10 +767,10 @@ async function attemptAccount(args: {
         latency_ms: Date.now() - started,
         prompt_tokens: null,
         completion_tokens: null,
-        err: `http_${status}`,
+        err: failure.err,
       });
       await release();
-      return { kind: 'failover', category: 'server' };
+      return { kind: 'failover', category: 'server', failure };
     }
 
     if (status >= 400) {
@@ -683,8 +804,15 @@ async function attemptAccount(args: {
         try {
           first = await reader.read();
         } catch (error) {
+          const err = errorClass(error);
+          const failure: CircuitFailure = {
+            err,
+            status: null,
+            upstream_code: null,
+            upstream_message: null,
+          };
           await addFailCount(env, candidate.id);
-          await recordCircuitFailure(env.DB, candidate.provider_slug);
+          await recordCircuitFailure(env.DB, candidate.provider_slug, failure);
           await logRequest(env, {
             alias,
             provider_slug: candidate.provider_slug,
@@ -694,10 +822,10 @@ async function attemptAccount(args: {
             latency_ms: Date.now() - started,
             prompt_tokens: null,
             completion_tokens: null,
-            err: errorClass(error),
+            err,
           });
           await release();
-          return { kind: 'failover', category: 'server' };
+          return { kind: 'failover', category: 'server', failure };
         }
       }
       await saveSuccess(env, candidate.id, sessionHash, candidate.provider_slug);
@@ -880,8 +1008,15 @@ async function attemptAccount(args: {
           first = await reader.read();
         } catch (error) {
           // Belum ada byte terkirim -> failover masih boleh.
+          const err = errorClass(error);
+          const failure: CircuitFailure = {
+            err,
+            status: null,
+            upstream_code: null,
+            upstream_message: null,
+          };
           await addFailCount(env, candidate.id);
-          await recordCircuitFailure(env.DB, candidate.provider_slug);
+          await recordCircuitFailure(env.DB, candidate.provider_slug, failure);
           await logRequest(env, {
             alias,
             provider_slug: candidate.provider_slug,
@@ -891,10 +1026,10 @@ async function attemptAccount(args: {
             latency_ms: Date.now() - started,
             prompt_tokens: null,
             completion_tokens: null,
-            err: errorClass(error),
+            err,
           });
           await release();
-          return { kind: 'failover', category: 'server' };
+          return { kind: 'failover', category: 'server', failure };
         }
       }
       await saveSuccess(env, candidate.id, sessionHash, candidate.provider_slug);
@@ -1107,8 +1242,7 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
   // Circuit breaker (M14): provider open tidak boleh masuk kandidat.
   const permit = await claimCircuitPermit(env.DB, providerSlug);
   if (permit === null) {
-    c.header('Retry-After', String(await circuitRetryAfterSeconds(env.DB, providerSlug)));
-    throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug, reason: 'circuit_open' });
+    await throwCircuitOpen(c, env.DB, providerSlug);
   }
 
   // Pulihkan slot inflight yang macet (mis. stream dibatalkan tanpa cancel).
@@ -1174,6 +1308,7 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
   // hanya 429 -> NO_ACCOUNT reason=all_throttled (503).
   let sawServer = false;
   let sawThrottle = false;
+  let lastFailure: CircuitFailure | null = null;
   for (const candidate of candidates) {
     if (attempt >= MAX_ATTEMPTS) break;
     const claimed = await env.DB.prepare(
@@ -1239,7 +1374,10 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
       });
       return response;
     }
-    if (outcome.category === 'server') sawServer = true;
+    if (outcome.category === 'server') {
+      sawServer = true;
+      if (outcome.failure) lastFailure = outcome.failure;
+    }
     if (outcome.category === 'throttled') sawThrottle = true;
     // Probe half_open yang gagal karena status tak terhitung circuit (401/429)
     // harus melepas kunci probe-nya agar bisa dicoba lagi.
@@ -1259,17 +1397,30 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
     await releaseHalfOpenProbe(env.DB, providerSlug);
   }
 
-  // Circuit mungkin dibuka oleh kegagalan di atas: laporkan NO_ACCOUNT.
+  // Circuit mungkin dibuka oleh kegagalan di atas: laporkan NO_ACCOUNT
+  // beserta status/kode error upstream terakhir agar penyebabnya jelas.
   const circuit = await env.DB.prepare('SELECT state FROM circuits WHERE provider_slug = ?')
     .bind(providerSlug)
     .first<{ state: string }>();
   if (circuit && circuit.state === 'open') {
-    c.header('Retry-After', String(await circuitRetryAfterSeconds(env.DB, providerSlug)));
-    throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug, reason: 'circuit_open' });
+    await throwCircuitOpen(c, env.DB, providerSlug);
   }
   // Percobaan habis. Bila ada kegagalan 5xx/timeout -> ALL_FAILED (502).
   if (sawServer) {
-    throw new AppError('ALL_FAILED', { attempts: attempt });
+    const failure = lastFailure ?? (await readLastCircuitFailure(env.DB, providerSlug));
+    throw new AppError(
+      'ALL_FAILED',
+      {
+        provider_slug: providerSlug,
+        attempts: attempt,
+        last_error: failure?.err ?? null,
+        last_upstream_status: failure?.status ?? null,
+        last_upstream_code: failure?.upstream_code ?? null,
+        last_upstream_message: failure?.upstream_message ?? null,
+      },
+      undefined,
+      `all upstream attempts failed${failureSuffix(failure)}`,
+    );
   }
   // Hanya 429 (throttle) -> NO_ACCOUNT all_throttled (503) + Retry-After.
   if (sawThrottle) {

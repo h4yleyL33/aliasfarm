@@ -7138,6 +7138,108 @@ try {
       expect(rows.length === 1 && rows[0].status === 200, `baris requests: ${JSON.stringify(rows)}`);
       return `http=200 attempts=1 inflight_akhir=0 requests=${rows.length}`;
     });
+
+    // Fase 37: error router menjelaskan penyebab circuit_open / upstream 5xx.
+    const f37CircuitRow = () =>
+      allSql('SELECT provider_slug, state, fails, opened_at, probe_at FROM circuits WHERE provider_slug = ?', [F36_PROVIDER])[0] ?? null;
+    const f37Chat = async () => {
+      const res = await fetch(`${BASE}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${ROUTER_KEY}` },
+        body: JSON.stringify({ model: F36_ALIAS, messages: [{ role: 'user', content: 'halo f37' }] }),
+      });
+      const raw = await res.text();
+      return { res, raw, body: parseJson(raw) };
+    };
+
+    await check('F37 (a) upstream 503 -> circuit_open memuat status, kode, dan pesan error upstream', async () => {
+      for (let i = 0; i < 7; i += 1) {
+        runSql(
+          `UPDATE accounts
+              SET state = 'active', health = 'ok', daily_quota = 100, max_concurrency = 1,
+                  used_today = 0, used_total = 0, inflight = 0, cooldown_until = NULL,
+                  access_token = 'code:503;ecode=bad_response_status_code', refresh_token = NULL,
+                  last_used = ?
+            WHERE id = ?`,
+          [`2026-03-01 00:00:0${i}`, f36.ids[i]],
+        );
+      }
+      runSql('DELETE FROM requests WHERE provider_slug = ?', [F36_PROVIDER]);
+      runSql('DELETE FROM events WHERE ref = ?', [F36_PROVIDER]);
+      runSql('DELETE FROM circuits WHERE provider_slug = ?', [F36_PROVIDER]);
+      await fetch(`${F6_MOCK_BASE}/__stats?reset=1`);
+      const out = await f37Chat();
+      const d = out.body?.detail ?? {};
+      expect(out.res.status === 503 && out.body?.code === 'NO_ACCOUNT', `status: ${out.res.status} ${out.raw.slice(0, 260)}`);
+      expect(d.reason === 'circuit_open' && d.provider_slug === F36_PROVIDER && d.circuit_state === 'open',
+        `detail dasar: ${JSON.stringify(d)}`);
+      expect(d.last_error === 'http_503' && d.last_upstream_status === 503 && d.last_upstream_code === 'bad_response_status_code',
+        `detail upstream: ${JSON.stringify(d)}`);
+      expect(typeof d.last_upstream_message === 'string' && d.last_upstream_message.includes('503'),
+        `pesan upstream: ${JSON.stringify(d)}`);
+      expect(Number.isFinite(d.retry_after) && d.retry_after >= 1 && d.retry_after <= 30, `retry_after detail: ${d.retry_after}`);
+      expect(typeof out.body?.message === 'string' && out.body.message.includes('http_503') &&
+        out.body.message.includes('bad_response_status_code') && !/no eligible account/i.test(out.body.message),
+        `message: ${out.body?.message}`);
+      const row = f37CircuitRow();
+      expect(row && row.state === 'open', `circuit row: ${JSON.stringify(row)}`);
+      const rows = allSql('SELECT status, err FROM requests WHERE provider_slug = ? ORDER BY rowid ASC', [F36_PROVIDER]);
+      expect(rows.length === 5 && rows.every((r) => r.status === 503 && r.err === 'http_503'),
+        `requests rows: ${JSON.stringify(rows)}`);
+      const failEvent = allSql("SELECT body FROM events WHERE kind = 'circuit.fail' AND ref = ? ORDER BY rowid DESC LIMIT 1", [F36_PROVIDER])[0];
+      expect(failEvent && parseJson(failEvent.body)?.upstream_code === 'bad_response_status_code',
+        `event circuit.fail: ${failEvent?.body}`);
+      return `http=${out.res.status} code=${out.body.code} reason=${d.reason} last=${d.last_error}/${d.last_upstream_status}/${d.last_upstream_code} retry_after=${d.retry_after} attempts_rows=${rows.length} message=${JSON.stringify(out.body.message)}`;
+    });
+
+    await check('F37 (b) circuit open -> 503 menjelaskan error terakhir tanpa panggilan upstream', async () => {
+      await fetch(`${F6_MOCK_BASE}/__stats?reset=1`);
+      const before = allSql('SELECT COUNT(*) AS n FROM requests WHERE provider_slug = ?', [F36_PROVIDER])[0].n;
+      const out = await f37Chat();
+      const d = out.body?.detail ?? {};
+      expect(out.res.status === 503 && out.body?.code === 'NO_ACCOUNT' && d.reason === 'circuit_open',
+        `saat open: ${out.res.status} ${out.raw.slice(0, 260)}`);
+      expect(d.last_error === 'http_503' && d.last_upstream_code === 'bad_response_status_code' &&
+        typeof out.body.message === 'string' && out.body.message.includes('bad_response_status_code'),
+        `detail saat open: ${out.raw.slice(0, 320)}`);
+      const stats = await (await fetch(`${F6_MOCK_BASE}/__stats`)).json();
+      const after = allSql('SELECT COUNT(*) AS n FROM requests WHERE provider_slug = ?', [F36_PROVIDER])[0].n;
+      expect(stats.upstream_calls === 0, `upstream_calls=${stats.upstream_calls}`);
+      expect(Number(after) === Number(before), `requests bertambah: ${before} -> ${after}`);
+      const retryAfter = Number(out.res.headers.get('retry-after'));
+      expect(Number.isFinite(retryAfter) && retryAfter >= 1 && retryAfter <= 30, `Retry-After: ${out.res.headers.get('retry-after')}`);
+      return `http=${out.res.status} reason=${d.reason} last=${d.last_error}/${d.last_upstream_code} retry_after=${retryAfter} upstream_calls=${stats.upstream_calls} req_rows=${after}`;
+    });
+
+    await check('F37 (c) ALL_FAILED 502 memuat error upstream terakhir (bukan pesan generik)', async () => {
+      for (let i = 0; i < 7; i += 1) {
+        runSql(
+          `UPDATE accounts
+              SET state = 'active', health = 'ok', daily_quota = 100, max_concurrency = 1,
+                  used_today = ?, used_total = 0, inflight = 0, cooldown_until = NULL,
+                  access_token = ?, refresh_token = NULL, last_used = ?
+            WHERE id = ?`,
+          [i === 0 ? 0 : 100, i === 0 ? 'code:503;ecode=model_maintenance' : 'code:200', `2026-03-02 00:00:0${i}`, f36.ids[i]],
+        );
+      }
+      runSql("UPDATE circuits SET state = 'closed', fails = 0, opened_at = NULL, probe_at = NULL WHERE provider_slug = ?", [F36_PROVIDER]);
+      runSql('DELETE FROM requests WHERE provider_slug = ?', [F36_PROVIDER]);
+      runSql('DELETE FROM events WHERE ref = ?', [F36_PROVIDER]);
+      await fetch(`${F6_MOCK_BASE}/__stats?reset=1`);
+      const out = await f37Chat();
+      const d = out.body?.detail ?? {};
+      expect(out.res.status === 502 && out.body?.code === 'ALL_FAILED', `status: ${out.res.status} ${out.raw.slice(0, 260)}`);
+      expect(d.provider_slug === F36_PROVIDER && d.attempts === 1, `detail dasar: ${JSON.stringify(d)}`);
+      expect(d.last_error === 'http_503' && d.last_upstream_status === 503 && d.last_upstream_code === 'model_maintenance',
+        `detail upstream: ${JSON.stringify(d)}`);
+      expect(typeof out.body?.message === 'string' && out.body.message.includes('http_503') &&
+        out.body.message.includes('model_maintenance'), `message: ${out.body?.message}`);
+      const row = f37CircuitRow();
+      expect(row && row.state === 'closed' && Number(row.fails) === 1, `circuit row: ${JSON.stringify(row)}`);
+      const rows = allSql('SELECT status, err FROM requests WHERE provider_slug = ? ORDER BY rowid ASC', [F36_PROVIDER]);
+      expect(rows.length === 1 && rows[0].status === 503 && rows[0].err === 'http_503', `requests rows: ${JSON.stringify(rows)}`);
+      return `http=${out.res.status} code=${out.body.code} attempts=${d.attempts} last=${d.last_error}/${d.last_upstream_status}/${d.last_upstream_code} circuit=${row.state}/${row.fails} message=${JSON.stringify(out.body.message)}`;
+    });
   } finally {
     runSql("UPDATE settings SET value = '0' WHERE key IN ('router_enabled', 'maintenance', 'purge_enabled')");
   }

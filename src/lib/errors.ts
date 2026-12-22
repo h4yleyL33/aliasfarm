@@ -87,8 +87,8 @@ export class AppError extends Error {
   readonly detail?: unknown;
   private readonly statusOverride?: number;
 
-  constructor(code: ErrorCode, detail?: unknown, statusOverride?: number) {
-    super(MESSAGES[code]);
+  constructor(code: ErrorCode, detail?: unknown, statusOverride?: number, messageOverride?: string) {
+    super(messageOverride ?? MESSAGES[code]);
     this.name = 'AppError';
     this.code = code;
     if (detail !== undefined) this.detail = detail;
@@ -104,7 +104,7 @@ export function errorEnvelope(error: AppError): ErrorEnvelope {
   const body: ErrorEnvelope = {
     error: true,
     code: error.code,
-    message: MESSAGES[error.code],
+    message: error.message || MESSAGES[error.code],
   };
   if (error.detail !== undefined) body.detail = error.detail;
   return body;

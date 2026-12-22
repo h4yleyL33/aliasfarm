@@ -238,14 +238,24 @@ const server = createServer((req, res) => {
         send(429, { error: { message: 'mock rate limited' } });
         return;
       }
-      // 2) Bearer code:NNN[;delay=MS] -> balas NNN (delay opsional untuk uji timeout)
+      // 2) Bearer code:NNN[;delay=MS][;ecode=KODE] -> balas NNN
+      //    (delay opsional untuk uji timeout; ecode untuk menguji kode error upstream)
       const auth = req.headers.authorization ?? '';
-      const match = /^Bearer code:(\d{3})(?:;delay=(\d+))?$/i.exec(auth);
-      const authDelay = match && match[2] ? Number(match[2]) : 0;
+      const match = /^Bearer code:(\d{3})(.*)$/i.exec(auth);
+      const authParams = new URLSearchParams(
+        match && match[2] ? match[2].replace(/^;/, '').replace(/;/g, '&') : '',
+      );
+      const authDelay = Number(authParams.get('delay') ?? 0) || 0;
       if (match) {
         const code = Number(match[1]);
+        const ecode = authParams.get('ecode');
         if (code >= 400) {
-          send(code, { error: { message: `mock auth code ${code}`, code } });
+          send(code, {
+            error: {
+              message: ecode ? `mock auth code ${code} (${ecode})` : `mock auth code ${code}`,
+              code: ecode ?? code,
+            },
+          });
           return;
         }
       }
