@@ -239,7 +239,8 @@ const server = createServer((req, res) => {
         return;
       }
       // 2) Bearer code:NNN[;delay=MS][;ecode=KODE] -> balas NNN
-      //    (delay opsional untuk uji timeout; ecode untuk menguji kode error upstream)
+      //    (delay opsional untuk uji timeout; ecode untuk menguji kode error upstream;
+      //    ecode=ip_access_denied meniru pesan allowlist IP TokenRouter)
       const auth = req.headers.authorization ?? '';
       const match = /^Bearer code:(\d{3})(.*)$/i.exec(auth);
       const authParams = new URLSearchParams(
@@ -250,9 +251,15 @@ const server = createServer((req, res) => {
         const code = Number(match[1]);
         const ecode = authParams.get('ecode');
         if (code >= 400) {
+          const message =
+            ecode === 'ip_access_denied'
+              ? `IP access denied. The allowlist check used 2a06:98c0:3600::103 (IPv6). Check the allowed IP addresses for this API key. (mock ${code})`
+              : ecode
+                ? `mock auth code ${code} (${ecode})`
+                : `mock auth code ${code}`;
           send(code, {
             error: {
-              message: ecode ? `mock auth code ${code} (${ecode})` : `mock auth code ${code}`,
+              message,
               code: ecode ?? code,
             },
           });

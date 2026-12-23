@@ -41,6 +41,7 @@ Satu baris per fase; tiap berkas memuat output mentah `npm run verify` (atau
 - [F35](F35.md) - soft-disable Mancer & Griphub di D1 produksi + bersihkan OpenCode
 - [F36](F36.md) - perbaikan 503 `NO_ACCOUNT all_throttled`: failover 10 akun + pemulihan `inflight` basi
 - [F37](F37.md) - error router jelas untuk `circuit_open` / upstream 503 (status, kode, dan pesan upstream terakhir)
+- [F38](F38.md) - failover otomatis 403 IP allowlist TokenRouter (cooldown akun + event `account.ip_denied`)
 
 Catatan: `F24-pra.md` adalah bukti pemeriksaan global sebelum Fase 24 dimulai
 (bukan fase terpisah).

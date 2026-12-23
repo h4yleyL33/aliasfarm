@@ -773,6 +773,60 @@ async function attemptAccount(args: {
       return { kind: 'failover', category: 'server', failure };
     }
 
+    if (status === 403) {
+      const raw = await upstream.text().catch(() => '');
+      // Provider seperti TokenRouter membalas 403 bila IP egress Worker tidak
+      // ada di allowlist API key. Itu masalah akun, bukan request klien:
+      // istirahatkan akun ini lalu failover ke akun se-provider berikutnya.
+      if (/ip access denied|allowlist/i.test(raw)) {
+        const failure = upstreamFailure(status, raw);
+        await env.DB.prepare(
+          "UPDATE accounts SET cooldown_until = datetime('now', '+1 day') WHERE id = ?",
+        )
+          .bind(candidate.id)
+          .run();
+        await recordEvent(env.DB, 'account.ip_denied', candidate.alias, {
+          provider_slug: candidate.provider_slug,
+          account_id: candidate.id,
+          status,
+          upstream_code: failure.upstream_code,
+          upstream_message: failure.upstream_message,
+        });
+        await logRequest(env, {
+          alias,
+          provider_slug: candidate.provider_slug,
+          account_id: candidate.id,
+          attempt,
+          status,
+          latency_ms: Date.now() - started,
+          prompt_tokens: null,
+          completion_tokens: null,
+          err: 'ip_denied',
+        });
+        await release();
+        return { kind: 'failover', category: 'throttled' };
+      }
+      await logRequest(env, {
+        alias,
+        provider_slug: candidate.provider_slug,
+        account_id: candidate.id,
+        attempt,
+        status,
+        latency_ms: Date.now() - started,
+        prompt_tokens: null,
+        completion_tokens: null,
+        err: `http_${status}`,
+      });
+      await release();
+      return {
+        kind: 'result',
+        status,
+        body: raw,
+        contentType: upstream.headers.get('content-type') ?? 'application/json',
+        headers: headersOut,
+      };
+    }
+
     if (status >= 400) {
       const raw = await upstream.text();
       await logRequest(env, {

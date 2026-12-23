@@ -2,6 +2,15 @@
 
 ## 1. Fase terakhir yang lulus
 
+- **Fase 38 - failover otomatis 403 IP allowlist TokenRouter** selesai: saat
+  upstream membalas `403 IP access denied` (API key allowlist tidak mencakup
+  IPv6 egress Cloudflare `2a06:98c0:3600::103`), router men-cooldown akun
+  `+1 hari`, mencatat event `account.ip_denied`, `requests.err = 'ip_denied'`,
+  lalu failover ke akun berikutnya; 403 biasa tetap diteruskan ke klien.
+  Worker produksi versi `7df2b54b-1bcd-41e0-ab5a-d98d82e3c8e5`; uji produksi
+  nyata: akun `6` kena 403 `IP_NOT_ALLOWED` -> failover ke akun `152` ->
+  `HTTP 200` dengan `x-router-attempts: 2`. Verifikasi `smoke` 269 pass /
+  0 fail; `db:verify` lulus. Bukti: `docs/acceptance/F38.md`.
 - **Fase 37 - error router jelas untuk `circuit_open` / upstream 503** selesai:
   `503 NO_ACCOUNT circuit_open` kini memuat `circuit_state`, `fails`,
   `retry_after`, `last_error`, `last_upstream_status`, `last_upstream_code`,
@@ -59,10 +68,11 @@
 - **Fase 32 — auto-refill akun Abliterated.cc** selesai; cron tiap menit
   menambah akun Abliterated baru saat akun sehat < target (default 2), status
   `402` di-failover + cooldown 1 hari.
-- Verifikasi lokal terakhir: `npm run verify` → `263 pass / 0 fail`,
+- Verifikasi lokal terakhir: `npm run verify` → `269 pass / 0 fail`,
   `SEMUA ASSERTION LULUS`; `db:verify` 31 tabel.
-- Bukti mentah: `docs/acceptance/F36.md`, `F35.md`, `F34.md`, `F33.md`,
-  `F32.md` (dan `docs/acceptance/README.md` mengindeks F00–F34).
+- Bukti mentah: `docs/acceptance/F38.md`, `F37.md`, `F36.md`, `F35.md`,
+  `F34.md`, `F33.md`, `F32.md` (dan `docs/acceptance/README.md` mengindeks
+  F00–F38).
 - Fase sebelumnya: Fase 31 fix Mancer + nama akun normal
   (`docs/acceptance/F31.md`).
 

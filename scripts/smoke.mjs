@@ -7240,6 +7240,77 @@ try {
       expect(rows.length === 1 && rows[0].status === 503 && rows[0].err === 'http_503', `requests rows: ${JSON.stringify(rows)}`);
       return `http=${out.res.status} code=${out.body.code} attempts=${d.attempts} last=${d.last_error}/${d.last_upstream_status}/${d.last_upstream_code} circuit=${row.state}/${row.fails} message=${JSON.stringify(out.body.message)}`;
     });
+
+    // Fase 38: 403 IP allowlist TokenRouter -> cooldown akun + failover.
+    const f38Set = (tokens) => {
+      for (let i = 0; i < 7; i += 1) {
+        runSql(
+          `UPDATE accounts
+              SET state = 'active', health = 'ok', daily_quota = 100, max_concurrency = 1,
+                  used_today = ?, used_total = 0, inflight = 0, cooldown_until = NULL,
+                  access_token = ?, refresh_token = NULL, last_used = ?
+            WHERE id = ?`,
+          [i >= tokens.length ? 100 : 0, tokens[i] ?? 'code:200', `2026-03-03 00:00:0${i}`, f36.ids[i]],
+        );
+      }
+      runSql("UPDATE circuits SET state = 'closed', fails = 0, opened_at = NULL, probe_at = NULL WHERE provider_slug = ?", [F36_PROVIDER]);
+      runSql('DELETE FROM requests WHERE provider_slug = ?', [F36_PROVIDER]);
+      runSql("DELETE FROM events WHERE kind = 'account.ip_denied'");
+    };
+
+    await check('F38 (a) 403 IP access denied -> akun cooldown + failover ke akun berikutnya (200 attempts=2)', async () => {
+      f38Set(['code:403;ecode=ip_access_denied', 'code:200']);
+      await fetch(`${F6_MOCK_BASE}/__stats?reset=1`);
+      const out = await f37Chat();
+      expect(out.res.status === 200, `failover 403: ${out.res.status} ${out.raw.slice(0, 220)}`);
+      expect(out.res.headers.get('x-router-attempts') === '2', `attempts=${out.res.headers.get('x-router-attempts')} (harus 2)`);
+      expect(out.res.headers.get('x-router-account') === String(f36.ids[1]).slice(-4),
+        `akun sukses: ${out.res.headers.get('x-router-account')}`);
+      const cooled = allSql("SELECT id, (cooldown_until > datetime('now')) AS cooled FROM accounts WHERE id IN (?, ?) ORDER BY id", [f36.ids[0], f36.ids[1]]);
+      expect(Number(cooled.find((r) => r.id === f36.ids[0])?.cooled) === 1, `akun 403 cooldown: ${JSON.stringify(cooled)}`);
+      expect(Number(cooled.find((r) => r.id === f36.ids[1])?.cooled) === 0, `akun sukses cooldown: ${JSON.stringify(cooled)}`);
+      const rows = allSql('SELECT attempt, account_id, status, err FROM requests WHERE provider_slug = ? ORDER BY rowid ASC', [F36_PROVIDER]);
+      expect(rows.length === 2 && rows[0].attempt === 1 && rows[0].account_id === f36.ids[0] &&
+        rows[0].status === 403 && rows[0].err === 'ip_denied' && rows[1].attempt === 2 &&
+        rows[1].account_id === f36.ids[1] && rows[1].status === 200, `baris requests: ${JSON.stringify(rows)}`);
+      const evRow = allSql("SELECT body FROM events WHERE kind = 'account.ip_denied' ORDER BY rowid DESC LIMIT 1")[0];
+      const ev = parseJson(evRow?.body);
+      expect(ev && ev.provider_slug === F36_PROVIDER && ev.account_id === f36.ids[0] && ev.status === 403 &&
+        ev.upstream_code === 'ip_access_denied' && typeof ev.upstream_message === 'string' &&
+        ev.upstream_message.includes('IP access denied'), `event ip_denied: ${evRow?.body}`);
+      return `http=200 attempts=${out.res.headers.get('x-router-attempts')} akun_sukses=...${out.res.headers.get('x-router-account')} rows=${JSON.stringify(rows.map((r) => [r.status, r.err]))} event=${ev.upstream_code}`;
+    });
+
+    await check('F38 (b) 403 biasa (bukan IP allowlist) tetap diteruskan ke klien tanpa cooldown/failover', async () => {
+      f38Set(['code:403;ecode=forbidden']);
+      await fetch(`${F6_MOCK_BASE}/__stats?reset=1`);
+      const out = await f37Chat();
+      expect(out.res.status === 403, `403 biasa: ${out.res.status} ${out.raw.slice(0, 220)}`);
+      expect(out.body?.error?.code === 'forbidden', `body 403: ${out.raw.slice(0, 220)}`);
+      expect(out.res.headers.get('x-router-attempts') === '1', `attempts=${out.res.headers.get('x-router-attempts')} (harus 1)`);
+      const acc = allSql('SELECT cooldown_until FROM accounts WHERE id = ?', [f36.ids[0]])[0];
+      expect(acc && acc.cooldown_until === null, `cooldown 403 biasa: ${JSON.stringify(acc)}`);
+      const rows = allSql('SELECT status, err FROM requests WHERE provider_slug = ? ORDER BY rowid ASC', [F36_PROVIDER]);
+      expect(rows.length === 1 && rows[0].status === 403 && rows[0].err === 'http_403', `baris requests: ${JSON.stringify(rows)}`);
+      const evCount = Number(allSql("SELECT COUNT(*) AS n FROM events WHERE kind = 'account.ip_denied'")[0].n);
+      expect(evCount === 0, `event ip_denied tak terduga: ${evCount}`);
+      return `http=${out.res.status} code=${out.body.error.code} attempts=${out.res.headers.get('x-router-attempts')} cooldown=null requests_err=${rows[0].err} event=0`;
+    });
+
+    await check('F38 (c) semua akun 403 IP access denied -> 503 NO_ACCOUNT all_throttled + Retry-After', async () => {
+      f38Set(['code:403;ecode=ip_access_denied', 'code:403;ecode=ip_access_denied']);
+      await fetch(`${F6_MOCK_BASE}/__stats?reset=1`);
+      const out = await f37Chat();
+      expect(out.res.status === 503 && out.body?.code === 'NO_ACCOUNT', `semua 403: ${out.res.status} ${out.raw.slice(0, 240)}`);
+      expect(out.body?.detail?.reason === 'all_throttled', `detail: ${out.raw.slice(0, 240)}`);
+      const retry = Number(out.res.headers.get('retry-after'));
+      expect(Number.isFinite(retry) && retry >= 1, `Retry-After: ${out.res.headers.get('retry-after')}`);
+      const rows = allSql('SELECT status, err FROM requests WHERE provider_slug = ? ORDER BY rowid ASC', [F36_PROVIDER]);
+      expect(rows.length === 2 && rows.every((r) => r.status === 403 && r.err === 'ip_denied'), `baris requests: ${JSON.stringify(rows)}`);
+      const cooled = allSql("SELECT COUNT(*) AS n FROM accounts WHERE provider_slug = ? AND cooldown_until > datetime('now')", [F36_PROVIDER])[0].n;
+      expect(Number(cooled) === 2, `akun cooling=${cooled} (harus 2)`);
+      return `http=${out.res.status} code=${out.body.code} reason=${out.body.detail.reason} retry_after=${retry} rows=${rows.length} cooling=${cooled}`;
+    });
   } finally {
     runSql("UPDATE settings SET value = '0' WHERE key IN ('router_enabled', 'maintenance', 'purge_enabled')");
   }
