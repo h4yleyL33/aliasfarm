@@ -125,8 +125,8 @@ function routeEntryFor(pathname: string): RouteMethodEntry | null {
 
 app.use('*', async (c, next) => {
   const method = c.req.method.toUpperCase();
-  const pathname = new URL(c.req.url).pathname;
-  const entry = routeEntryFor(pathname);
+  // Fase 40: Hono sudah menghitung path; hindari parsing URL kedua kalinya.
+  const entry = routeEntryFor(c.req.path);
   if (!entry || entry.methods.has(method)) return next();
   const allow = entry.allow.split(', ');
   c.header('Allow', entry.allow);

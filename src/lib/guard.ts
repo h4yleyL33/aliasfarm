@@ -23,7 +23,9 @@ export const bodyGuard: MiddlewareHandler<{ Bindings: Env; Variables: { bodyByte
       return next();
     }
 
-    const declared = Number(c.req.header('content-length') ?? '');
+    const declaredHeader = c.req.header('content-length');
+    const declared = Number(declaredHeader ?? '');
+    const declaredPresent = declaredHeader !== undefined && declaredHeader !== '';
     if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
       throw new AppError('PAYLOAD_TOO_LARGE');
     }
@@ -31,6 +33,15 @@ export const bodyGuard: MiddlewareHandler<{ Bindings: Env; Variables: { bodyByte
     const stream = c.req.raw.body;
     if (!stream) {
       c.set('bodyBytes', new Uint8Array());
+      return next();
+    }
+
+    // Fase 40: mayoritas klien mengirim content-length. Baca sekaligus lewat
+    // arrayBuffer() (native, tanpa loop chunk JS) lalu cek ulang batas aktual.
+    if (declaredPresent && Number.isFinite(declared) && declared >= 0) {
+      const buffer = await c.req.raw.arrayBuffer();
+      if (buffer.byteLength > MAX_BODY_BYTES) throw new AppError('PAYLOAD_TOO_LARGE');
+      c.set('bodyBytes', new Uint8Array(buffer));
       return next();
     }
 

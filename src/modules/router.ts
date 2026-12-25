@@ -37,6 +37,13 @@ import {
   type CircuitState,
 } from './circuits.js';
 import { consumeClientKeyToken, keyAllowsModel } from './client-keys.js';
+import {
+  applyGatewayGuard,
+  authenticateGateway,
+  gatewaySettingsFromRows,
+  gatewaySettingsStatement,
+  requireGatewayScope,
+} from '../http/gateway-auth.js';
 import type { AppEnv } from '../http/admin.js';
 import { enqueueWebhookEvent } from './webhooks.js';
 
@@ -95,30 +102,48 @@ type AttemptOutcome =
       failure?: CircuitFailure;
     };
 
+const EMPTY_EXTRA_HEADERS: Record<string, string> = {};
+const EMPTY_EXTRA_BODY: Record<string, unknown> = {};
+const extraHeadersCache = new Map<string, Record<string, string>>();
+const extraBodyCache = new Map<string, Record<string, unknown>>();
+
+/** Fase 40: hasil parse extra_headers di-cache per string mentah adapter. */
 function parseExtraHeaders(raw: string | null): Record<string, string> {
-  if (!raw) return {};
+  if (!raw) return EMPTY_EXTRA_HEADERS;
+  const cached = extraHeadersCache.get(raw);
+  if (cached) return cached;
+  let out: Record<string, string> = EMPTY_EXTRA_HEADERS;
   try {
     const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const out: Record<string, string> = {};
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof value === 'string') out[key] = value;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const record: Record<string, string> = {};
+      for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof value === 'string') record[key] = value;
+      }
+      if (Object.keys(record).length > 0) out = record;
     }
-    return out;
   } catch {
-    return {};
+    out = EMPTY_EXTRA_HEADERS;
   }
+  extraHeadersCache.set(raw, out);
+  return out;
 }
 
 function parseExtraBody(raw: string | null): Record<string, unknown> {
-  if (!raw) return {};
+  if (!raw) return EMPTY_EXTRA_BODY;
+  const cached = extraBodyCache.get(raw);
+  if (cached) return cached;
+  let out: Record<string, unknown> = EMPTY_EXTRA_BODY;
   try {
     const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    return parsed as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      out = parsed as Record<string, unknown>;
+    }
   } catch {
-    return {};
+    out = EMPTY_EXTRA_BODY;
   }
+  extraBodyCache.set(raw, out);
+  return out;
 }
 
 function flattenContent(content: unknown): string {
@@ -259,29 +284,31 @@ interface RouteConfigRow {
 }
 
 /**
- * Fase 39: model_map + adapter + provider dibaca dalam satu query JOIN
- * (sebelumnya 3 roundtrip D1 terpisah di jalur panas).
+ * Fase 39: model_map + adapter + provider + circuit dalam satu query JOIN.
+ * Fase 40: query ini ikut satu `db.batch` bersama pemulihan inflight,
+ * pemilihan kandidat, klaim inflight, dan sticky (1 roundtrip D1).
  */
-async function loadRouteConfig(db: D1Database, alias: string): Promise<RouteConfigRow | null> {
-  const row = await db
-    .prepare(
-      `SELECT m.alias, m.provider_slug, m.upstream_model, m.tier, m.cache_ttl,
-              m.enabled AS mapping_enabled,
-              a.provider_slug AS adapter_slug, a.base_url, a.auth_style, a.auth_name,
-              a.extra_headers, a.extra_body, a.stream_style, a.timeout_ms,
-              a.enabled AS adapter_enabled,
-              p.slug AS provider_exists, p.refresh_url, p.daily_cap,
-              c.state AS circuit_state
-         FROM model_map m
-         LEFT JOIN adapters a ON a.provider_slug = m.provider_slug
-         LEFT JOIN providers p ON p.slug = m.provider_slug
-         LEFT JOIN circuits c ON c.provider_slug = m.provider_slug
-        WHERE m.alias = ?`,
-    )
-    .bind(alias)
-    .first<RouteConfigRow>();
-  return row ?? null;
-}
+const ROUTE_CONFIG_SQL = `SELECT m.alias, m.provider_slug, m.upstream_model, m.tier, m.cache_ttl,
+        m.enabled AS mapping_enabled,
+        a.provider_slug AS adapter_slug, a.base_url, a.auth_style, a.auth_name,
+        a.extra_headers, a.extra_body, a.stream_style, a.timeout_ms,
+        a.enabled AS adapter_enabled,
+        p.slug AS provider_exists, p.refresh_url, p.daily_cap,
+        c.state AS circuit_state
+   FROM model_map m
+   LEFT JOIN adapters a ON a.provider_slug = m.provider_slug
+   LEFT JOIN providers p ON p.slug = m.provider_slug
+   LEFT JOIN circuits c ON c.provider_slug = m.provider_slug
+  WHERE m.alias = ?`;
+
+/** Syarat eligible kandidat (dipakai SELECT kandidat dan klaim atomik). */
+const ELIGIBLE_WHERE = `a.provider_slug = (SELECT provider_slug FROM model_map WHERE alias = ?)
+       AND a.state IN ('warm','active')
+       AND a.health = 'ok'
+       AND a.used_today < a.daily_quota
+       AND (a.cooldown_until IS NULL OR a.cooldown_until < datetime('now'))
+       AND a.inflight < a.max_concurrency
+       AND COALESCE(a.access_token, a.refresh_token) IS NOT NULL`;
 
 function adapterFromRoute(row: RouteConfigRow | null): AdapterRow | null {
   if (!row || row.adapter_slug === null) return null;
@@ -524,12 +551,6 @@ async function logRequest(env: Bindings, row: RequestLogRow): Promise<void> {
   await logRequestStatement(env, row).run();
 }
 
-async function addFailCount(env: Bindings, accountId: number): Promise<void> {
-  await env.DB.prepare('UPDATE accounts SET fail_count = fail_count + 1 WHERE id = ?')
-    .bind(accountId)
-    .run();
-}
-
 function releaseInflightStatement(env: Bindings, accountId: number): D1PreparedStatement {
   return env.DB.prepare(
     'UPDATE accounts SET inflight = CASE WHEN inflight > 0 THEN inflight - 1 ELSE 0 END WHERE id = ?',
@@ -540,18 +561,49 @@ async function releaseInflight(env: Bindings, accountId: number): Promise<void> 
   await releaseInflightStatement(env, accountId).run();
 }
 
-/** Fase 39: statement sukses (akun + sticky) untuk di-batch bersama log/release. */
+/**
+ * Fase 40: satu UPDATE akun untuk penalti + pelepasan inflight.
+ * Mode: `fail` (fail_count++), `cooldown_3m` (429), `cooldown_1d` (402/403 IP).
+ */
+function penaltyStatement(
+  env: Bindings,
+  accountId: number,
+  mode: 'fail' | 'cooldown_3m' | 'cooldown_1d',
+): D1PreparedStatement {
+  const failSql = mode === 'fail' ? 'fail_count = fail_count + 1, ' : '';
+  const cooldownSql =
+    mode === 'cooldown_3m'
+      ? "cooldown_until = datetime('now', '+3 minutes'), "
+      : mode === 'cooldown_1d'
+        ? "cooldown_until = datetime('now', '+1 day'), "
+        : '';
+  return env.DB.prepare(
+    `UPDATE accounts
+        SET ${failSql}${cooldownSql}inflight = CASE WHEN inflight > 0 THEN inflight - 1 ELSE 0 END
+      WHERE id = ?`,
+  ).bind(accountId);
+}
+
+/**
+ * Fase 39: statement sukses (akun + sticky) untuk di-batch bersama log/release.
+ * Fase 40: `release=true` menggabungkan pelepasan inflight ke UPDATE akun yang
+ * sama (hemat 1 statement pada jalur non-stream).
+ */
 function successStatements(
   env: Bindings,
   accountId: number,
   sessionHash: string | null,
   providerSlug: string,
+  release = false,
 ): D1PreparedStatement[] {
+  const inflightSql = release
+    ? ', inflight = CASE WHEN inflight > 0 THEN inflight - 1 ELSE 0 END'
+    : '';
   const statements = [
     env.DB.prepare(
       `UPDATE accounts
           SET used_today = used_today + 1, used_total = used_total + 1,
-              last_used = datetime('now')
+              last_used = datetime('now')${inflightSql}
         WHERE id = ?`,
     ).bind(accountId),
   ];
@@ -598,13 +650,13 @@ async function attemptAccount(args: {
   provider: ProviderRow;
   alias: string;
   upstreamModel: string;
-  payload: Json;
+  bodyText: string;
   stream: boolean;
   attempt: number;
   sessionHash: string | null;
   circuitPermit: CircuitPermit;
 }): Promise<AttemptOutcome> {
-  const { env, candidate, adapter, provider, alias, upstreamModel, payload, stream, attempt, sessionHash, circuitPermit } = args;
+  const { env, candidate, adapter, provider, alias, upstreamModel, bodyText, stream, attempt, sessionHash, circuitPermit } = args;
   const headersOut: RouterHeaders = {
     provider: candidate.provider_slug,
     attempts: attempt,
@@ -613,15 +665,33 @@ async function attemptAccount(args: {
   const started = Date.now();
   const baseUrl = adapter.base_url ?? '';
   const responsesWire = adapter.stream_style === 'responses';
-  const bodyText = responsesWire
-    ? buildResponsesBody(adapter, upstreamModel, payload)
-    : buildChatBody(adapter, upstreamModel, payload);
 
   let released = false;
   const release = async (): Promise<void> => {
     if (released) return;
     released = true;
     await releaseInflight(env, candidate.id);
+  };
+  /** Fase 40: UPDATE akun (penalti/cooldown + lepas inflight) + log dalam 1 batch. */
+  const finishFailure = async (
+    accountStatement: D1PreparedStatement,
+    row: { status: number | null; err: string | null },
+  ): Promise<void> => {
+    released = true;
+    await env.DB.batch([
+      accountStatement,
+      logRequestStatement(env, {
+        alias,
+        provider_slug: candidate.provider_slug,
+        account_id: candidate.id,
+        attempt,
+        status: row.status,
+        latency_ms: Date.now() - started,
+        prompt_tokens: null,
+        completion_tokens: null,
+        err: row.err,
+      }),
+    ]);
   };
 
   try {
@@ -638,20 +708,8 @@ async function attemptAccount(args: {
         upstream_code: null,
         upstream_message: null,
       };
-      await addFailCount(env, candidate.id);
       await recordCircuitFailure(env.DB, candidate.provider_slug, failure);
-      await logRequest(env, {
-        alias,
-        provider_slug: candidate.provider_slug,
-        account_id: candidate.id,
-        attempt,
-        status: null,
-        latency_ms: Date.now() - started,
-        prompt_tokens: null,
-        completion_tokens: null,
-        err,
-      });
-      await release();
+      await finishFailure(penaltyStatement(env, candidate.id, 'fail'), { status: null, err });
       return { kind: 'failover', category: 'server', failure };
     }
 
@@ -666,19 +724,10 @@ async function attemptAccount(args: {
       if (!refreshed.ok) {
         const failStatus = upstream.status;
         await upstream.text().catch(() => '');
-        await addFailCount(env, candidate.id);
-        await logRequest(env, {
-          alias,
-          provider_slug: candidate.provider_slug,
-          account_id: candidate.id,
-          attempt,
+        await finishFailure(penaltyStatement(env, candidate.id, 'fail'), {
           status: failStatus,
-          latency_ms: Date.now() - started,
-          prompt_tokens: null,
-          completion_tokens: null,
           err: 'refresh_failed',
         });
-        await release();
         // Kegagalan refresh 5xx/timeout ikut dihitung kegagalan server.
         if (refreshed.status !== null && refreshed.status >= 500) {
           return {
@@ -726,20 +775,8 @@ async function attemptAccount(args: {
           upstream_code: null,
           upstream_message: null,
         };
-        await addFailCount(env, candidate.id);
         await recordCircuitFailure(env.DB, candidate.provider_slug, failure);
-        await logRequest(env, {
-          alias,
-          provider_slug: candidate.provider_slug,
-          account_id: candidate.id,
-          attempt,
-          status: null,
-          latency_ms: Date.now() - started,
-          prompt_tokens: null,
-          completion_tokens: null,
-          err,
-        });
-        await release();
+        await finishFailure(penaltyStatement(env, candidate.id, 'fail'), { status: null, err });
         return { kind: 'failover', category: 'server', failure };
       }
     }
@@ -748,19 +785,10 @@ async function attemptAccount(args: {
 
     if (status === 401) {
       await upstream.text().catch(() => '');
-      await addFailCount(env, candidate.id);
-      await logRequest(env, {
-        alias,
-        provider_slug: candidate.provider_slug,
-        account_id: candidate.id,
-        attempt,
+      await finishFailure(penaltyStatement(env, candidate.id, 'fail'), {
         status,
-        latency_ms: Date.now() - started,
-        prompt_tokens: null,
-        completion_tokens: null,
         err: 'unauthorized',
       });
-      await release();
       return { kind: 'failover', category: 'client' };
     }
 
@@ -768,70 +796,35 @@ async function attemptAccount(args: {
       // Saldo habis (mis. trial Abliterated.cc): istirahatkan akun ini dan
       // failover ke akun se-provider berikutnya; cron refill menambah akun baru.
       await upstream.text().catch(() => '');
-      await env.DB.prepare(
-        "UPDATE accounts SET cooldown_until = datetime('now', '+1 day') WHERE id = ?",
-      )
-        .bind(candidate.id)
-        .run();
+      await finishFailure(penaltyStatement(env, candidate.id, 'cooldown_1d'), {
+        status,
+        err: 'insufficient_balance',
+      });
       await recordEvent(env.DB, 'account.exhausted', candidate.alias, {
         provider_slug: candidate.provider_slug,
         account_id: candidate.id,
         status,
       });
-      await logRequest(env, {
-        alias,
-        provider_slug: candidate.provider_slug,
-        account_id: candidate.id,
-        attempt,
-        status,
-        latency_ms: Date.now() - started,
-        prompt_tokens: null,
-        completion_tokens: null,
-        err: 'insufficient_balance',
-      });
-      await release();
       return { kind: 'failover', category: 'throttled' };
     }
 
     if (status === 429) {
       await upstream.text().catch(() => '');
-      await env.DB.prepare(
-        "UPDATE accounts SET cooldown_until = datetime('now', '+3 minutes') WHERE id = ?",
-      )
-        .bind(candidate.id)
-        .run();
-      await logRequest(env, {
-        alias,
-        provider_slug: candidate.provider_slug,
-        account_id: candidate.id,
-        attempt,
+      await finishFailure(penaltyStatement(env, candidate.id, 'cooldown_3m'), {
         status,
-        latency_ms: Date.now() - started,
-        prompt_tokens: null,
-        completion_tokens: null,
         err: 'rate_limited',
       });
-      await release();
       return { kind: 'failover', category: 'throttled' };
     }
 
     if (status >= 500) {
       const raw = await upstream.text().catch(() => '');
       const failure = upstreamFailure(status, raw);
-      await addFailCount(env, candidate.id);
       await recordCircuitFailure(env.DB, candidate.provider_slug, failure);
-      await logRequest(env, {
-        alias,
-        provider_slug: candidate.provider_slug,
-        account_id: candidate.id,
-        attempt,
+      await finishFailure(penaltyStatement(env, candidate.id, 'fail'), {
         status,
-        latency_ms: Date.now() - started,
-        prompt_tokens: null,
-        completion_tokens: null,
         err: failure.err,
       });
-      await release();
       return { kind: 'failover', category: 'server', failure };
     }
 
@@ -842,11 +835,10 @@ async function attemptAccount(args: {
       // istirahatkan akun ini lalu failover ke akun se-provider berikutnya.
       if (/ip access denied|allowlist/i.test(raw)) {
         const failure = upstreamFailure(status, raw);
-        await env.DB.prepare(
-          "UPDATE accounts SET cooldown_until = datetime('now', '+1 day') WHERE id = ?",
-        )
-          .bind(candidate.id)
-          .run();
+        await finishFailure(penaltyStatement(env, candidate.id, 'cooldown_1d'), {
+          status,
+          err: 'ip_denied',
+        });
         await recordEvent(env.DB, 'account.ip_denied', candidate.alias, {
           provider_slug: candidate.provider_slug,
           account_id: candidate.id,
@@ -854,32 +846,12 @@ async function attemptAccount(args: {
           upstream_code: failure.upstream_code,
           upstream_message: failure.upstream_message,
         });
-        await logRequest(env, {
-          alias,
-          provider_slug: candidate.provider_slug,
-          account_id: candidate.id,
-          attempt,
-          status,
-          latency_ms: Date.now() - started,
-          prompt_tokens: null,
-          completion_tokens: null,
-          err: 'ip_denied',
-        });
-        await release();
         return { kind: 'failover', category: 'throttled' };
       }
-      await logRequest(env, {
-        alias,
-        provider_slug: candidate.provider_slug,
-        account_id: candidate.id,
-        attempt,
+      await finishFailure(releaseInflightStatement(env, candidate.id), {
         status,
-        latency_ms: Date.now() - started,
-        prompt_tokens: null,
-        completion_tokens: null,
         err: `http_${status}`,
       });
-      await release();
       return {
         kind: 'result',
         status,
@@ -891,18 +863,10 @@ async function attemptAccount(args: {
 
     if (status >= 400) {
       const raw = await upstream.text();
-      await logRequest(env, {
-        alias,
-        provider_slug: candidate.provider_slug,
-        account_id: candidate.id,
-        attempt,
+      await finishFailure(releaseInflightStatement(env, candidate.id), {
         status,
-        latency_ms: Date.now() - started,
-        prompt_tokens: null,
-        completion_tokens: null,
         err: `http_${status}`,
       });
-      await release();
       return {
         kind: 'result',
         status,
@@ -927,24 +891,11 @@ async function attemptAccount(args: {
             upstream_code: null,
             upstream_message: null,
           };
-          await addFailCount(env, candidate.id);
           await recordCircuitFailure(env.DB, candidate.provider_slug, failure);
-          await logRequest(env, {
-            alias,
-            provider_slug: candidate.provider_slug,
-            account_id: candidate.id,
-            attempt,
-            status,
-            latency_ms: Date.now() - started,
-            prompt_tokens: null,
-            completion_tokens: null,
-            err,
-          });
-          await release();
+          await finishFailure(penaltyStatement(env, candidate.id, 'fail'), { status, err });
           return { kind: 'failover', category: 'server', failure };
         }
       }
-      await env.DB.batch(successStatements(env, candidate.id, sessionHash, candidate.provider_slug));
       if (circuitPermit !== 'closed') await recordCircuitSuccess(env.DB, candidate.provider_slug);
       const encoder = new TextEncoder();
       const decoder = new TextDecoder();
@@ -956,7 +907,9 @@ async function attemptAccount(args: {
         if (finished) return;
         finished = true;
         released = true;
+        // Fase 40: update akun + lepas inflight + log dalam satu batch di akhir stream.
         await decRef.DB.batch([
+          ...successStatements(decRef, candRef.id, sessionHash, candRef.provider_slug, true),
           logRequestStatement(decRef, {
             alias,
             provider_slug: candRef.provider_slug,
@@ -968,7 +921,6 @@ async function attemptAccount(args: {
             completion_tokens: null,
             err,
           }),
-          releaseInflightStatement(decRef, candRef.id),
         ]);
       };
       let firstPending = first;
@@ -1097,7 +1049,7 @@ async function attemptAccount(args: {
         usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
       });
       await env.DB.batch([
-        ...successStatements(env, candidate.id, sessionHash, candidate.provider_slug),
+        ...successStatements(env, candidate.id, sessionHash, candidate.provider_slug, true),
         logRequestStatement(env, {
           alias,
           provider_slug: candidate.provider_slug,
@@ -1109,7 +1061,6 @@ async function attemptAccount(args: {
           completion_tokens: null,
           err: null,
         }),
-        releaseInflightStatement(env, candidate.id),
       ]);
       released = true;
       if (circuitPermit !== 'closed') await recordCircuitSuccess(env.DB, candidate.provider_slug);
@@ -1137,24 +1088,11 @@ async function attemptAccount(args: {
             upstream_code: null,
             upstream_message: null,
           };
-          await addFailCount(env, candidate.id);
           await recordCircuitFailure(env.DB, candidate.provider_slug, failure);
-          await logRequest(env, {
-            alias,
-            provider_slug: candidate.provider_slug,
-            account_id: candidate.id,
-            attempt,
-            status,
-            latency_ms: Date.now() - started,
-            prompt_tokens: null,
-            completion_tokens: null,
-            err,
-          });
-          await release();
+          await finishFailure(penaltyStatement(env, candidate.id, 'fail'), { status, err });
           return { kind: 'failover', category: 'server', failure };
         }
       }
-      await env.DB.batch(successStatements(env, candidate.id, sessionHash, candidate.provider_slug));
       if (circuitPermit !== 'closed') await recordCircuitSuccess(env.DB, candidate.provider_slug);
       const encoder = new TextEncoder();
       const decRef = env;
@@ -1166,7 +1104,9 @@ async function attemptAccount(args: {
         if (finished) return;
         finished = true;
         released = true;
+        // Fase 40: update akun + lepas inflight + log dalam satu batch di akhir stream.
         await decRef.DB.batch([
+          ...successStatements(decRef, candRef.id, sessionHash, candRef.provider_slug, true),
           logRequestStatement(decRef, {
             alias,
             provider_slug: candRef.provider_slug,
@@ -1178,7 +1118,6 @@ async function attemptAccount(args: {
             completion_tokens: null,
             err,
           }),
-          releaseInflightStatement(decRef, candRef.id),
         ]);
       };
       let firstPending = firstChunk;
@@ -1246,7 +1185,7 @@ async function attemptAccount(args: {
       // non-JSON diteruskan apa adanya
     }
     await env.DB.batch([
-      ...successStatements(env, candidate.id, sessionHash, candidate.provider_slug),
+      ...successStatements(env, candidate.id, sessionHash, candidate.provider_slug, true),
       logRequestStatement(env, {
         alias,
         provider_slug: candidate.provider_slug,
@@ -1258,7 +1197,6 @@ async function attemptAccount(args: {
         completion_tokens: completionTokens,
         err: null,
       }),
-      releaseInflightStatement(env, candidate.id),
     ]);
     released = true;
     if (circuitPermit !== 'closed') await recordCircuitSuccess(env.DB, candidate.provider_slug);
@@ -1284,15 +1222,88 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
     throw new AppError('VALIDATION', { field: 'model' });
   }
   const alias = rawModel.trim();
-  const clientKey = c.get('clientKey') ?? null;
-  if (clientKey && !keyAllowsModel(clientKey, alias)) {
-    throw new AppError('FORBIDDEN', { model: alias, reason: 'model_not_allowed' });
-  }
   const messages = payload.messages;
   if (!Array.isArray(messages) || messages.length === 0) {
     throw new AppError('VALIDATION', { field: 'messages' });
   }
-  const routeConfig = await loadRouteConfig(env.DB, alias);
+  // Sticky: x-session-id di-hash, berlaku 10 menit, hanya dipakai bila akun
+  // yang di-pin masih ada di daftar kandidat eligible.
+  const sessionId = c.req.header('x-session-id');
+  const sessionHash = sessionId ? await sha256Hex(sessionId) : null;
+
+  // Fase 40: seluruh pekerjaan DB pra-upstream dalam SATU db.batch:
+  // settings gateway (auth + kill switch) -> pulihkan inflight basi ->
+  // konfigurasi rute -> klaim atomik kandidat teratas (UPDATE ... RETURNING).
+  const preStatements: D1PreparedStatement[] = [
+    gatewaySettingsStatement(env.DB),
+    env.DB.prepare(
+      `UPDATE accounts
+          SET inflight = 0
+        WHERE provider_slug = (SELECT provider_slug FROM model_map WHERE alias = ?)
+          AND inflight > 0
+          AND COALESCE(last_used, created_at) < datetime('now', '-10 minutes')`,
+    ).bind(alias),
+    env.DB.prepare(ROUTE_CONFIG_SQL).bind(alias),
+  ];
+  // Fase 40: klaim kandidat teratas langsung lewat UPDATE ... RETURNING kolom
+  // akun yang dibutuhkan. Daftar 60 kandidat baru di-SELECT bila akun pertama
+  // gagal (failover), sehingga jalur sukses tidak lagi mentransfer 60 baris.
+  const claimOrder = sessionHash
+    ? `CASE WHEN a.id = (SELECT account_id FROM sticky
+                          WHERE session_hash = ?
+                            AND provider_slug = a.provider_slug
+                            AND expires_at > datetime('now')) THEN 0 ELSE 1 END, `
+    : '';
+  const claimStatement = env.DB.prepare(
+    `UPDATE accounts
+        SET inflight = inflight + 1
+      WHERE id = (
+        SELECT a.id
+          FROM accounts a
+          JOIN providers p ON p.slug = a.provider_slug
+         WHERE ${ELIGIBLE_WHERE}
+         ORDER BY ${claimOrder}p.score DESC, a.used_today ASC, COALESCE(a.last_used, '') ASC
+         LIMIT 1
+      )
+        AND inflight < max_concurrency
+      RETURNING id, alias, provider_slug, access_token, refresh_token, state, health,
+                used_today, daily_quota, max_concurrency, inflight, cooldown_until, last_used`,
+  );
+  preStatements.push(sessionHash ? claimStatement.bind(sessionHash, alias) : claimStatement.bind(alias));
+  const preResults = await env.DB.batch(preStatements);
+  const settings = gatewaySettingsFromRows(
+    (preResults[0]?.results ?? []) as { key: string; value: string }[],
+  );
+  const routeConfig = (preResults[2]?.results?.[0] ?? null) as RouteConfigRow | null;
+  const claimedRow = (preResults[3]?.results?.[0] ?? null) as Omit<CandidateRow, 'score'> | null;
+  let claimedCandidate: CandidateRow | null = claimedRow ? { ...claimedRow, score: 0 } : null;
+  let claimedId: number | null = claimedCandidate?.id ?? null;
+
+  // Klaim di batch sudah menaikkan inflight; lepaskan bila request berhenti
+  // sebelum sampai upstream (auth/guard gagal, model ditolak, budget habis, dll).
+  const releaseClaimed = async (): Promise<void> => {
+    if (claimedId === null) return;
+    const id = claimedId;
+    claimedId = null;
+    claimedCandidate = null;
+    await releaseInflight(env, id);
+  };
+
+  // Auth gateway + kill switch: settings sudah ikut batch pra-upstream.
+  let clientKey;
+  try {
+    const auth = await authenticateGateway(c, settings);
+    applyGatewayGuard(c, auth, settings);
+    requireGatewayScope(auth, 'chat');
+    clientKey = auth.kind === 'client' ? auth.row : null;
+    if (clientKey && !keyAllowsModel(clientKey, alias)) {
+      throw new AppError('FORBIDDEN', { model: alias, reason: 'model_not_allowed' });
+    }
+  } catch (err) {
+    await releaseClaimed();
+    throw err;
+  }
+
   const mapping: ModelMapRow | null = routeConfig
     ? {
         alias: routeConfig.alias,
@@ -1304,11 +1315,13 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
       }
     : null;
   if (!mapping || mapping.enabled !== 1) {
+    await releaseClaimed();
     throw new AppError('MODEL_NOT_FOUND', { model: alias });
   }
   if (typeof mapping.upstream_model !== 'string' || mapping.upstream_model.trim().length === 0) {
     // Alias enabled tanpa upstream_model tidak bisa diteruskan: tolak sebagai
     // 404 MODEL_NOT_FOUND (tidak pernah mengirim alias sebagai model upstream).
+    await releaseClaimed();
     throw new AppError('MODEL_NOT_FOUND', { model: alias, reason: 'upstream_model_null' });
   }
   const upstreamModel = mapping.upstream_model;
@@ -1320,6 +1333,7 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
   if (clientKey) {
     const bucket = await consumeClientKeyToken(env.DB, clientKey);
     if (!bucket.ok) {
+      await releaseClaimed();
       c.header('Retry-After', String(bucket.retryAfter));
       // Fase 21 (M20): event webhook budget.warn.
       await enqueueWebhookEvent(env.DB, 'budget.warn', clientKey.label, {
@@ -1335,6 +1349,7 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
   const adapter = adapterFromRoute(routeConfig);
   const provider = providerFromRoute(routeConfig);
   if (!adapter || adapter.enabled !== 1 || !adapter.base_url || !provider) {
+    await releaseClaimed();
     c.header('Retry-After', String(RETRY_AFTER_MIN));
     throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug, reason: 'adapter_belum_siap' });
   }
@@ -1348,6 +1363,7 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
       .bind(providerSlug)
       .first<{ used: number }>();
     if ((usedRow?.used ?? 0) >= provider.daily_cap) {
+      await releaseClaimed();
       c.header('Retry-After', String(await retryAfterSeconds(env, providerSlug)));
       throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug, reason: 'provider_cap' });
     }
@@ -1360,6 +1376,7 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
   if (cacheEnabled && cacheMode === 'on' && keyForCache) {
     const hit = await getLiveCache(env.DB, keyForCache);
     if (hit) {
+      await releaseClaimed();
       await touchCacheHit(env.DB, keyForCache);
       await recordEvent(env.DB, 'cache.hit', alias, {
         key: keyForCache,
@@ -1382,67 +1399,62 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
   // selama state closed (hanya open/half_open yang menyentuh DB).
   const permit = await claimCircuitPermit(env.DB, providerSlug, routeConfig?.circuit_state ?? null);
   if (permit === null) {
+    await releaseClaimed();
     await throwCircuitOpen(c, env.DB, providerSlug);
   }
 
-  // Sticky: x-session-id di-hash, berlaku 10 menit, hanya dipakai bila akun
-  // yang di-pin masih ada di daftar kandidat eligible.
-  const sessionId = c.req.header('x-session-id');
-  let sessionHash: string | null = null;
-  if (sessionId) sessionHash = await sha256Hex(sessionId);
-
-  // Pulihkan slot inflight yang macet (mis. stream dibatalkan tanpa cancel).
-  // Request berjalan maksimal timeout_ms (<= 2 menit), jadi inflight tanpa
-  // pemakaian sukses > 10 menit aman dianggap basi.
-  // Fase 39: UPDATE pemulihan + SELECT kandidat + SELECT sticky di-batch jadi
-  // satu roundtrip D1.
-  const candidateStatements = [
-    env.DB.prepare(
-      `UPDATE accounts
-          SET inflight = 0
-        WHERE provider_slug = ?
-          AND inflight > 0
-          AND COALESCE(last_used, created_at) < datetime('now', '-10 minutes')`,
-    ).bind(providerSlug),
-    // Query kandidat PRD §20 persis, urutan p.score DESC, used_today ASC, last_used ASC.
-    env.DB.prepare(
-      `SELECT a.id, a.alias, a.provider_slug, a.access_token, a.refresh_token, a.state, a.health,
-              a.used_today, a.daily_quota, a.max_concurrency, a.inflight, a.cooldown_until,
-              a.last_used, p.score AS score
-         FROM accounts a
-         JOIN providers p ON p.slug = a.provider_slug
-        WHERE a.provider_slug = ?
-          AND a.state IN ('warm','active')
-          AND a.health = 'ok'
-          AND a.used_today < a.daily_quota
-          AND (a.cooldown_until IS NULL OR a.cooldown_until < datetime('now'))
-          AND a.inflight < a.max_concurrency
-          AND COALESCE(a.access_token, a.refresh_token) IS NOT NULL
-        ORDER BY p.score DESC, a.used_today ASC, COALESCE(a.last_used, '') ASC
-        LIMIT 60`,
-    ).bind(providerSlug),
-  ];
-  if (sessionHash) {
-    candidateStatements.push(
+  // Pool kandidat luas (bukan hanya 5) baru dibaca bila diperlukan: klaim
+  // batch kosong atau akun pertama gagal (failover). Sticky diurutkan di JS.
+  const loadCandidates = async (): Promise<CandidateRow[]> => {
+    const statements: D1PreparedStatement[] = [
       env.DB.prepare(
-        `SELECT account_id FROM sticky
-          WHERE session_hash = ? AND provider_slug = ? AND expires_at > datetime('now')`,
-      ).bind(sessionHash, providerSlug),
-    );
-  }
-  const candidateResults = await env.DB.batch(candidateStatements);
-  let candidates = (candidateResults[1].results ?? []) as unknown as CandidateRow[];
-  if (sessionHash) {
-    const pinned = (candidateResults[2]?.results?.[0] ?? null) as { account_id: number } | null;
-    if (pinned) {
-      const found = candidates.find((row) => row.id === pinned.account_id);
-      if (found) candidates = [found, ...candidates.filter((row) => row.id !== found.id)];
+        `SELECT a.id, a.alias, a.provider_slug, a.access_token, a.refresh_token, a.state, a.health,
+                a.used_today, a.daily_quota, a.max_concurrency, a.inflight, a.cooldown_until,
+                a.last_used, p.score AS score
+           FROM accounts a
+           JOIN providers p ON p.slug = a.provider_slug
+          WHERE ${ELIGIBLE_WHERE}
+          ORDER BY p.score DESC, a.used_today ASC, COALESCE(a.last_used, '') ASC
+          LIMIT 60`,
+      ).bind(alias),
+    ];
+    if (sessionHash) {
+      statements.push(
+        env.DB.prepare(
+          `SELECT account_id FROM sticky
+            WHERE session_hash = ?
+              AND provider_slug = (SELECT provider_slug FROM model_map WHERE alias = ?)
+              AND expires_at > datetime('now')`,
+        ).bind(sessionHash, alias),
+      );
+    }
+    const results = await env.DB.batch(statements);
+    let rows = (results[0]?.results ?? []) as unknown as CandidateRow[];
+    if (sessionHash) {
+      const pinnedRow = (results[1]?.results?.[0] ?? null) as { account_id: number } | null;
+      if (pinnedRow) {
+        const found = rows.find((row) => row.id === pinnedRow.account_id);
+        if (found) rows = [found, ...rows.filter((row) => row.id !== found.id)];
+      }
+    }
+    return rows;
+  };
+  let candidates: CandidateRow[] = [];
+  let candidatesLoaded = false;
+  if (!claimedCandidate) {
+    candidates = await loadCandidates();
+    candidatesLoaded = true;
+    if (candidates.length === 0) {
+      c.header('Retry-After', String(await retryAfterSeconds(env, providerSlug)));
+      throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug });
     }
   }
-  if (candidates.length === 0) {
-    c.header('Retry-After', String(await retryAfterSeconds(env, providerSlug)));
-    throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug });
-  }
+
+  // Body upstream identik untuk semua percobaan akun: bangun & stringify sekali.
+  const bodyText =
+    adapter.stream_style === 'responses'
+      ? buildResponsesBody(adapter, upstreamModel, payload)
+      : buildChatBody(adapter, upstreamModel, payload);
 
   // Pool kandidat luas (bukan hanya 5) supaya request paralel bisa mengklaim
   // akun berbeda saat banyak akun sibuk (inflight_full) tanpa saling menjegal.
@@ -1452,14 +1464,46 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
   let sawServer = false;
   let sawThrottle = false;
   let lastFailure: CircuitFailure | null = null;
-  for (const candidate of candidates) {
+  const triedIds = new Set<number>();
+  let nextClaimed: CandidateRow | null = claimedCandidate;
+  let cursor = 0;
+  for (;;) {
     if (attempt >= MAX_ATTEMPTS) break;
-    const claimed = await env.DB.prepare(
-      'UPDATE accounts SET inflight = inflight + 1 WHERE id = ? AND inflight < max_concurrency',
-    )
-      .bind(candidate.id)
-      .run();
-    if (Number(claimed.meta.changes ?? 0) === 0) {
+    let candidate: CandidateRow | null = null;
+    if (nextClaimed) {
+      candidate = nextClaimed;
+      nextClaimed = null;
+      triedIds.add(candidate.id);
+    } else {
+      if (!candidatesLoaded) {
+        candidates = await loadCandidates();
+        candidatesLoaded = true;
+      }
+      while (cursor < candidates.length) {
+        const row = candidates[cursor];
+        cursor += 1;
+        if (!triedIds.has(row.id)) {
+          candidate = row;
+          triedIds.add(row.id);
+          break;
+        }
+      }
+    }
+    if (!candidate) break;
+    let claimedOk = false;
+    if (claimedId !== null && candidate.id === claimedId) {
+      // Klaim kandidat teratas sudah dilakukan atomik di batch pra-upstream.
+      claimedId = null;
+      claimedOk = true;
+    } else {
+      const claimed = await env.DB.prepare(
+        'UPDATE accounts SET inflight = inflight + 1 WHERE id = ? AND inflight < max_concurrency',
+      )
+        .bind(candidate.id)
+        .run();
+      claimedOk = Number(claimed.meta.changes ?? 0) > 0;
+    }
+    if (!claimedOk) {
       await logRequest(env, {
         alias,
         provider_slug: candidate.provider_slug,
@@ -1481,7 +1525,7 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
       provider,
       alias,
       upstreamModel,
-      payload,
+      bodyText,
       stream,
       attempt,
       sessionHash,
@@ -1529,13 +1573,18 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
       await releaseHalfOpenProbe(env.DB, providerSlug);
     }
     // Circuit terbuka oleh kegagalan barusan: provider keluar dari kandidat,
-    // hentikan percobaan ke akun lain.
-    const after = await env.DB.prepare('SELECT state FROM circuits WHERE provider_slug = ?')
-      .bind(providerSlug)
-      .first<{ state: string }>();
-    if (after && after.state === 'open') break;
+    // hentikan percobaan ke akun lain. Hanya kegagalan server (5xx/timeout)
+    // yang bisa mengubah circuit; 429/403/401 tidak perlu query state lagi.
+    if (outcome.category === 'server') {
+      const after = await env.DB.prepare('SELECT state FROM circuits WHERE provider_slug = ?')
+        .bind(providerSlug)
+        .first<{ state: string }>();
+      if (after && after.state === 'open') break;
+    }
   }
 
+  // Jaring aman: klaim batch yang tidak sempat dipakai tetap dilepas.
+  await releaseClaimed();
   if (permit === 'half_open') {
     // Tidak ada outcome yang menutup/membuka circuit (mis. semua inflight_full).
     await releaseHalfOpenProbe(env.DB, providerSlug);

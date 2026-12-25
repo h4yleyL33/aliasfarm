@@ -17,23 +17,23 @@ function toHex(buffer: ArrayBuffer): string {
   return Array.from(new Uint8Array(buffer), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-async function sha256Hex(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(text));
-  return toHex(digest);
-}
-
 /**
- * Perbandingan waktu-konstan:
- * 1. kedua nilai di-hash SHA-256 lebih dulu (panjang hasil selalu 32 byte),
- * 2. seluruh byte di-XOR satu per satu tanpa berhenti lebih awal.
- * XOR panjang gabungan ikut dihitung supaya panjang berbeda pun menghasilkan
- * false tanpa jalur cepat.
+ * Perbandingan waktu-konstan tanpa hash kripto (Fase 40):
+ * - panjang yang dibandingkan = max(byteLength a, byteLength b), sehingga
+ *   jumlah iterasi tidak bergantung pada posisi karakter yang cocok/beda;
+ * - XOR panjang dan panjang byte ikut dihitung supaya panjang berbeda selalu
+ *   false tanpa jalur cepat;
+ * - tidak memakai `===`/`!==` untuk isi rahasia.
  */
 export async function timingSafeEqual(a: string, b: string): Promise<boolean> {
-  const [left, right] = await Promise.all([sha256Hex(a), sha256Hex(b)]);
-  let diff = a.length ^ b.length;
-  for (let i = 0; i < left.length; i += 1) {
-    diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
+  const left = encoder.encode(a);
+  const right = encoder.encode(b);
+  const max = left.length > right.length ? left.length : right.length;
+  let diff = left.length ^ right.length;
+  for (let i = 0; i < max; i += 1) {
+    const l = i < left.length ? left[i] : 0;
+    const r = i < right.length ? right[i] : 0;
+    diff |= l ^ r;
   }
   return diff === 0;
 }

@@ -43,6 +43,7 @@ Satu baris per fase; tiap berkas memuat output mentah `npm run verify` (atau
 - [F37](F37.md) - error router jelas untuk `circuit_open` / upstream 503 (status, kode, dan pesan upstream terakhir)
 - [F38](F38.md) - failover otomatis 403 IP allowlist TokenRouter (cooldown akun + event `account.ip_denied`)
 - [F39](F39.md) - optimasi CPU jalur router (Error 1102 Cloudflare Free: query settings/rute digabung, batch D1 tulis sukses, tabel rute statis)
+- [F40](F40.md) - optimasi CPU router tahap 2 (Error 1102 Free: timingSafeEqual murni JS, 1 batch D1 pra-upstream + klaim atomik, batch penalti/log, body arrayBuffer)
 
 Catatan: `F24-pra.md` adalah bukti pemeriksaan global sebelum Fase 24 dimulai
 (bukan fase terpisah).

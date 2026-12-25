@@ -2,6 +2,19 @@
 
 ## 1. Fase terakhir yang lulus
 
+- **Fase 40 - optimasi CPU router tahap 2 (Error 1102 Cloudflare Free)** selesai:
+  lanjutan Fase 39 karena CPU masih 10–27 ms di atas limit Free 10 ms.
+  Optimasi: `timingSafeEqual` murni JS tanpa WebCrypto, body `arrayBuffer()`
+  saat `content-length` ada, auth+kill switch gateway masuk batch D1
+  pra-upstream bersama pulihkan inflight basi + konfigurasi rute + klaim
+  atomik kandidat teratas (`UPDATE ... RETURNING`); daftar 60 kandidat baru
+  dibaca saat failover; penalti/cooldown + release inflight + log digabung 1
+  batch; cache parse `extra_headers`/`extra_body`; `bodyText` upstream sekali
+  bangun. Worker produksi versi
+  `394f2c87-b608-45b7-ab96-cb814ee43216`; uji produksi `HTTP 200`: stream=true
+  8 request avg 6.3 ms (2–17 ms, outlier cold), stream=false 4 request avg
+  3.8 ms (3–4 ms). Verifikasi `smoke` 269 pass / 0 fail; `db:verify` lulus.
+  Bukti: `docs/acceptance/F40.md`.
 - **Fase 39 - optimasi CPU jalur router (Error 1102 Cloudflare Free)** selesai:
   `503` berulang di OpenCode ternyata HTML Cloudflare Error 1102
   (`Worker exceeded resource limits`; 53 kejadian sejak 20 Des 2026) karena
@@ -13,9 +26,7 @@
   chunk tanpa salinan. Worker produksi versi
   `6225c86d-892f-4582-9903-fb3165e1dea1`; uji produksi `HTTP 200`, CPU chat
   kecil 10–23 ms (sebelumnya 28–56 ms), health 5 ms. Verifikasi `smoke`
-  269 pass / 0 fail; `db:verify` lulus. Catatan: CPU masih di atas 10 ms
-  Free, jadi 1102/503 bisa muncul lagi saat burst; upgrade Workers Paid
-  (30 detik CPU) tetap perbaikan tuntas. Bukti: `docs/acceptance/F39.md`.
+  269 pass / 0 fail; `db:verify` lulus. Bukti: `docs/acceptance/F39.md`.
 - **Fase 38 - failover otomatis 403 IP allowlist TokenRouter** selesai: saat
   upstream membalas `403 IP access denied` (API key allowlist tidak mencakup
   IPv6 egress Cloudflare `2a06:98c0:3600::103`), router men-cooldown akun
@@ -84,9 +95,9 @@
   `402` di-failover + cooldown 1 hari.
 - Verifikasi lokal terakhir: `npm run verify` → `269 pass / 0 fail`,
   `SEMUA ASSERTION LULUS`; `db:verify` 31 tabel.
-- Bukti mentah: `docs/acceptance/F39.md`, `F38.md`, `F37.md`, `F36.md`,
-  `F35.md`, `F34.md`, `F33.md`, `F32.md` (dan `docs/acceptance/README.md`
-  mengindeks F00–F39).
+- Bukti mentah: `docs/acceptance/F40.md`, `F39.md`, `F38.md`, `F37.md`,
+  `F36.md`, `F35.md`, `F34.md`, `F33.md`, `F32.md` (dan
+  `docs/acceptance/README.md` mengindeks F00–F40).
 - Fase sebelumnya: Fase 31 fix Mancer + nama akun normal
   (`docs/acceptance/F31.md`).
 
