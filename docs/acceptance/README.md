@@ -42,6 +42,7 @@ Satu baris per fase; tiap berkas memuat output mentah `npm run verify` (atau
 - [F36](F36.md) - perbaikan 503 `NO_ACCOUNT all_throttled`: failover 10 akun + pemulihan `inflight` basi
 - [F37](F37.md) - error router jelas untuk `circuit_open` / upstream 503 (status, kode, dan pesan upstream terakhir)
 - [F38](F38.md) - failover otomatis 403 IP allowlist TokenRouter (cooldown akun + event `account.ip_denied`)
+- [F39](F39.md) - optimasi CPU jalur router (Error 1102 Cloudflare Free: query settings/rute digabung, batch D1 tulis sukses, tabel rute statis)
 
 Catatan: `F24-pra.md` adalah bukti pemeriksaan global sebelum Fase 24 dimulai
 (bukan fase terpisah).

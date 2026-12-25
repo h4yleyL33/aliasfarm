@@ -25,10 +25,19 @@ export function generateRouterKey(): string {
   return `rk_${body}`;
 }
 
-interface RotationRow {
+export interface RotationRow {
   router_key: string | null;
   router_key_prev: string | null;
   router_key_prev_expires: string | null;
+}
+
+/** Fase 39: bangun RotationRow dari map setting yang sudah dibaca gateway. */
+export function rotationFromSettings(map: Map<string, string>): RotationRow {
+  return {
+    router_key: map.get('router_key') ?? null,
+    router_key_prev: map.get('router_key_prev') ?? null,
+    router_key_prev_expires: map.get('router_key_prev_expires') ?? null,
+  };
 }
 
 async function readKeys(db: D1Database): Promise<RotationRow> {
@@ -39,11 +48,7 @@ async function readKeys(db: D1Database): Promise<RotationRow> {
     )
     .all<{ key: string; value: string }>();
   const map = new Map((rows.results ?? []).map((row) => [row.key, row.value]));
-  return {
-    router_key: map.get('router_key') ?? null,
-    router_key_prev: map.get('router_key_prev') ?? null,
-    router_key_prev_expires: map.get('router_key_prev_expires') ?? null,
-  };
+  return rotationFromSettings(map);
 }
 
 /**
@@ -78,9 +83,10 @@ export async function routerKeyMatches(
   env: Env,
   db: D1Database,
   token: string,
+  preloaded?: RotationRow,
 ): Promise<boolean> {
   if (!token) return false;
-  const rotation = await readKeys(db);
+  const rotation = preloaded ?? (await readKeys(db));
   const rotated = rotation.router_key !== null;
   const candidates: string[] = [];
 

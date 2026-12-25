@@ -16,7 +16,7 @@
 import type { Context } from 'hono';
 import { AppError } from '../lib/errors.js';
 import { readJsonObject, type Json } from '../lib/validate.js';
-import { getModelMap, type ModelMapRow } from './model-map.js';
+import type { ModelMapRow } from './model-map.js';
 import { recordEvent } from '../lib/events.js';
 import {
   cacheKey,
@@ -33,6 +33,8 @@ import {
   recordCircuitSuccess,
   releaseHalfOpenProbe,
   type CircuitFailure,
+  type CircuitPermit,
+  type CircuitState,
 } from './circuits.js';
 import { consumeClientKeyToken, keyAllowsModel } from './client-keys.js';
 import type { AppEnv } from '../http/admin.js';
@@ -234,22 +236,75 @@ async function sha256Hex(text: string): Promise<string> {
     .join('');
 }
 
-async function loadAdapter(env: Bindings, slug: string): Promise<AdapterRow | null> {
-  const row = await env.DB.prepare(
-    `SELECT provider_slug, base_url, auth_style, auth_name, extra_headers, extra_body,
-            stream_style, timeout_ms, enabled
-       FROM adapters WHERE provider_slug = ?`,
-  )
-    .bind(slug)
-    .first<AdapterRow>();
+interface RouteConfigRow {
+  alias: string;
+  provider_slug: string;
+  upstream_model: string | null;
+  tier: string;
+  cache_ttl: number;
+  mapping_enabled: number;
+  adapter_slug: string | null;
+  base_url: string | null;
+  auth_style: string | null;
+  auth_name: string | null;
+  extra_headers: string | null;
+  extra_body: string | null;
+  stream_style: string | null;
+  timeout_ms: number | null;
+  adapter_enabled: number | null;
+  provider_exists: string | null;
+  refresh_url: string | null;
+  daily_cap: number | null;
+  circuit_state: CircuitState | null;
+}
+
+/**
+ * Fase 39: model_map + adapter + provider dibaca dalam satu query JOIN
+ * (sebelumnya 3 roundtrip D1 terpisah di jalur panas).
+ */
+async function loadRouteConfig(db: D1Database, alias: string): Promise<RouteConfigRow | null> {
+  const row = await db
+    .prepare(
+      `SELECT m.alias, m.provider_slug, m.upstream_model, m.tier, m.cache_ttl,
+              m.enabled AS mapping_enabled,
+              a.provider_slug AS adapter_slug, a.base_url, a.auth_style, a.auth_name,
+              a.extra_headers, a.extra_body, a.stream_style, a.timeout_ms,
+              a.enabled AS adapter_enabled,
+              p.slug AS provider_exists, p.refresh_url, p.daily_cap,
+              c.state AS circuit_state
+         FROM model_map m
+         LEFT JOIN adapters a ON a.provider_slug = m.provider_slug
+         LEFT JOIN providers p ON p.slug = m.provider_slug
+         LEFT JOIN circuits c ON c.provider_slug = m.provider_slug
+        WHERE m.alias = ?`,
+    )
+    .bind(alias)
+    .first<RouteConfigRow>();
   return row ?? null;
 }
 
-async function loadProvider(env: Bindings, slug: string): Promise<ProviderRow | null> {
-  const row = await env.DB.prepare('SELECT slug, refresh_url, daily_cap FROM providers WHERE slug = ?')
-    .bind(slug)
-    .first<ProviderRow>();
-  return row ?? null;
+function adapterFromRoute(row: RouteConfigRow | null): AdapterRow | null {
+  if (!row || row.adapter_slug === null) return null;
+  return {
+    provider_slug: row.adapter_slug,
+    base_url: row.base_url,
+    auth_style: row.auth_style ?? 'bearer',
+    auth_name: row.auth_name,
+    extra_headers: row.extra_headers,
+    extra_body: row.extra_body,
+    stream_style: row.stream_style,
+    timeout_ms: row.timeout_ms ?? 120000,
+    enabled: row.adapter_enabled ?? 0,
+  };
+}
+
+function providerFromRoute(row: RouteConfigRow | null): ProviderRow | null {
+  if (!row || row.provider_exists === null) return null;
+  return {
+    slug: row.provider_exists,
+    refresh_url: row.refresh_url,
+    daily_cap: row.daily_cap,
+  };
 }
 
 function buildRequest(
@@ -446,25 +501,27 @@ interface RequestLogRow {
   err: string | null;
 }
 
-async function logRequest(env: Bindings, row: RequestLogRow): Promise<void> {
-  await env.DB.prepare(
+function logRequestStatement(env: Bindings, row: RequestLogRow): D1PreparedStatement {
+  return env.DB.prepare(
     `INSERT INTO requests
        (client, model_alias, provider_slug, account_id, attempt, status, latency_ms,
         prompt_tokens, completion_tokens, cached, err)
      VALUES ('router', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
-  )
-    .bind(
-      row.alias,
-      row.provider_slug,
-      row.account_id,
-      row.attempt,
-      row.status,
-      row.latency_ms,
-      row.prompt_tokens,
-      row.completion_tokens,
-      row.err,
-    )
-    .run();
+  ).bind(
+    row.alias,
+    row.provider_slug,
+    row.account_id,
+    row.attempt,
+    row.status,
+    row.latency_ms,
+    row.prompt_tokens,
+    row.completion_tokens,
+    row.err,
+  );
+}
+
+async function logRequest(env: Bindings, row: RequestLogRow): Promise<void> {
+  await logRequestStatement(env, row).run();
 }
 
 async function addFailCount(env: Bindings, accountId: number): Promise<void> {
@@ -473,40 +530,44 @@ async function addFailCount(env: Bindings, accountId: number): Promise<void> {
     .run();
 }
 
-async function releaseInflight(env: Bindings, accountId: number): Promise<void> {
-  await env.DB.prepare(
+function releaseInflightStatement(env: Bindings, accountId: number): D1PreparedStatement {
+  return env.DB.prepare(
     'UPDATE accounts SET inflight = CASE WHEN inflight > 0 THEN inflight - 1 ELSE 0 END WHERE id = ?',
-  )
-    .bind(accountId)
-    .run();
+  ).bind(accountId);
 }
 
-async function saveSuccess(
+async function releaseInflight(env: Bindings, accountId: number): Promise<void> {
+  await releaseInflightStatement(env, accountId).run();
+}
+
+/** Fase 39: statement sukses (akun + sticky) untuk di-batch bersama log/release. */
+function successStatements(
   env: Bindings,
   accountId: number,
   sessionHash: string | null,
   providerSlug: string,
-): Promise<void> {
-  await env.DB.prepare(
-    `UPDATE accounts
-        SET used_today = used_today + 1, used_total = used_total + 1,
-            last_used = datetime('now')
-      WHERE id = ?`,
-  )
-    .bind(accountId)
-    .run();
+): D1PreparedStatement[] {
+  const statements = [
+    env.DB.prepare(
+      `UPDATE accounts
+          SET used_today = used_today + 1, used_total = used_total + 1,
+              last_used = datetime('now')
+        WHERE id = ?`,
+    ).bind(accountId),
+  ];
   if (sessionHash) {
-    await env.DB.prepare(
-      `INSERT INTO sticky (session_hash, account_id, provider_slug, expires_at)
-       VALUES (?, ?, ?, datetime('now', '+${STICKY_MINUTES} minutes'))
-       ON CONFLICT(session_hash) DO UPDATE SET
-         account_id = excluded.account_id,
-         provider_slug = excluded.provider_slug,
-         expires_at = excluded.expires_at`,
-    )
-      .bind(sessionHash, accountId, providerSlug)
-      .run();
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO sticky (session_hash, account_id, provider_slug, expires_at)
+         VALUES (?, ?, ?, datetime('now', '+${STICKY_MINUTES} minutes'))
+         ON CONFLICT(session_hash) DO UPDATE SET
+           account_id = excluded.account_id,
+           provider_slug = excluded.provider_slug,
+           expires_at = excluded.expires_at`,
+      ).bind(sessionHash, accountId, providerSlug),
+    );
   }
+  return statements;
 }
 
 async function retryAfterSeconds(env: Bindings, providerSlug: string): Promise<number> {
@@ -541,8 +602,9 @@ async function attemptAccount(args: {
   stream: boolean;
   attempt: number;
   sessionHash: string | null;
+  circuitPermit: CircuitPermit;
 }): Promise<AttemptOutcome> {
-  const { env, candidate, adapter, provider, alias, upstreamModel, payload, stream, attempt, sessionHash } = args;
+  const { env, candidate, adapter, provider, alias, upstreamModel, payload, stream, attempt, sessionHash, circuitPermit } = args;
   const headersOut: RouterHeaders = {
     provider: candidate.provider_slug,
     attempts: attempt,
@@ -882,8 +944,8 @@ async function attemptAccount(args: {
           return { kind: 'failover', category: 'server', failure };
         }
       }
-      await saveSuccess(env, candidate.id, sessionHash, candidate.provider_slug);
-      await recordCircuitSuccess(env.DB, candidate.provider_slug);
+      await env.DB.batch(successStatements(env, candidate.id, sessionHash, candidate.provider_slug));
+      if (circuitPermit !== 'closed') await recordCircuitSuccess(env.DB, candidate.provider_slug);
       const encoder = new TextEncoder();
       const decoder = new TextDecoder();
       const decRef = env;
@@ -893,18 +955,21 @@ async function attemptAccount(args: {
       const finish = async (err: string | null): Promise<void> => {
         if (finished) return;
         finished = true;
-        await logRequest(decRef, {
-          alias,
-          provider_slug: candRef.provider_slug,
-          account_id: candRef.id,
-          attempt,
-          status,
-          latency_ms: Date.now() - started,
-          prompt_tokens: null,
-          completion_tokens: null,
-          err,
-        });
-        await release();
+        released = true;
+        await decRef.DB.batch([
+          logRequestStatement(decRef, {
+            alias,
+            provider_slug: candRef.provider_slug,
+            account_id: candRef.id,
+            attempt,
+            status,
+            latency_ms: Date.now() - started,
+            prompt_tokens: null,
+            completion_tokens: null,
+            err,
+          }),
+          releaseInflightStatement(decRef, candRef.id),
+        ]);
       };
       let firstPending = first;
       let buffer = '';
@@ -1031,20 +1096,23 @@ async function attemptAccount(args: {
         choices: [{ index: 0, message: { role: 'assistant', content: parsed.content }, finish_reason: 'stop' }],
         usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
       });
-      await saveSuccess(env, candidate.id, sessionHash, candidate.provider_slug);
-      await recordCircuitSuccess(env.DB, candidate.provider_slug);
-      await logRequest(env, {
-        alias,
-        provider_slug: candidate.provider_slug,
-        account_id: candidate.id,
-        attempt,
-        status,
-        latency_ms: Date.now() - started,
-        prompt_tokens: null,
-        completion_tokens: null,
-        err: null,
-      });
-      await release();
+      await env.DB.batch([
+        ...successStatements(env, candidate.id, sessionHash, candidate.provider_slug),
+        logRequestStatement(env, {
+          alias,
+          provider_slug: candidate.provider_slug,
+          account_id: candidate.id,
+          attempt,
+          status,
+          latency_ms: Date.now() - started,
+          prompt_tokens: null,
+          completion_tokens: null,
+          err: null,
+        }),
+        releaseInflightStatement(env, candidate.id),
+      ]);
+      released = true;
+      if (circuitPermit !== 'closed') await recordCircuitSuccess(env.DB, candidate.provider_slug);
       return {
         kind: 'result',
         status,
@@ -1086,8 +1154,8 @@ async function attemptAccount(args: {
           return { kind: 'failover', category: 'server', failure };
         }
       }
-      await saveSuccess(env, candidate.id, sessionHash, candidate.provider_slug);
-      await recordCircuitSuccess(env.DB, candidate.provider_slug);
+      await env.DB.batch(successStatements(env, candidate.id, sessionHash, candidate.provider_slug));
+      if (circuitPermit !== 'closed') await recordCircuitSuccess(env.DB, candidate.provider_slug);
       const encoder = new TextEncoder();
       const decRef = env;
       const candRef = candidate;
@@ -1097,18 +1165,21 @@ async function attemptAccount(args: {
       const finish = async (err: string | null): Promise<void> => {
         if (finished) return;
         finished = true;
-        await logRequest(decRef, {
-          alias,
-          provider_slug: candRef.provider_slug,
-          account_id: candRef.id,
-          attempt,
-          status,
-          latency_ms: Date.now() - started,
-          prompt_tokens: null,
-          completion_tokens: null,
-          err,
-        });
-        await release();
+        released = true;
+        await decRef.DB.batch([
+          logRequestStatement(decRef, {
+            alias,
+            provider_slug: candRef.provider_slug,
+            account_id: candRef.id,
+            attempt,
+            status,
+            latency_ms: Date.now() - started,
+            prompt_tokens: null,
+            completion_tokens: null,
+            err,
+          }),
+          releaseInflightStatement(decRef, candRef.id),
+        ]);
       };
       let firstPending = firstChunk;
       const out = new ReadableStream<Uint8Array>({
@@ -1174,20 +1245,23 @@ async function attemptAccount(args: {
     } catch {
       // non-JSON diteruskan apa adanya
     }
-    await saveSuccess(env, candidate.id, sessionHash, candidate.provider_slug);
-    await recordCircuitSuccess(env.DB, candidate.provider_slug);
-    await logRequest(env, {
-      alias,
-      provider_slug: candidate.provider_slug,
-      account_id: candidate.id,
-      attempt,
-      status,
-      latency_ms: Date.now() - started,
-      prompt_tokens: promptTokens,
-      completion_tokens: completionTokens,
-      err: null,
-    });
-    await release();
+    await env.DB.batch([
+      ...successStatements(env, candidate.id, sessionHash, candidate.provider_slug),
+      logRequestStatement(env, {
+        alias,
+        provider_slug: candidate.provider_slug,
+        account_id: candidate.id,
+        attempt,
+        status,
+        latency_ms: Date.now() - started,
+        prompt_tokens: promptTokens,
+        completion_tokens: completionTokens,
+        err: null,
+      }),
+      releaseInflightStatement(env, candidate.id),
+    ]);
+    released = true;
+    if (circuitPermit !== 'closed') await recordCircuitSuccess(env.DB, candidate.provider_slug);
     return {
       kind: 'result',
       status,
@@ -1218,7 +1292,17 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
   if (!Array.isArray(messages) || messages.length === 0) {
     throw new AppError('VALIDATION', { field: 'messages' });
   }
-  const mapping: ModelMapRow | null = await getModelMap(env.DB, alias);
+  const routeConfig = await loadRouteConfig(env.DB, alias);
+  const mapping: ModelMapRow | null = routeConfig
+    ? {
+        alias: routeConfig.alias,
+        provider_slug: routeConfig.provider_slug,
+        upstream_model: routeConfig.upstream_model,
+        tier: routeConfig.tier,
+        cache_ttl: routeConfig.cache_ttl,
+        enabled: routeConfig.mapping_enabled,
+      }
+    : null;
   if (!mapping || mapping.enabled !== 1) {
     throw new AppError('MODEL_NOT_FOUND', { model: alias });
   }
@@ -1248,8 +1332,8 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
     }
   }
 
-  const adapter = await loadAdapter(env, providerSlug);
-  const provider = await loadProvider(env, providerSlug);
+  const adapter = adapterFromRoute(routeConfig);
+  const provider = providerFromRoute(routeConfig);
   if (!adapter || adapter.enabled !== 1 || !adapter.base_url || !provider) {
     c.header('Retry-After', String(RETRY_AFTER_MIN));
     throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug, reason: 'adapter_belum_siap' });
@@ -1294,65 +1378,70 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
   }
 
   // Circuit breaker (M14): provider open tidak boleh masuk kandidat.
-  const permit = await claimCircuitPermit(env.DB, providerSlug);
+  // Fase 39: state circuit sudah ikut di JOIN query rute -> tidak perlu query lagi
+  // selama state closed (hanya open/half_open yang menyentuh DB).
+  const permit = await claimCircuitPermit(env.DB, providerSlug, routeConfig?.circuit_state ?? null);
   if (permit === null) {
     await throwCircuitOpen(c, env.DB, providerSlug);
-  }
-
-  // Pulihkan slot inflight yang macet (mis. stream dibatalkan tanpa cancel).
-  // Request berjalan maksimal timeout_ms (<= 2 menit), jadi inflight tanpa
-  // pemakaian sukses > 10 menit aman dianggap basi.
-  await env.DB.prepare(
-    `UPDATE accounts
-        SET inflight = 0
-      WHERE provider_slug = ?
-        AND inflight > 0
-        AND COALESCE(last_used, created_at) < datetime('now', '-10 minutes')`,
-  )
-    .bind(providerSlug)
-    .run();
-
-  // Query kandidat PRD §20 persis, urutan p.score DESC, used_today ASC, last_used ASC.
-  const candidatesResult = await env.DB.prepare(
-    `SELECT a.id, a.alias, a.provider_slug, a.access_token, a.refresh_token, a.state, a.health,
-            a.used_today, a.daily_quota, a.max_concurrency, a.inflight, a.cooldown_until,
-            a.last_used, p.score AS score
-       FROM accounts a
-       JOIN providers p ON p.slug = a.provider_slug
-      WHERE a.provider_slug = ?
-        AND a.state IN ('warm','active')
-        AND a.health = 'ok'
-        AND a.used_today < a.daily_quota
-        AND (a.cooldown_until IS NULL OR a.cooldown_until < datetime('now'))
-        AND a.inflight < a.max_concurrency
-        AND COALESCE(a.access_token, a.refresh_token) IS NOT NULL
-      ORDER BY p.score DESC, a.used_today ASC, COALESCE(a.last_used, '') ASC
-      LIMIT 60`,
-  )
-    .bind(providerSlug)
-    .all<CandidateRow>();
-  let candidates = candidatesResult.results ?? [];
-  if (candidates.length === 0) {
-    c.header('Retry-After', String(await retryAfterSeconds(env, providerSlug)));
-    throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug });
   }
 
   // Sticky: x-session-id di-hash, berlaku 10 menit, hanya dipakai bila akun
   // yang di-pin masih ada di daftar kandidat eligible.
   const sessionId = c.req.header('x-session-id');
   let sessionHash: string | null = null;
-  if (sessionId) {
-    sessionHash = await sha256Hex(sessionId);
-    const pinned = await env.DB.prepare(
-      `SELECT account_id FROM sticky
-        WHERE session_hash = ? AND provider_slug = ? AND expires_at > datetime('now')`,
-    )
-      .bind(sessionHash, providerSlug)
-      .first<{ account_id: number }>();
+  if (sessionId) sessionHash = await sha256Hex(sessionId);
+
+  // Pulihkan slot inflight yang macet (mis. stream dibatalkan tanpa cancel).
+  // Request berjalan maksimal timeout_ms (<= 2 menit), jadi inflight tanpa
+  // pemakaian sukses > 10 menit aman dianggap basi.
+  // Fase 39: UPDATE pemulihan + SELECT kandidat + SELECT sticky di-batch jadi
+  // satu roundtrip D1.
+  const candidateStatements = [
+    env.DB.prepare(
+      `UPDATE accounts
+          SET inflight = 0
+        WHERE provider_slug = ?
+          AND inflight > 0
+          AND COALESCE(last_used, created_at) < datetime('now', '-10 minutes')`,
+    ).bind(providerSlug),
+    // Query kandidat PRD §20 persis, urutan p.score DESC, used_today ASC, last_used ASC.
+    env.DB.prepare(
+      `SELECT a.id, a.alias, a.provider_slug, a.access_token, a.refresh_token, a.state, a.health,
+              a.used_today, a.daily_quota, a.max_concurrency, a.inflight, a.cooldown_until,
+              a.last_used, p.score AS score
+         FROM accounts a
+         JOIN providers p ON p.slug = a.provider_slug
+        WHERE a.provider_slug = ?
+          AND a.state IN ('warm','active')
+          AND a.health = 'ok'
+          AND a.used_today < a.daily_quota
+          AND (a.cooldown_until IS NULL OR a.cooldown_until < datetime('now'))
+          AND a.inflight < a.max_concurrency
+          AND COALESCE(a.access_token, a.refresh_token) IS NOT NULL
+        ORDER BY p.score DESC, a.used_today ASC, COALESCE(a.last_used, '') ASC
+        LIMIT 60`,
+    ).bind(providerSlug),
+  ];
+  if (sessionHash) {
+    candidateStatements.push(
+      env.DB.prepare(
+        `SELECT account_id FROM sticky
+          WHERE session_hash = ? AND provider_slug = ? AND expires_at > datetime('now')`,
+      ).bind(sessionHash, providerSlug),
+    );
+  }
+  const candidateResults = await env.DB.batch(candidateStatements);
+  let candidates = (candidateResults[1].results ?? []) as unknown as CandidateRow[];
+  if (sessionHash) {
+    const pinned = (candidateResults[2]?.results?.[0] ?? null) as { account_id: number } | null;
     if (pinned) {
       const found = candidates.find((row) => row.id === pinned.account_id);
       if (found) candidates = [found, ...candidates.filter((row) => row.id !== found.id)];
     }
+  }
+  if (candidates.length === 0) {
+    c.header('Retry-After', String(await retryAfterSeconds(env, providerSlug)));
+    throw new AppError('NO_ACCOUNT', { provider_slug: providerSlug });
   }
 
   // Pool kandidat luas (bukan hanya 5) supaya request paralel bisa mengklaim
@@ -1396,6 +1485,7 @@ export async function handleChatCompletions(c: Context<AppEnv>): Promise<Respons
       stream,
       attempt,
       sessionHash,
+      circuitPermit: permit,
     });
     if (outcome.kind === 'result') {
       if (permit === 'half_open' && outcome.status >= 400) {

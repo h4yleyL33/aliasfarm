@@ -108,10 +108,15 @@ async function openCircuit(
  * Minta izin memakai provider. `null` = tolak (open belum 30 detik, atau
  * half_open sedang menjalankan probe-nya satu-satunya).
  */
-export async function claimCircuitPermit(db: D1Database, slug: string): Promise<CircuitPermit> {
-  const row = await readRow(db, slug);
-  if (!row || row.state === 'closed') return 'closed';
-  if (row.state === 'open') {
+export async function claimCircuitPermit(
+  db: D1Database,
+  slug: string,
+  /** Fase 39: state yang sudah dibaca lewat JOIN query rute (hemat 1 query). */
+  preloadedState?: CircuitState | null,
+): Promise<CircuitPermit> {
+  const state = preloadedState === undefined ? (await readRow(db, slug))?.state ?? null : preloadedState;
+  if (state === null || state === 'closed') return 'closed';
+  if (state === 'open') {
     const res = await db
       .prepare(
         `UPDATE circuits

@@ -8,6 +8,28 @@ export async function getSetting(db: D1Database, key: string): Promise<string | 
   return row?.value ?? null;
 }
 
+/** Fase 39: baca beberapa setting sekaligus (1 query) untuk jalur panas. */
+export async function getSettings(db: D1Database, keys: readonly string[]): Promise<Map<string, string>> {
+  if (keys.length === 0) return new Map();
+  const placeholders = keys.map(() => '?').join(', ');
+  const { results } = await db
+    .prepare(`SELECT key, value FROM settings WHERE key IN (${placeholders})`)
+    .bind(...keys)
+    .all<{ key: string; value: string }>();
+  return new Map((results ?? []).map((row) => [row.key, row.value]));
+}
+
+/** Aturan boolean yang sama dengan `getSettingBool`, dari map hasil `getSettings`. */
+export function settingBoolFromMap(
+  map: Map<string, string>,
+  key: string,
+  fallback: boolean,
+): boolean {
+  const raw = map.get(key);
+  if (raw === undefined) return fallback;
+  return raw === '1' || raw.toLowerCase() === 'true';
+}
+
 export async function getSettingInt(db: D1Database, key: string, fallback: number): Promise<number> {
   const raw = await getSetting(db, key);
   if (raw === null) return fallback;

@@ -77,11 +77,17 @@ export const bodyGuard: MiddlewareHandler<{ Bindings: Env; Variables: { bodyByte
     }
     if (exceeded) throw new AppError('PAYLOAD_TOO_LARGE');
 
-    const bytes = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.byteLength;
+    // Fase 39: satu chunk (umum untuk body kecil) tidak perlu disalin ulang.
+    let bytes: Uint8Array;
+    if (chunks.length === 1 && chunks[0].byteLength === total) {
+      bytes = chunks[0];
+    } else {
+      bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
     }
     c.set('bodyBytes', bytes);
     await next();

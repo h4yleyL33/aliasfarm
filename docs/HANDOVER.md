@@ -2,6 +2,20 @@
 
 ## 1. Fase terakhir yang lulus
 
+- **Fase 39 - optimasi CPU jalur router (Error 1102 Cloudflare Free)** selesai:
+  `503` berulang di OpenCode ternyata HTML Cloudflare Error 1102
+  (`Worker exceeded resource limits`; 53 kejadian sejak 20 Des 2026) karena
+  plan Free limit CPU 10 ms per invocation, sementara request router memakai
+  CPU ~16–56 ms. Optimasi: 1 query settings untuk auth+kill switch, 1 query
+  JOIN `model_map`+`adapters`+`providers`+`circuits`, state circuit dari JOIN,
+  batch D1 untuk pemulihan inflight+kandidat+sticky dan untuk tulis sukses
+  (akun+sticky+log+release), tabel rute statis dikompilasi sekali, body satu
+  chunk tanpa salinan. Worker produksi versi
+  `6225c86d-892f-4582-9903-fb3165e1dea1`; uji produksi `HTTP 200`, CPU chat
+  kecil 10–23 ms (sebelumnya 28–56 ms), health 5 ms. Verifikasi `smoke`
+  269 pass / 0 fail; `db:verify` lulus. Catatan: CPU masih di atas 10 ms
+  Free, jadi 1102/503 bisa muncul lagi saat burst; upgrade Workers Paid
+  (30 detik CPU) tetap perbaikan tuntas. Bukti: `docs/acceptance/F39.md`.
 - **Fase 38 - failover otomatis 403 IP allowlist TokenRouter** selesai: saat
   upstream membalas `403 IP access denied` (API key allowlist tidak mencakup
   IPv6 egress Cloudflare `2a06:98c0:3600::103`), router men-cooldown akun
@@ -70,9 +84,9 @@
   `402` di-failover + cooldown 1 hari.
 - Verifikasi lokal terakhir: `npm run verify` → `269 pass / 0 fail`,
   `SEMUA ASSERTION LULUS`; `db:verify` 31 tabel.
-- Bukti mentah: `docs/acceptance/F38.md`, `F37.md`, `F36.md`, `F35.md`,
-  `F34.md`, `F33.md`, `F32.md` (dan `docs/acceptance/README.md` mengindeks
-  F00–F38).
+- Bukti mentah: `docs/acceptance/F39.md`, `F38.md`, `F37.md`, `F36.md`,
+  `F35.md`, `F34.md`, `F33.md`, `F32.md` (dan `docs/acceptance/README.md`
+  mengindeks F00–F39).
 - Fase sebelumnya: Fase 31 fix Mancer + nama akun normal
   (`docs/acceptance/F31.md`).
 

@@ -61,33 +61,75 @@ const METHOD_ORDER = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'
 /**
  * Fase 24: metode salah pada rute yang ADA -> 405 METHOD_NOT_ALLOWED + Allow.
  * Path yang tidak dikenal sama sekali dilepas ke alur normal (auth/404).
+ *
+ * Fase 39: tabel rute dikompilasi sekali (bukan regex per route per request).
+ * Path statis (mis. /api/health, /v1/chat/completions, /v1/models) cukup satu
+ * lookup Map; hanya path dinamis yang mencoba regex.
  */
-app.use('*', async (c, next) => {
-  const method = c.req.method.toUpperCase();
-  const pathname = new URL(c.req.url).pathname;
-  let matched = false;
-  let methodMatched = false;
-  const allowed = new Set<string>();
+interface RouteMethodEntry {
+  methods: Set<string>;
+  allow: string;
+}
+
+interface RouteTable {
+  exact: Map<string, RouteMethodEntry>;
+  dynamic: { pattern: RegExp; entry: RouteMethodEntry }[];
+}
+
+let routeTableCache: RouteTable | null = null;
+
+function buildRouteTable(): RouteTable {
+  const exact = new Map<string, RouteMethodEntry>();
+  const dynamic = new Map<string, RouteMethodEntry>();
   for (const route of app.routes) {
     const routeMethod = String(route.method ?? '').toUpperCase();
     if (!routeMethod || routeMethod === 'ALL') continue;
-    if (!compileRoutePath(route.path).test(pathname)) continue;
-    matched = true;
-    allowed.add(routeMethod);
-    if (routeMethod === 'GET') allowed.add('HEAD');
-    // Hono melayani HEAD lewat handler GET; anggap cocok agar tidak 405.
-    if (routeMethod === method || (method === 'HEAD' && routeMethod === 'GET')) methodMatched = true;
+    const target = route.path.includes(':') || route.path.includes('*') ? dynamic : exact;
+    let entry = target.get(route.path);
+    if (!entry) {
+      entry = { methods: new Set<string>(), allow: '' };
+      target.set(route.path, entry);
+    }
+    entry.methods.add(routeMethod);
+    // Hono melayani HEAD lewat handler GET.
+    if (routeMethod === 'GET') entry.methods.add('HEAD');
   }
-  if (!matched || methodMatched) return next();
-  const allow = [...allowed].sort((a, b) => {
-    const ai = METHOD_ORDER.indexOf(a);
-    const bi = METHOD_ORDER.indexOf(b);
-    if (ai === -1 && bi === -1) return a.localeCompare(b);
-    if (ai === -1) return 1;
-    if (bi === -1) return -1;
-    return ai - bi;
-  });
-  c.header('Allow', allow.join(', '));
+  const finalize = (entry: RouteMethodEntry): void => {
+    const allow = [...entry.methods].sort((a, b) => {
+      const ai = METHOD_ORDER.indexOf(a);
+      const bi = METHOD_ORDER.indexOf(b);
+      if (ai === -1 && bi === -1) return a.localeCompare(b);
+      if (ai === -1) return 1;
+      if (bi === -1) return -1;
+      return ai - bi;
+    });
+    entry.allow = allow.join(', ');
+  };
+  for (const entry of exact.values()) finalize(entry);
+  for (const entry of dynamic.values()) finalize(entry);
+  return {
+    exact,
+    dynamic: [...dynamic.entries()].map(([path, entry]) => ({ pattern: compileRoutePath(path), entry })),
+  };
+}
+
+function routeEntryFor(pathname: string): RouteMethodEntry | null {
+  if (!routeTableCache) routeTableCache = buildRouteTable();
+  const exact = routeTableCache.exact.get(pathname);
+  if (exact) return exact;
+  for (const candidate of routeTableCache.dynamic) {
+    if (candidate.pattern.test(pathname)) return candidate.entry;
+  }
+  return null;
+}
+
+app.use('*', async (c, next) => {
+  const method = c.req.method.toUpperCase();
+  const pathname = new URL(c.req.url).pathname;
+  const entry = routeEntryFor(pathname);
+  if (!entry || entry.methods.has(method)) return next();
+  const allow = entry.allow.split(', ');
+  c.header('Allow', entry.allow);
   const error = new AppError('METHOD_NOT_ALLOWED', { method, allow });
   return c.json(errorEnvelope(error), 405 as never);
 });
